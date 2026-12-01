@@ -33,6 +33,7 @@ it("keeps clear search and page-jump controls at the mobile target class", async
 it("gives populated mobile selection, row, and pagination actions 48px targets", async () => {
   apiGet.mockImplementation((url: string) => Promise.resolve(url.includes("/sources") ? { sources: ["smoke"], source_options: [{ source_key: "smoke", source_name_zh: "示例出版来源", source_name_en: "Smoke Publisher", count: 1 }] } : url.includes("/categories") ? { categories: ["General"] } : { files: [{ url: "file-smoke", title: "Smoke", original_filename: "smoke.pdf", markdown_status: "ready", source_site: "Smoke", first_seen: "2026-01-01T00:00:00Z" }], total: 40 }));
   render(<Layout><DatabasePage /></Layout>);
+  await userEvent.click(await screen.findByTestId("button-switch-database-view"));
   await screen.findByTestId("button-select-all-visible");
   for (const id of ["button-select-all-visible", "button-bulk-delete", "checkbox-select-mobile-0", "button-ai-explain-mobile-0", "button-preview-mobile-0", "button-download-mobile-0", "button-prev-page", "button-next-page"]) expect(screen.getByTestId(id)).toHaveClass("min-h-[48px]");
   expect(screen.getByTestId("checkbox-select-mobile-0")).toHaveClass("min-w-[48px]");
@@ -53,4 +54,26 @@ it("renders bilingual publisher identity and filters with its exact stable key",
   await user.click(screen.getByTestId("toggle-lang"));
   expect((await screen.findAllByText("示例出版来源")).length).toBeGreaterThan(0);
   localStorage.setItem("lang", "en");
+});
+
+
+it("keeps an unknown material version date separate from the original URL date", async () => {
+  localStorage.setItem("lang", "en");
+  window.history.pushState({}, "", "/database?query=fixture-unknown-version-date");
+  apiGet.mockImplementation((url: string) => Promise.resolve(
+    url.includes("/sources") ? { source_options: [] }
+      : url.includes("/categories") ? { categories: [] } : {
+        files: [{
+          url: "fixture-unknown-version", title: "Replacement version",
+          first_seen: "2026-10-15T15:00:00Z",
+          ...(url.includes("view=materials") ? { material_first_seen: null } : {}),
+        }],
+        total: 1,
+      },
+  ));
+  render(<Layout><DatabasePage /></Layout>);
+  await screen.findByTestId("file-row-0");
+  expect(screen.queryAllByText("Oct 15, 2026")).toHaveLength(0);
+  await userEvent.click(screen.getByTestId("button-switch-database-view"));
+  expect((await screen.findAllByText("Oct 15, 2026")).length).toBeGreaterThan(0);
 });

@@ -5,6 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+def canonical_collection_host(host: str) -> str:
+    host = host.lower().rstrip(".")
+    if host in {
+        "www.actuaries.org",
+        "www.actuaries.org.uk",
+        "www.actuarios.org",
+        "www.actuary.org",
+        "www.ordineattuari.it",
+    }:
+        return host.removeprefix("www.")
+    return host
+
+
 @dataclass(frozen=True, slots=True)
 class SourcePortal:
     portal_key: str

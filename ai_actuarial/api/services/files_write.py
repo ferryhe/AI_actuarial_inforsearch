@@ -46,25 +46,33 @@ def _config_data() -> dict[str, Any]:
     return load_yaml(get_sites_config_path(), default={})
 
 
-def _download_dir() -> Path:
+def _download_dir(*, data_root: Path | None = None) -> Path:
     config = _config_data()
     raw = str((config.get("paths") or {}).get("download_dir", "data/files"))
-    return resolve_data_path(raw, data_root=resolve_data_root(config))
+    return resolve_data_path(raw, data_root=data_root or resolve_data_root(config))
 
 
-def _resolve_local_path(local_path: str | None) -> Path | None:
+def _resolve_local_path(local_path: str | None, *, download_dir: Path | None = None) -> Path | None:
     raw = str(local_path or "").strip()
     if not raw:
         return None
     p = Path(raw)
     if p.is_absolute():
         return p.resolve()
-    base_dir = _download_dir()
+    base_dir = download_dir or _download_dir()
     candidate = (base_dir.parent / p).resolve()
-    if candidate.exists():
-        return candidate
-    fallback = (base_dir / p).resolve()
-    return fallback
+    return candidate if candidate.exists() else (base_dir / p).resolve()
+
+
+def resolve_local_original_path(local_path: str, *, download_dir: Path | None = None) -> Path:
+    """Find the same approved original used by downloads and inline previews."""
+    directory = download_dir or _download_dir()
+    resolved = _resolve_local_path(local_path, download_dir=directory)
+    if resolved is None or not resolved.is_file():
+        raise FileWriteError("File not found on disk (path resolution failed)", status_code=404)
+    if not resolved.is_relative_to(directory.parent.resolve()):
+        raise FileWriteError("Forbidden", status_code=403)
+    return resolved
 
 
 def _query_files_for_export(
@@ -182,18 +190,7 @@ def _get_local_file(*, db_path: str, url: str) -> tuple[Path, str]:
     if not file_record or not file_record.get("local_path") or file_record.get("deleted_at"):
         raise FileWriteError("File not found", status_code=404)
 
-    resolved = _resolve_local_path(file_record.get("local_path"))
-    if resolved is None or not resolved.is_file():
-        raise FileWriteError("File not found on disk (path resolution failed)", status_code=404)
-
-    data_root = _download_dir().parent.resolve()
-    try:
-        is_within = os.path.commonpath([str(data_root), str(resolved)]) == str(data_root)
-    except ValueError:
-        is_within = False
-    if not is_within:
-        raise FileWriteError("Forbidden", status_code=403)
-
+    resolved = resolve_local_original_path(file_record["local_path"])
     filename = str(file_record.get("original_filename") or resolved.name or "download.bin")
     return resolved, filename
 

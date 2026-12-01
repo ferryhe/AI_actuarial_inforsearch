@@ -1824,7 +1824,7 @@ def test_migration_keeps_v5_directory_rows_and_enforces_daily_nullability(tmp_pa
                 ),
             )
             daily_id = cursor.fetchone()[0]
-    assert hub.apply_content_hub_schema(url, schema=schema)["version"] == 7
+    assert hub.apply_content_hub_schema(url, schema=schema)["version"] == hub.HUB_SCHEMA_VERSION
     assert hub.content_hub_schema_plan(url, schema=schema)["pending"] == []
     old = hub.content_hub_read_source_portal_capture(
         portal_key="cia-publications", capture_id=capture_id, database_url=url, schema=schema

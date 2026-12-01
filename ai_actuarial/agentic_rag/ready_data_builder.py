@@ -452,6 +452,13 @@ def _load_builder_source_snapshot(
         if kb_id and len(catalog_rows) != len(member_urls):
             raise ValueError("ready_data requires catalog metadata for every KB member")
 
+        has_chunk_versions = _table_exists(conn, "report_chunk_versions")
+        original_projection = ", rv.payload AS original_version" if has_chunk_versions else ""
+        original_join = (
+            "LEFT JOIN report_chunk_versions rv ON rv.chunk_set_id = g.chunk_set_id"
+            if has_chunk_versions
+            else ""
+        )
         file_urls = [row["file_url"] for row in catalog_rows]
         placeholders = ",".join("?" for _ in file_urls)
         chunk_rows: list[Any] = []
@@ -490,11 +497,12 @@ def _load_builder_source_snapshot(
                     if str(row[5] or "") != "ready" or int(row[6] or 0) <= 0:
                         raise ValueError("ready_data binding does not reference a ready chunk set")
                     selected = conn.execute(
-                        """
+                        f"""
                         SELECT g.chunk_id, g.content, g.token_count,
-                               g.section_hierarchy, fcs.file_url
+                               g.section_hierarchy, fcs.file_url{original_projection}
                         FROM global_chunks g
                         JOIN file_chunk_sets fcs ON fcs.chunk_set_id = g.chunk_set_id
+                        {original_join}
                         WHERE g.chunk_set_id = ?
                         ORDER BY g.chunk_index, g.chunk_id
                         """,
@@ -523,9 +531,10 @@ def _load_builder_source_snapshot(
             else:
                 chunk_rows = conn.execute(
                     f"""SELECT g.chunk_id, g.content, g.token_count, g.section_hierarchy,
-                               fcs.file_url
+                               fcs.file_url{original_projection}
                         FROM global_chunks g
                         JOIN file_chunk_sets fcs ON g.chunk_set_id = fcs.chunk_set_id
+                        {original_join}
                         WHERE fcs.file_url IN ({placeholders})
                         ORDER BY fcs.file_url, g.chunk_index""",
                     file_urls,
@@ -599,7 +608,10 @@ def _load_builder_source_snapshot(
         source_payload = json.dumps(
             {
                 "catalog_rows": [dict(row) for row in catalog_rows],
-                "chunk_rows": [dict(row) for row in chunk_rows],
+                "chunk_rows": [
+                    {key: value for key, value in row.items() if key != "original_version" or value}
+                    for row in chunk_rows
+                ],
                 "membership": member_urls,
                 "bindings": binding_payload,
                 "binding_snapshot_fingerprint": current_binding_fingerprint,
@@ -744,6 +756,11 @@ def _build_l0_with_connection(
                 "heading_path": heading_path,
                 "text": row["content"] or "",
                 "token_count": row["token_count"] or 0,
+                **(
+                    {"original_version": row["original_version"]}
+                    if row.get("original_version")
+                    else {}
+                ),
             }
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
             if profile in {"regulation", "formula"}:
@@ -830,6 +847,11 @@ def _build_l0_with_connection(
                     "text": section.get("text", ""),
                     "token_count": section.get("token_count", 0),
                     "document_aliases": aliases_by_doc.get(section["doc_id"], []),
+                    **(
+                        {"original_version": section["original_version"]}
+                        if section.get("original_version")
+                        else {}
+                    ),
                 }
                 f.write(json.dumps(structured, ensure_ascii=False) + "\n")
                 structured_sections.append(structured)

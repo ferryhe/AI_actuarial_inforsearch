@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from "react";
-import { useLocation } from "wouter";
+import { Link, useLocation } from "wouter";
 import { motion } from "framer-motion";
 import {
   ArrowLeft,
@@ -73,6 +73,7 @@ interface FileData {
   rag_indexed_at?: string;
   deleted_at?: string;
   sha256?: string;
+  material_links?: Array<{ role: string; status: string; url: string | null; label: string; language: string }>;
 }
 
 interface MarkdownData {
@@ -1016,6 +1017,28 @@ export default function FileDetail() {
         </div>
       </motion.div>
       {mutationError?.action === "edit" && <p id="error-file-detail-mutation" role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{mutationError.message}</p>}
+
+      {!!file.material_links?.length && (
+        <section aria-label={t("fv.report_links")} className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-border bg-card px-4 py-2" data-testid="report-material-links">
+          {file.material_links.map((relation, index) => {
+            const label = relation.role === "primary"
+              ? t("fv.report_body")
+              : relation.role === "introduction"
+                ? t("fv.report_intro")
+                : relation.label || t("fv.report_attachment");
+            const key = `${relation.role}-${relation.url || relation.label}-${index}`;
+            return relation.url ? (
+              <Link key={key} href={buildFileDetailPath(relation.url, fromParam)} className="inline-flex min-h-[44px] items-center text-sm font-medium text-primary underline">
+                {label}
+              </Link>
+            ) : (
+              <span key={key} className="text-sm text-muted-foreground">
+                {label} · {t(relation.status === "pending" ? "fv.report_pending" : "fv.report_unavailable")}
+              </span>
+            );
+          })}
+        </section>
+      )}
 
       {/* Section 2: Metadata Card */}
       <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1 }}

@@ -2,9 +2,11 @@ export const DATABASE_PAGE_SIZE = 20;
 
 export type SortField = "title" | "source_site" | "last_seen" | "first_seen" | "bytes";
 export type SortDir = "asc" | "desc";
+export type DatabaseView = "materials" | "files";
 
 export interface DatabaseQueryState {
   offset: number;
+  view: DatabaseView;
   query: string;
   source: string;
   category: string;
@@ -32,6 +34,9 @@ export function parseDatabaseQueryState(search: string): DatabaseQueryState {
   const rawOrderDir = params.get("order_dir") || "";
   return {
     offset: (page - 1) * DATABASE_PAGE_SIZE,
+    view: params.get("view") === "files" || params.has("snapshot_id") || params.has("first_seen_from") || params.has("first_seen_before") || params.get("include_deleted") === "true"
+      ? "files"
+      : "materials",
     query: params.get("query") || "",
     source: params.get("source") || "",
     category: params.get("category") || "",
@@ -63,6 +68,9 @@ export function buildFilesParams(state: DatabaseQueryState): URLSearchParams {
   if (state.source) params.set("source", state.source);
   if (state.category) params.set("category", state.category);
   if (state.includeDeleted) params.set("include_deleted", "true");
+  if (state.view === "materials" && !state.snapshotId && !state.firstSeenFrom && !state.firstSeenBefore && !state.includeDeleted) {
+    params.set("view", "materials");
+  }
   addContextParams(params, state);
   return params;
 }
@@ -78,6 +86,7 @@ export function buildDatabaseLocation(state: DatabaseQueryState): string {
   if (state.source) params.set("source", state.source);
   if (state.category) params.set("category", state.category);
   if (state.includeDeleted) params.set("include_deleted", "true");
+  if (state.view === "files") params.set("view", "files");
   addContextParams(params, state);
   return `/database?${params.toString()}`;
 }

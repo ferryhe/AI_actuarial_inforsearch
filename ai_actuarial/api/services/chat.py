@@ -848,11 +848,13 @@ def _serialize_citations(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     citations: list[dict[str, Any]] = []
     retrieved_blocks: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
+    seen_keys: set[tuple[str, int | None]] = set()
     for chunk in chunks:
         metadata = chunk.get("metadata") or {}
         content = str(chunk.get("content") or "")
         links = _build_file_links(str(metadata.get("file_url") or ""))
+        version = metadata.get("original_version")
+        exact = {"original_version": version} if isinstance(version, dict) else {}
         source = metadata.get("source")
         if metadata.get("kb_id") == "document_explanation":
             indicators = build_retrieval_indicators(retrieval_method="other")
@@ -884,11 +886,14 @@ def _serialize_citations(
             "file_detail_url": links["file_detail_url"],
             "file_preview_url": links["file_preview_url"],
             "quote": content[:280].strip(),
+            **exact,
             **indicators,
         }
         retrieved_blocks.append(block)
-        dedupe_key = links["source_url"] or str(
-            metadata.get("filename") or metadata.get("chunk_id") or len(citations)
+        dedupe_key = (
+            links["source_url"]
+            or str(metadata.get("filename") or metadata.get("chunk_id") or len(citations)),
+            version.get("content_version_id") if exact else None,
         )
         if dedupe_key in seen_keys:
             continue
@@ -906,6 +911,7 @@ def _serialize_citations(
                 "file_detail_url": links["file_detail_url"],
                 "file_preview_url": links["file_preview_url"],
                 "quote": content[:280].strip(),
+                **exact,
                 **indicators,
             }
         )
@@ -1072,10 +1078,12 @@ def _serialize_agentic_evidence(
     )
     citations: list[dict[str, Any]] = []
     retrieved_blocks: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
+    seen_keys: set[tuple[str, int | None]] = set()
     for index, item in enumerate(rows):
         file_url = _agentic_first_text(item, ("file_url", "source_url"))
         links = _build_file_links(file_url)
+        version = item.get("original_version")
+        exact = {"original_version": version} if isinstance(version, dict) else {}
         title = _agentic_first_text(
             item,
             ("title", "heading", "section_heading"),
@@ -1108,10 +1116,14 @@ def _serialize_agentic_evidence(
             "file_detail_url": links["file_detail_url"],
             "file_preview_url": links["file_preview_url"],
             "quote": snippet[:280].strip(),
+            **exact,
             **indicators,
         }
         retrieved_blocks.append(block)
-        dedupe_key = links["source_url"] or chunk_id or f"agentic-{index}"
+        dedupe_key = (
+            links["source_url"] or chunk_id or f"agentic-{index}",
+            version.get("content_version_id") if exact else None,
+        )
         if dedupe_key in seen_keys:
             continue
         seen_keys.add(dedupe_key)

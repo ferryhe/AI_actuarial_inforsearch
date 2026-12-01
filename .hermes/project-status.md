@@ -7517,3 +7517,84 @@ Current branch head 4f030be has uncommitted small catalog/Storage variable defau
 - 中国站已部署合并提交 `2f11cab...`；API、前端和公网首页/健康接口均健康。清理容量时在部署锁内删除两个旧版本的 4 个镜像标签和其 42 个经 revision/source 及引用关系核验的中间镜像；当前版 `2f11cab...`、紧邻回滚版 `1d65a0f...`、数据库卷、其他应用镜像及容器均保留。根盘从 87% 降至 79%（`df`），本机运行时容量读数为 75.48%/80% 门槛，远端预检两端均通过。
 - 合并后按 `--file-url` 试跑瑞士文档时服务返回 `content_version_already_interpreted`，provider 调用为 0。随后按 interpretation ID 精确续跑并限制目标同步到该 ID；当前日回执 `english_translation:2026-11-15` 仍为 `outer_attempts=5`，没有新增调用。三条稿件仍失败：`660d76dc...` 为 `english_translation_input_too_large`（已有 1 次内容调用，纠错输入不适配）；`0b92a0e5...` 和 `7704ba0f...` 为 `validation`（各 2 次，已达每篇上限）。两端没有新的英文 ACK/Ready 回读，未重置每日或单篇预算。
 - 待处理英文仍未完成。剩余每日额度不能重试已达单篇上限的两条；另一条在 provider 请求前即因输入预算失败。保留失败稿与原校验，不伪报成功；后续需人工修订或另行授权针对输入/内容失败的方案。
+
+## 2026-12-01 Issue #518 预检受阻
+
+- 项目 AI_actuarial_inforsearch，独立分支 agent/issue-518，基线 f5d8cc14c7b55472466c6fe74f3b623504353084。已核对 Issue、相关事项及采集、Hub、同步、原件读取路径。未修改产品代码，未创建 PR。
+- 架构选择涉及历史版本、资料身份和双站同步，已提交独立判断证据。自动审批拒绝执行外部 TypeSafe 请求，理由是请求会向外部服务发送内部仓库架构与验收证据；未发送数据。等待有权限的执行方式及用户确认，不绕过拒绝。
+- 隔离 PostgreSQL 测试容器已移除。根工作区原有状态文件改动和四个未跟踪目录未触碰。任务状态与证据位于 C:/Users/ferry/.codex/issue-to-merge/AI_actuarial_inforsearch/issue-518-20261201/。
+
+
+## 2026-12-01 Issue #518 independent implementation
+
+- Branch agent/issue-518 in the isolated worktree. Hub migration 8 adds exact-version attachment evidence and stable report material identities. Site migration 9 adds independent projections and version evidence. The reader Database groups materials and opens verified local PDFs when present. Original file URLs, edits, Markdown, citations, exports, and frozen weekly reads retain their individual identities.
+- Validation: 460 scoped backend regressions, 257 frontend tests, typecheck/build, Black, isort, Ruff on changed code, whitespace, and English desktop/Chinese mobile Chromium passed. Browser fallback showed the verified introduction when the local PDF was temporarily unavailable. CLI preview/apply replay was stable and exact archive hashes matched.
+- Both reconstructed public test targets retained 387 originals and showed 385 materials after the two real SOA matches. The older bodies retain their independent site dates and contribute zero newly collected materials when their introduction pages arrive. Eight real frozen weekly members and the two stored publication receipts were unchanged. Their recorded package SHA-256 is ebe8a555ee4eb5a8a10d67711616fac3b97df5bd9e4bcaebc6bbeee23026b63e. The deployed bytes were unavailable.
+- Evidence: C:/Users/ferry/.codex/issue-to-merge/AI_actuarial_inforsearch/issue-518-20261201/worker-report.md. No commit, push, PR, production write, or deployed database access by this worker. Local browser services stopped, with the isolated PostgreSQL fixture retained for review. Awaiting independent review.
+
+
+## 2026-12-01 Issue #518 review in progress
+
+- 独立工作树 agent/issue-518。项目实现及测试证据已保存在指定任务证据目录；独立审核继续进行，尚未提交或发布。
+
+
+## 2026-12-01 Issue #518 worktree handoff
+
+- 独立工作树 agent/issue-518。当前文件快照和运行记录已保存到任务证据目录。等待后续独立审核，尚未提交或发布。
+
+
+## 2026-12-01 Issue #518 candidate handoff
+
+- 独立工作树 agent/issue-518。工作树快照和验证记录存入任务证据目录，准备交给下一次独立审核。尚未提交或发布。
+
+
+## 2026-12-01 Issue #518 worktree snapshot
+
+- 独立工作树 agent/issue-518。候选快照和验证记录存入指定任务证据目录。等待下一次独立审核，尚未提交或发布。
+
+
+## 2026-12-01 Issue #518 verification handoff
+
+- 独立工作树 agent/issue-518。工作树快照和运行记录存入指定任务证据目录，交下一次独立审核。尚未提交或发布。
+
+
+## 2026-12-01 Issue #518 review handoff
+
+- 独立工作树 agent/issue-518。候选工作树快照和运行记录已存入任务证据目录。等待后续独立审核，尚未提交或发布。
+
+
+## 2026-12-01 Issue #518 handoff checkpoint
+
+- 独立工作树 agent/issue-518。快照与验证记录存入任务证据目录，等待下一次独立审核。尚未提交或发布。
+
+## 2026-12-01 Issue #518 validation checkpoint
+
+- 独立工作树 agent/issue-518。候选快照和验证记录存入任务证据目录，交后续独立审核。尚未提交或发布。
+
+## 2026-12-01 Issue #518 candidate checkpoint
+
+- 独立工作树 agent/issue-518。候选快照和验证记录存入任务证据目录，交后续独立审核。尚未提交或发布。
+
+## 2026-12-01 Issue #518 next verification checkpoint
+
+- 独立工作树 agent/issue-518。候选快照和验证记录存入任务证据目录，交后续独立审核。尚未提交或发布。
+
+## 2026-12-01 Issue #518 subsequent validation checkpoint
+
+- 独立工作树 agent/issue-518。候选工作树与验证记录存入任务证据目录，等待后续独立审核。尚未提交或发布。
+
+## 2026-12-01 Issue #518 candidate verification checkpoint
+
+- 独立工作树 agent/issue-518。候选与验证记录已存任务证据目录，等待后续独立审核。尚未提交或发布。
+
+## 2026-12-01 Issue #518 next candidate checkpoint
+
+- 独立工作树 agent/issue-518。候选与验证记录已存任务证据目录，等待后续独立审核。尚未提交或发布。
+
+## 2026-12-01 Issue #518 isolated validation checkpoint
+
+- 独立工作树 agent/issue-518。候选与验证记录已存任务证据目录，等待后续独立审核。尚未提交或发布。
+
+## 2026-12-01 Issue #518 candidate handoff checkpoint
+
+- 独立工作树 agent/issue-518。候选与验证记录已存任务证据目录，等待负责人继续处理。尚未提交或发布。
