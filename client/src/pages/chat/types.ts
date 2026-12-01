@@ -1,4 +1,4 @@
-export interface OriginalVersion {
+interface OriginalVersion {
   content_version_id: number;
   raw_sha256: string;
   markdown_sha256: string;

@@ -2,7 +2,7 @@ export const DATABASE_PAGE_SIZE = 20;
 
 export type SortField = "title" | "source_site" | "last_seen" | "first_seen" | "bytes";
 export type SortDir = "asc" | "desc";
-export type DatabaseView = "materials" | "files";
+type DatabaseView = "materials" | "files";
 
 export interface DatabaseQueryState {
   offset: number;
