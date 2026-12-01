@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
 import yaml
 from fastapi.testclient import TestClient
 
@@ -172,6 +173,52 @@ def test_guest_can_preview_inline_png(tmp_path: Path, monkeypatch) -> None:
     assert response.content == PNG_BYTES
     assert response.headers["content-type"].startswith("image/png")
     assert response.headers["content-disposition"].startswith("inline;")
+
+
+@pytest.mark.parametrize("raw", [PDF_BYTES, b"<!doctype html><title>Publisher error</title>"])
+def test_extensionless_inline_preview_checks_pdf_bytes_and_preserves_original(
+    tmp_path: Path, monkeypatch, raw: bytes
+) -> None:
+    client, seed = _build_client(tmp_path, monkeypatch)
+    url = "https://example.test/research/asset?id=7"
+    path = tmp_path / "files" / "asset"
+    path.write_bytes(raw)
+    storage = Storage(postgres_url_for_path(seed["db_path"]))
+    try:
+        storage.insert_file(
+            url=url,
+            sha256=hashlib.sha256(raw).hexdigest(),
+            title="Extensionless publisher download",
+            source_site="example.test",
+            source_page_url="https://example.test",
+            original_filename="asset",
+            local_path=str(path),
+            bytes=len(raw),
+            content_type="application/pdf",
+        )
+    finally:
+        storage.close()
+
+    user = _headers(seed["read_only_credential"])
+    original = client.get("/api/rag/files/preview/raw", params={"file_url": url}, headers=user)
+    assert original.status_code == (200 if raw == PDF_BYTES else 415)
+    assert client.get("/api/download", params={"url": url}, headers=user).status_code == 403
+    if raw == PDF_BYTES:
+        assert original.content == raw
+        assert original.headers["content-type"].startswith("application/pdf")
+        assert original.headers["content-disposition"] == 'inline; filename="asset.pdf"'
+        ranged = client.get(
+            "/api/rag/files/preview/raw",
+            params={"file_url": url},
+            headers={**user, "Range": "bytes=0-4"},
+        )
+        assert (ranged.status_code, ranged.content) == (206, b"%PDF-")
+    download = client.get(
+        "/api/download", params={"url": url}, headers=_headers(seed["admin_credential"])
+    )
+    assert (download.status_code, download.content) == (200, raw)
+    assert download.headers["content-disposition"] == 'attachment; filename="asset"'
+    assert path.read_bytes() == raw
 
 
 def test_raw_preview_rejects_unknown_and_mismatched_file_types(tmp_path: Path, monkeypatch) -> None:

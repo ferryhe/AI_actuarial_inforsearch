@@ -199,13 +199,13 @@ const fileListCache = new FilesCache();
 let databaseMetaCache: CachedMetaEntry | null = null;
 const databaseScrollCache = new ScrollCache();
 
-function getCachedFiles(key: string): FilesResponse | null {
-  const entry = fileListCache.get(key);
+function getCachedFiles(scope: number, key: string): FilesResponse | null {
+  const entry = fileListCache.get(scope + ":" + key);
   return entry ? entry.data : null;
 }
 
-function setCachedFiles(key: string, data: FilesResponse): void {
-  fileListCache.set(key, { data, timestamp: Date.now() });
+function setCachedFiles(scope: number, key: string, data: FilesResponse): void {
+  fileListCache.set(scope + ":" + key, { data, timestamp: Date.now() });
 }
 
 function getCachedMeta(): CachedMetaEntry | null {
@@ -245,6 +245,18 @@ function normalizeCategories(items: Array<string | CategoryOption> | undefined):
 }
 
 export default function DatabasePage() {
+  const { readerScope } = useAuth();
+  if (readerScope === null) {
+    return (
+      <div className="flex justify-center py-16" aria-busy="true">
+        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" aria-hidden="true" />
+      </div>
+    );
+  }
+  return <ScopedDatabasePage key={readerScope} readerScope={readerScope} />;
+}
+
+function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
   const { t, lang } = useTranslation();
   const { permissions, isLoading: authLoading } = useAuth();
   const mayDeleteFiles = permissions.includes("files.delete");
@@ -263,7 +275,7 @@ export default function DatabasePage() {
   const canDeleteFiles = mayDeleteFiles && view === "files";
   const canSwitchView = !initialState.snapshotId && !initialState.firstSeenFrom && !initialState.firstSeenBefore;
   const initialRequestKey = buildFilesParams(initialState).toString();
-  const initialCachedFiles = getCachedFiles(initialRequestKey);
+  const initialCachedFiles = getCachedFiles(readerScope, initialRequestKey);
   const initialCachedMeta = getCachedMeta();
 
   const [files, setFiles] = useState<FileItem[]>(initialCachedFiles?.files || []);
@@ -386,7 +398,7 @@ export default function DatabasePage() {
         firstSeenBefore: initialState.firstSeenBefore,
       };
       const targetKey = buildFilesParams(targetState).toString();
-      const availableCached = getCachedFiles(targetKey);
+      const availableCached = getCachedFiles(readerScope, targetKey);
       const cached = forceNetwork ? null : availableCached;
       const isCurrentRequest = targetOffset === offset;
 
@@ -407,7 +419,7 @@ export default function DatabasePage() {
 
       try {
         const data = await apiGet<FilesResponse>(`/api/files?${targetKey}`);
-        setCachedFiles(targetKey, data);
+        setCachedFiles(readerScope, targetKey, data);
 
         if (isCurrentRequest && requestId === fetchSeqRef.current) {
           const next = resolveCachedListLoadState<FileItem>(data, null);
@@ -431,7 +443,7 @@ export default function DatabasePage() {
         }
       }
     },
-    [offset, debouncedQuery, source, category, authLoading, canDeleteFiles, includeDeleted, orderBy, orderDir, view]
+    [offset, debouncedQuery, source, category, authLoading, canDeleteFiles, includeDeleted, orderBy, orderDir, view, readerScope]
   );
 
   useEffect(() => {

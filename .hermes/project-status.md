@@ -7598,3 +7598,7 @@ Current branch head 4f030be has uncommitted small catalog/Storage variable defau
 ## 2026-12-01 Issue #518 candidate handoff checkpoint
 
 - 独立工作树 agent/issue-518。候选与验证记录已存任务证据目录，等待负责人继续处理。尚未提交或发布。
+
+## 2026-12-01 Issue #518 validation handoff
+
+- 独立工作树 agent/issue-518。验证记录已保存至任务证据目录，等待负责人处理。

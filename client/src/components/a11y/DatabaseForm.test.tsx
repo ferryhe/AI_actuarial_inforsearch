@@ -8,7 +8,7 @@ import DatabasePage from "@/pages/Database";
 
 const { apiGet, apiPost } = vi.hoisted(() => ({ apiGet: vi.fn(), apiPost: vi.fn() }));
 vi.mock("@/lib/api", () => ({ apiGet, apiPost }));
-vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ permissions: ["catalog.read", "files.delete", "files.download"] }) }));
+vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ readerScope: 1, permissions: ["catalog.read", "files.delete", "files.download"] }) }));
 vi.mock("@/hooks/use-theme", () => ({ useTheme: () => ({ theme: "light", toggleTheme: vi.fn() }) }));
 beforeEach(() => { window.scrollTo = vi.fn(); apiGet.mockImplementation((url: string) => Promise.resolve(url.includes("/sources") ? { sources: ["smoke"], source_options: [{ source_key: "smoke", source_name_zh: "示例出版来源", source_name_en: "Smoke Publisher", count: 1 }] } : url.includes("/categories") ? { categories: ["General"] } : { files: [], total: 40 })); });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });

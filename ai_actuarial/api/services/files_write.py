@@ -202,7 +202,8 @@ def get_downloadable_file(*, db_path: str, url: str) -> tuple[Path, str]:
 def get_previewable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
     """Return a locally stored PDF or image for inline-only browser preview."""
     path, filename = _get_local_file(db_path=db_path, url=url)
-    file_type = _PREVIEW_FILE_TYPES.get(Path(filename).suffix.casefold())
+    suffix = Path(filename).suffix.casefold()
+    file_type = _PREVIEW_FILE_TYPES.get(suffix or ".pdf")
     if file_type is None:
         raise FileWriteError("File type is not supported for inline preview", status_code=415)
 
@@ -217,6 +218,8 @@ def get_previewable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
         valid_content = header.startswith(signature)
     if not valid_content:
         raise FileWriteError("File type is not supported for inline preview", status_code=415)
+    if not suffix:
+        filename += ".pdf"
     return path, filename, media_type
 
 
