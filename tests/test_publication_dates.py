@@ -3520,6 +3520,65 @@ def test_original_list_and_export_keep_raw_dates_under_publication_sort(site_wit
             assert [row["publication_date"] for row in listing["files"]] == ["2024-11-21", None]
 
 
+@pytest.mark.parametrize("intake_known", (True, False))
+@pytest.mark.parametrize(
+    "tool_name, intake_field", (("recent", "first_seen"), ("catalog_search", "system_first_seen"))
+)
+def test_assistant_publication_uses_material_intake_with_no_original_fallback(
+    report_dates_at_site, intake_known, tool_name, intake_field
+):
+    from types import SimpleNamespace
+
+    from ai_actuarial.skills.resources_updates import executors
+
+    storage, db, body, intro, sync = report_dates_at_site
+    report = body(V2_SEEN, "2024-11-21")
+    intro(report, V1_SEEN, None, own_day="2026-11-26")
+    sync()
+    if not intake_known:
+        storage._conn.execute(
+            "UPDATE report_material_versions SET first_seen = NULL WHERE url IN (?, ?)",
+            (PDF, PAGE),
+        )
+    expected = V1_SEEN if intake_known else None
+    material_query = parse_file_list_query({"view": "materials"})
+    (material,) = list_files(db_path=db, query=material_query)["files"]
+    assert material["url"] == PDF
+    assert material["material_first_seen"] == expected and material["first_seen"] == V2_SEEN
+
+    executor = getattr(executors, tool_name)
+    facade = SimpleNamespace(storage=storage)
+    args = {"query": TITLE} if tool_name == "catalog_search" else {}
+    published = executor(facade, {**args, "order_by_publication": True})
+    assert published.data["total"] == 1
+    (item,) = published.data["files"]
+    assert item["source_url"] == PDF
+    assert item[intake_field] == expected
+    answer = executors.grounded_answer(f"resources_updates.{tool_name}", published.data, "en")
+    assert (f"System first collected: {V1_SEEN}" in answer) is intake_known
+    assert f"System first collected: {V2_SEEN}" not in answer
+
+    originals = executor(facade, {**args, "order_by_first_seen": True})
+    assert originals.data["total"] == 2
+    assert {row["source_url"]: row[intake_field] for row in originals.data["files"]} == {
+        PAGE: V1_SEEN,
+        PDF: V2_SEEN,
+    }
+
+    if tool_name == "catalog_search":
+        storage._conn.execute(
+            "UPDATE catalog_items SET summary = 'Only this introduction' WHERE file_url = ?",
+            (PAGE,),
+        )
+        matched = executor(
+            facade, {"query": "Only this introduction", "order_by_publication": True}
+        )
+        (item,) = matched.data["files"]
+        assert item["source_url"] == PAGE
+        assert item["publication_date"] == "2024-11-21"
+        assert item[intake_field] == expected
+
+
 @pytest.mark.parametrize("date_feed", ("complete", "body_only"))
 @pytest.mark.parametrize(
     "relation", ("missing", "different_version", "competing", "different_language")

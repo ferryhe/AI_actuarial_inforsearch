@@ -84,7 +84,7 @@ def recent(facade, args):
             "source": row.get("source_name_en") or row.get("source_site"),
             "source_url": row.get("url"),
             "published_time": row.get("publication_date"),
-            "first_seen": row.get("first_seen"),
+            "first_seen": row.get("material_first_seen", row.get("first_seen")),
             "link": "/file-detail?" + urlencode({"url": row["url"]}),
         }
         for row in rows[:3]
@@ -156,7 +156,7 @@ def catalog_search(facade, args):
             "summary": str(row.get("summary") or "")[:250],
             "source_url": row.get("url"),
             "publication_date": row.get("publication_date"),
-            "system_first_seen": row.get("first_seen"),
+            "system_first_seen": row.get("material_first_seen", row.get("first_seen")),
             "link": "/file-detail?" + urlencode({"url": row["url"]}),
         }
         for row in rows
