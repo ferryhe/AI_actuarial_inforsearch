@@ -125,8 +125,8 @@ assert.equal(viewAll.pathname, "/database");
 assert.equal(viewAll.searchParams.get("snapshot_id"), snapshot.id);
 assert.equal(viewAll.searchParams.get("first_seen_from"), snapshot.period_start);
 assert.equal(viewAll.searchParams.get("first_seen_before"), snapshot.period_end);
-assert.equal(viewAll.searchParams.get("order_by"), "first_seen");
-assert.equal(viewAll.searchParams.get("order_dir"), "desc");
+assert.equal(viewAll.searchParams.get("order_by"), "snapshot_order");
+assert.equal(viewAll.searchParams.get("order_dir"), "asc");
 
 for (const [data, lang, expectedState, expectedText] of [
   [{ ...loaded, explanation: { ...loaded.explanation!, status: "missing" as const } }, "en", "missing", "Not generated"],

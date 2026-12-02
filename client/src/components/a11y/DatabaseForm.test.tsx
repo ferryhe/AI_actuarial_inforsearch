@@ -57,9 +57,35 @@ it("renders bilingual publisher identity and filters with its exact stable key",
 });
 
 
-it("keeps an unknown material version date separate from the original URL date", async () => {
+it("shows verified publication dates at their original precision", async () => {
   localStorage.setItem("lang", "en");
-  window.history.pushState({}, "", "/database?query=fixture-unknown-version-date");
+  window.history.pushState({}, "", "/database?query=publication-precision");
+  apiGet.mockImplementation((url: string) => Promise.resolve(
+    url.includes("/sources") ? { source_options: [] }
+      : url.includes("/categories") ? { categories: [] } : {
+        files: ["2026-11-09", "2026-11", "2026", null].map((publication_date, index) => ({
+          url: "precision-" + index, title: "Precision sample " + index, publication_date,
+        })),
+        total: 4,
+      },
+  ));
+  render(<Layout><DatabasePage /></Layout>);
+  await screen.findByTestId("file-row-0");
+  for (const [index, label, value] of [
+    [0, "Nov 9, 2026", "2026-11-09"],
+    [1, "Nov 2026", "2026-11"],
+    [2, "2026", "2026"],
+  ] as const) {
+    expect(screen.getByTestId("text-date-" + index).querySelector("time")).toHaveAttribute("datetime", value);
+    expect(screen.getByTestId("text-date-" + index)).toHaveTextContent(label);
+    expect(screen.getByTestId("text-date-mobile-" + index)).toHaveTextContent("Original publication date · " + label);
+  }
+  expect(screen.getByTestId("text-date-3")).toHaveTextContent("Publication date pending");
+});
+
+it("keeps an unknown material intake date separate from the original URL date", async () => {
+  localStorage.setItem("lang", "en");
+  window.history.pushState({}, "", "/database?query=fixture-unknown-version-date&order_by=first_seen");
   apiGet.mockImplementation((url: string) => Promise.resolve(
     url.includes("/sources") ? { source_options: [] }
       : url.includes("/categories") ? { categories: [] } : {

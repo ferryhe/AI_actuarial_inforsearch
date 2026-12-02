@@ -1,6 +1,6 @@
 # Resources and updates
 
-Filter recent by source when the question names an organization. Set window_days to 7 when the question asks what the site first collected in the past seven days. Omit it for the latest files without a specified collection window.
+Filter recent by source when the question names an organization. Use verified original publication dates for the latest materials. Use site first_seen for recently collected originals, with window_days set to 7 for an explicit seven-day collection window.
 
 For a short, unscoped question about what exists on the site or what materials it has, use catalog_search with a short phrase likely to appear in titles or catalog fields. Stop searching once a relevant match is available, and finish with the observed evidence IDs. Keep the answer scoped to titles, summaries and links; catalog metadata is not body evidence.
 
@@ -8,4 +8,4 @@ For factual questions about a topic or the contents of a named report, use a mat
 
 For current status questions, prefer relevant current sources. When using an older or historical source, give its date and describe it as historical; do not present an old statement as current unless the source supports that status. Distinguish publication, adoption, effective and collection dates when the evidence does.
 
-Use current canonical source, file catalog and published weekly snapshot data. Use catalog_search for public file titles and summaries; these are not body evidence. Source counts are live, never fixed. Recent means system first_seen, not publication or content change. Weekly means the latest complete published snapshot and its first-seen members, with /weekly as the action; say plainly when there is no snapshot or no new files. Publication date, first_seen, KB added_at and content revision are distinct. Current content revision lineage is not recorded; neither last_seen, refresh timing, HTTP status nor a single current hash proves an update. Locate a report before document_research body reading; do not treat catalog summaries as body evidence.
+Use current canonical source, file catalog and published weekly snapshot data. Use catalog_search for public file titles and summaries; these are not body evidence. Source counts are live, never fixed. Weekly means the latest complete published snapshot and its first-seen members, with /weekly as the action; say plainly when there is no snapshot or no new files. Publication date, first_seen, KB added_at and content revision are distinct. Current content revision lineage is not recorded; neither last_seen, refresh timing, HTTP status nor a single current hash proves an update. Locate a report before document_research body reading; do not treat catalog summaries as body evidence.

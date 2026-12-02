@@ -217,7 +217,9 @@ def report_dates_at_site(tmp_path):
             )
             return page
 
-        def sync(*, date_from=0, send_dates=True, review_versions=(), pending_after=0):
+        def sync(
+            *, date_from=0, date_limit=None, send_dates=True, review_versions=(), pending_after=0
+        ):
             apply_material_projection(
                 {
                     "schema_version": 1,
@@ -227,11 +229,12 @@ def report_dates_at_site(tmp_path):
                 storage_factory=storage_factory,
             )
             if send_dates:
+                date_options = options if date_limit is None else {**options, "limit": date_limit}
                 delivery = apply_date_projection(
                     {
                         "schema_version": 1,
                         "target": "china",
-                        "events": date_projection_page(date_from, **options),
+                        "events": date_projection_page(date_from, **date_options),
                         "pending_after_version": pending_after,
                     },
                     storage_factory=storage_factory,
@@ -3337,3 +3340,402 @@ def test_staged_backfill_and_two_site_version_bound_replay(tmp_path, monkeypatch
             )["backfill_count"]
             == 1
         )
+
+
+def test_material_order_uses_verified_dates_across_pages(site_with_dates):
+    storage, db, capture, sync = site_with_dates
+    dates = {
+        "old": "2024-11-21",
+        "year": "2026",
+        "month": "2026-11",
+        "day-b": "2026-11-09",
+        "day-a": "2026-11-09",
+        "unknown": None,
+    }
+    for index, (name, day) in enumerate(dates.items()):
+        url = URL + name
+        raw, receipt = capture(url, day or "Unknown")
+        _write_original(
+            storage,
+            url,
+            raw,
+            receipt,
+            "2026-12-01T12:00:00Z" if name == "old" else f"2026-11-24T1{index}:00:00Z",
+            date="2099-01-01" if name == "unknown" else None,
+        )
+    sync()
+
+    def browse(**params):
+        query = parse_file_list_query({"view": "materials", **params})
+        return list_files(db_path=db, query=query)
+
+    for direction, order in (
+        ("desc", ["day-b", "day-a", "month", "year", "old", "unknown"]),
+        ("asc", ["old", "year", "month", "day-b", "day-a", "unknown"]),
+    ):
+        first = browse(limit="3", order_dir=direction)
+        second = browse(limit="3", offset="3", order_dir=direction)
+        assert first["total"] == second["total"] == 6
+        rows = first["files"] + second["files"]
+        assert [row["url"] for row in rows] == [URL + name for name in order]
+        assert [row["publication_date"] for row in rows] == [dates[name] for name in order]
+        assert len({row["material_key"] for row in rows}) == 6
+
+    assert browse(order_by="first_seen")["files"][0]["url"] == URL + "old"
+    assert browse(order_by="last_seen")["files"][0]["url"] == URL + "old"
+    assert (
+        list_files(
+            db_path=db,
+            query=parse_file_list_query(
+                {
+                    "first_seen_from": "2026-12-01T00:00:00Z",
+                    "first_seen_before": "2026-12-02T00:00:00Z",
+                }
+            ),
+        )["files"][0]["url"]
+        == URL + "old"
+    )
+
+
+@pytest.mark.parametrize("intro_date_evidence", (True, False))
+def test_introduction_search_keeps_material_date_and_original_url(
+    report_dates_at_site, intro_date_evidence
+):
+    storage, db, body, intro, sync = report_dates_at_site
+    report = body(V2_SEEN, "2024-11-21")
+    intro(report, V1_SEEN, None, own_day="2026-11-26")
+    sync()
+    storage._conn.execute(
+        "UPDATE catalog_items SET summary = ? WHERE file_url = ?",
+        ("Introduction-only keyword", PAGE),
+    )
+    if not intro_date_evidence:
+        storage._conn.execute("DELETE FROM original_date_events WHERE url = ?", (PAGE,))
+
+    def browse(**params):
+        return list_files(db_path=db, query=parse_file_list_query({"view": "materials", **params}))
+
+    ordinary = browse()
+    matched = browse(query="Introduction-only keyword")
+    assert ordinary["total"] == matched["total"] == 1
+    assert ordinary["files"][0]["url"] == PDF
+    assert matched["files"][0]["url"] == PAGE
+    assert (
+        ordinary["files"][0]["publication_date"]
+        == matched["files"][0]["publication_date"]
+        == "2024-11-21"
+    )
+    assert ordinary["files"][0]["material_key"] == matched["files"][0]["material_key"]
+
+    # The frozen order deliberately disagrees with both date orders.
+    members = list(reversed(storage.list_file_identities_first_seen_between(**WEEK)))
+    with patch.object(Storage, "now", return_value=WEEK_CLOSE.isoformat()):
+        snapshot = storage.publish_weekly_snapshot(WEEK, members=members)
+    assert [member["url"] for member in members] == [PAGE, PDF]
+    result = browse(snapshot_id=snapshot["id"])
+    assert result["total"] == 2
+    assert [row["url"] for row in result["files"]] == [PAGE, PDF]
+    assert [row["first_seen"] for row in result["files"]] == [V1_SEEN, V2_SEEN]
+    assert [
+        row["url"] for row in browse(snapshot_id=snapshot["id"], order_by="first_seen")["files"]
+    ] == [PDF, PAGE]
+
+
+@pytest.mark.parametrize("body_state", ("temporarily_unreadable", "deleted", "conflicted"))
+def test_material_introduction_can_use_only_its_current_verified_body_date(
+    report_dates_at_site, body_state
+):
+    storage, db, body, intro, sync = report_dates_at_site
+    report = body(V1_SEEN, "2024-11-21")
+    intro(report, V2_SEEN, None, own_day="2026-11-26")
+    assert sync(date_limit=1)["date_revision"] == 1
+    assert storage._conn.execute("SELECT url FROM original_date_events").fetchall() == [[PDF]]
+
+    material_query = parse_file_list_query({"view": "materials"})
+    first = list_files(db_path=db, query=material_query)["files"]
+    assert [(row["url"], row["publication_date"]) for row in first] == [(PDF, "2024-11-21")]
+    assert sync(date_limit=1)["date_revision"] == 1
+    assert list_files(db_path=db, query=material_query)["files"] == first
+    assert list_files(db_path=db, query=parse_file_list_query({}))["total"] == 2
+
+    original = Path(storage.get_file_with_catalog(PDF)["local_path"])
+    original.rename(original.with_suffix(".offline"))
+    if body_state == "deleted":
+        storage._conn.execute("UPDATE files SET deleted_at = ? WHERE url = ?", (V2_SEEN, PDF))
+    if body_state == "conflicted":
+        storage._conn.execute(
+            "UPDATE report_material_binding_evidence SET status = 'conflict' WHERE url = ?",
+            (PDF,),
+        )
+
+    listing = list_files(db_path=db, query=material_query)
+    expected_date = "2024-11-21" if body_state == "temporarily_unreadable" else None
+    assert listing["total"] == 1
+    assert [
+        (row["url"], row["material_key"], row["publication_date"]) for row in listing["files"]
+    ] == [(PAGE, first[0]["material_key"], expected_date)]
+
+
+def test_material_introduction_date_does_not_follow_an_unrelated_replacement(report_dates_at_site):
+    _, db, body, intro, sync = report_dates_at_site
+    earlier = body(V1_SEEN, "2024-11-21")
+    intro(earlier, V1_SEEN, "2024-11-21", own_day="2026-11-26")
+    sync()
+    query = parse_file_list_query({"view": "materials"})
+    original = list_files(db_path=db, query=query)["files"][0]
+    later = body(V2_SEEN, "2026-11-09")
+    assert earlier["raw_sha256"] != later["raw_sha256"]
+    sync()
+
+    listing = list_files(db_path=db, query=query)
+    assert listing["total"] == 2
+    assert [
+        (row["url"], row["material_key"], row["publication_date"]) for row in listing["files"]
+    ] == [
+        (PDF, "hub:" + str(later["content_version_id"]), "2026-11-09"),
+        (PAGE, original["material_key"], None),
+    ]
+
+
+def test_original_list_and_export_keep_raw_dates_under_publication_sort(site_with_dates):
+    from ai_actuarial.api.services.files_write import export_catalog
+
+    storage, db, capture, sync = site_with_dates
+    dates = {"raw-only": None, "verified": "2024-11-21"}
+    stored_date = "2026-10-17"
+    for name, value in dates.items():
+        raw, receipt = capture(URL + name, value or "Unknown")
+        _write_original(storage, URL + name, raw, receipt, V2_SEEN, date=stored_date)
+    sync()
+
+    for order in ("last_seen", "publication_date"):
+        query = parse_file_list_query({"view": "files", "order_by": order})
+        listing = list_files(db_path=db, query=query)
+        raw_export, _, _, count = export_catalog(db_path=db, format_type="json", query=query)
+        assert listing["total"] == count == 2
+        expected = {URL + name: stored_date for name in dates}
+        for rows in (listing["files"], json.loads(raw_export)):
+            assert {row["url"]: row["published_time"] for row in rows} == expected
+        if order == "publication_date":
+            assert [row["publication_date"] for row in listing["files"]] == ["2024-11-21", None]
+
+
+@pytest.mark.parametrize("date_feed", ("complete", "body_only"))
+@pytest.mark.parametrize(
+    "relation", ("missing", "different_version", "competing", "different_language")
+)
+def test_matching_introduction_date_requires_its_exact_same_language_attachment(
+    report_dates_at_site, date_feed, relation
+):
+    storage, db, body, intro, sync = report_dates_at_site
+    report = body(V1_SEEN, "2024-11-21")
+    intro(report, V2_SEEN, None, own_day="2026-11-26")
+    sync(date_limit=1 if date_feed == "body_only" else None)
+    storage._conn.execute(
+        "UPDATE catalog_items SET summary = 'Only the introduction' WHERE file_url = ?", (PAGE,)
+    )
+    query = parse_file_list_query({"view": "materials", "query": "Only the introduction"})
+    (original,) = list_files(db_path=db, query=query)["files"]
+    assert (original["url"], original["publication_date"]) == (PAGE, "2024-11-21")
+
+    if relation == "missing":
+        storage._conn.execute("DELETE FROM report_attachment_evidence")
+    elif relation == "different_version":
+        storage._conn.execute(
+            "UPDATE report_attachment_evidence SET target_version_id = 199, "
+            "payload = jsonb_set(payload, '{target_version_id}', to_jsonb(199))"
+        )
+    elif relation == "competing":
+        storage._conn.execute(
+            "INSERT INTO report_attachment_evidence "
+            "(evidence_key, page_version_id, target_version_id, payload) "
+            "SELECT ?, page_version_id, 199, jsonb_set(payload, '{target_version_id}', to_jsonb(199)) "
+            "FROM report_attachment_evidence",
+            ("9" * 64,),
+        )
+    else:
+        storage._conn.execute(
+            "UPDATE report_attachment_evidence "
+            "SET payload = jsonb_set(payload, '{page_language}', to_jsonb('fr'::text))"
+        )
+    result = list_files(db_path=db, query=query)
+    assert result["total"] == 1
+    (selected,) = result["files"]
+    assert (selected["url"], selected["material_key"]) == (PAGE, original["material_key"])
+    assert selected["publication_date"] is None
+    assert selected["date_evidence"]["publication"]["reason"] == "material_body_date_unconfirmed"
+
+
+@pytest.mark.parametrize(
+    "message, method, term, expected",
+    (
+        ("Show the latest published SOA research reports", "recent", None, "newer"),
+        ("Show recently published SOA research reports", "recent", None, "newer"),
+        (
+            "Show the latest published SOA research reports",
+            "catalog_search",
+            "SOA research reports",
+            "newer",
+        ),
+        (
+            "Show recently published SOA research reports",
+            "catalog_search",
+            "latest published SOA research reports",
+            "newer",
+        ),
+        (
+            "Show the latest published SOA research reports about longevity risk",
+            "catalog_search",
+            "Longevity risk",
+            "older",
+        ),
+        ("Show the latest reports.", "recent", None, "newer"),
+        ("Which reports were published most recently?", "recent", None, "newer"),
+        ("Show me the most recent reports.", "recent", None, "newer"),
+        ("Show me the most recently added reports.", "recent", None, "older"),
+        ("Which reports did this site collect most recently?", "recent", None, "older"),
+        (
+            "Show the latest SOA reports on longevity risk.",
+            "catalog_search",
+            "SOA longevity risk",
+            "older",
+        ),
+        ("Show the latest reports.", "catalog_search", "latest reports", "newer"),
+    ),
+)
+def test_assistant_recent_reports_use_requested_date_and_keep_source_and_topic(
+    site_with_dates, message, method, term, expected
+):
+    from types import SimpleNamespace
+
+    from ai_actuarial.agent_runtime import Registry, RunContext, run
+    from ai_actuarial.skills.resources_updates import executors
+    from ai_actuarial.skills.resources_updates.manifest import MANIFEST
+    from ai_actuarial.source_registry import install_registry
+    from tests.test_assistant_agent_runtime import action, scripted
+
+    storage, _, capture, sync = site_with_dates
+    with storage.transaction():
+        install_registry(
+            storage._conn,
+            json.loads(Path("config/source_registry_seed.json").read_text(encoding="utf-8")),
+            target="test",
+            apply=True,
+        )
+    for name, date, seen in (("newer", "2026-11-09", V1_SEEN), ("older", "2024-11-21", V2_SEEN)):
+        raw, receipt = capture(URL + name, date)
+        _write_original(storage, URL + name, raw, receipt, seen)
+    storage._conn.execute(
+        "UPDATE catalog_items SET summary = ? WHERE file_url = ?",
+        ("Longevity risk", URL + "older"),
+    )
+    sync()
+    model, _ = scripted(
+        action(
+            action="call",
+            skill_id="resources_updates",
+            tool_id="resources_updates." + method,
+            args={"query": term} if term else {},
+        )
+    )
+    calls = []
+
+    def execute(tool, args, *_):
+        executor = tool.tool_id.rsplit(".", 1)[1]
+        result = getattr(executors, executor)(SimpleNamespace(storage=storage), args)
+        calls.append((executor, args, result.data))
+        return result
+
+    run(
+        message=message,
+        locale="en",
+        registry=Registry((MANIFEST,), frozenset(tool.executor for tool in MANIFEST.tools)),
+        context=RunContext(
+            principal="reader", scopes=frozenset({"chat.query", "catalog.read", "files.read"})
+        ),
+        model=model,
+        execute=execute,
+        source_options=lambda: [{"source_key": "soa", "aliases": ["SOA"]}],
+    )
+    [(executor, args, result)] = calls
+    assert args.get("source") == ("soa" if "SOA" in message else None)
+    intake = any(phrase in message for phrase in ("recently added", "collect most recently"))
+    assert bool(args.get("order_by_publication")) is not intake
+    topic = term is not None and "longevity risk" in term.casefold()
+    assert result["total"] == (1 if topic else 2)
+    assert result["files"][0]["source_url"] == URL + expected
+    if topic:
+        assert executor == "catalog_search" and args["query"].casefold() == "longevity risk"
+
+
+@pytest.mark.parametrize("named_source", (False, True))
+def test_assistant_recently_collected_topic_sorts_originals_by_first_seen(
+    site_with_dates, named_source
+):
+    from types import SimpleNamespace
+
+    from ai_actuarial.agent_runtime import Registry, RunContext, run
+    from ai_actuarial.skills.resources_updates import executors
+    from ai_actuarial.skills.resources_updates.manifest import MANIFEST
+    from ai_actuarial.source_registry import install_registry
+    from tests.test_assistant_agent_runtime import action, scripted
+
+    storage, _, capture, sync = site_with_dates
+    with storage.transaction():
+        install_registry(
+            storage._conn,
+            json.loads(Path("config/source_registry_seed.json").read_text(encoding="utf-8")),
+            target="test",
+            apply=True,
+        )
+    recent_url, revisited_url = URL + "newly-collected", URL + "older-collected-revisited"
+    for url, day, seen in (
+        (recent_url, "2024-11-21", V2_SEEN),
+        (revisited_url, "2026-11-09", V1_SEEN),
+    ):
+        raw, receipt = capture(url, day)
+        _write_original(storage, url, raw, receipt, seen)
+        storage._conn.execute(
+            "UPDATE catalog_items SET summary = 'Longevity risk' WHERE file_url = ?", (url,)
+        )
+    storage._conn.execute(
+        "UPDATE files SET last_seen = ? WHERE url = ?",
+        ("2026-11-30T12:00:00+00:00", revisited_url),
+    )
+    sync()
+    source_prefix = "SOA " if named_source else ""
+    model, _ = scripted(
+        action(
+            action="call",
+            skill_id="resources_updates",
+            tool_id="resources_updates.catalog_search",
+            args={"query": source_prefix + "Longevity risk"},
+        )
+    )
+    calls = []
+
+    def execute(tool, args, *_):
+        assert tool.tool_id == "resources_updates.catalog_search"
+        result = executors.catalog_search(SimpleNamespace(storage=storage), args)
+        calls.append((args, result.data))
+        return result
+
+    run(
+        message=f"Show me the most recently added {source_prefix}reports about longevity risk.",
+        locale="en",
+        registry=Registry((MANIFEST,), frozenset(tool.executor for tool in MANIFEST.tools)),
+        context=RunContext(
+            principal="reader", scopes=frozenset({"chat.query", "catalog.read", "files.read"})
+        ),
+        model=model,
+        execute=execute,
+        source_options=storage.get_source_options,
+    )
+    [(args, result)] = calls
+    assert args["query"].casefold() == "longevity risk"
+    assert args.get("source") == ("soa" if named_source else None)
+    assert result["total"] == 2
+    assert [row["source_url"] for row in result["files"]] == [recent_url, revisited_url]
+    assert "system first collection date" in executors.grounded_answer(
+        "resources_updates.catalog_search", result, "en"
+    )

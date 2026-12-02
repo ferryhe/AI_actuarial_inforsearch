@@ -260,8 +260,8 @@ export function buildWeeklyDatabasePath(snapshot: WeeklySnapshot): string {
     snapshot_id: snapshot.id,
     first_seen_from: snapshot.period_start,
     first_seen_before: snapshot.period_end,
-    order_by: "first_seen",
-    order_dir: "desc",
+    order_by: "snapshot_order",
+    order_dir: "asc",
   });
   return `/database?${params.toString()}`;
 }

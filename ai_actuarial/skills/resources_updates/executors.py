@@ -31,17 +31,19 @@ def sources(facade, _args):
 
 
 def _date_window(args):
-    if args.get("publication_window_days") == 7:
-        field = "published_time"
-    elif args.get("window_days") == 7:
-        field = "first_seen"
-    else:
-        return {}
     now = datetime.now(timezone.utc)
-    return {
-        f"{field}_from": (now - timedelta(days=7)).isoformat(),
-        f"{field}_before": now.isoformat(),
-    }
+    if args.get("publication_window_days") == 7:
+        today = now.date()
+        return {
+            "published_time_from": (today - timedelta(days=6)).isoformat(),
+            "published_time_before": (today + timedelta(days=1)).isoformat(),
+        }
+    if args.get("window_days") == 7:
+        return {
+            "first_seen_from": (now - timedelta(days=7)).isoformat(),
+            "first_seen_before": now.isoformat(),
+        }
+    return {}
 
 
 def _source_exclusion(args):
@@ -63,12 +65,16 @@ def recent(facade, args):
     source = args.get("source") or ""
     exclusion, excluded = _source_exclusion(args)
     window = _date_window(args)
+    publication_window = "published_time_from" in window
+    publication = publication_window or args.get("order_by_publication")
     rows, total = facade.storage.query_files_with_catalog(
-        limit=3,
-        order_by="published_time" if "published_time_from" in window else "first_seen",
+        limit=None if publication_window else 3,
+        order_by="publication_date" if publication else "first_seen",
         order_dir="desc",
         source=source,
         exclude_urls=SOURCE_PORTAL_URLS,
+        material_view=bool(publication),
+        include_publication_date=True,
         **exclusion,
         **window,
     )
@@ -77,13 +83,16 @@ def recent(facade, args):
             "title": row.get("title"),
             "source": row.get("source_name_en") or row.get("source_site"),
             "source_url": row.get("url"),
-            "published_time": row.get("published_time"),
+            "published_time": row.get("publication_date"),
             "first_seen": row.get("first_seen"),
             "link": "/file-detail?" + urlencode({"url": row["url"]}),
         }
-        for row in rows
+        for row in rows[:3]
     ]
-    if window:
+    if publication_window:
+        names = {row["source_key"]: (row["source_name_zh"], row["source_name_en"]) for row in rows}
+        window["source_names"] = [names[key] for key in sorted(names)]
+    elif window:
         names = facade.storage.get_source_options(
             source=source, exclude_urls=SOURCE_PORTAL_URLS, **exclusion, **window
         )
@@ -94,8 +103,17 @@ def recent(facade, args):
             "files": items,
             "total": total,
             "source_filter": source,
-            "date_meaning": "first_seen is system first collection; content revisions are not recorded",
-            "action": "/database",
+            "date_meaning": (
+                "verified original publication; dates without evidence are pending"
+                if publication
+                else "first_seen is system first collection; content revisions are not recorded"
+            ),
+            **({"order_by_publication": True} if publication else {}),
+            "action": (
+                "/database"
+                if publication
+                else "/database?view=files&order_by=first_seen&order_dir=desc"
+            ),
             **excluded,
             **window,
         },
@@ -116,14 +134,18 @@ def catalog_search(facade, args):
     window = _date_window(args)
     source = args.get("source") or ""
     exclusion, excluded = _source_exclusion(args)
-    order = {"order_by": "published_time"} if "published_time_from" in window else {}
+    publication = "published_time_from" in window or args.get("order_by_publication")
+    collection = args.get("order_by_first_seen")
+    order_by = "publication_date" if publication else "first_seen" if collection else None
     rows, total = facade.storage.query_files_with_catalog(
         query=args["query"],
         source=source,
         limit=3,
         search_markdown_content=False,
         exclude_urls=SOURCE_PORTAL_URLS,
-        **order,
+        order_by=order_by,
+        material_view=bool(publication),
+        include_publication_date=True,
         **exclusion,
         **window,
     )
@@ -133,7 +155,7 @@ def catalog_search(facade, args):
             "source": row.get("source_name_en") or row.get("source_site"),
             "summary": str(row.get("summary") or "")[:250],
             "source_url": row.get("url"),
-            "publication_date": row.get("published_time"),
+            "publication_date": row.get("publication_date"),
             "system_first_seen": row.get("first_seen"),
             "link": "/file-detail?" + urlencode({"url": row["url"]}),
         }
@@ -146,6 +168,8 @@ def catalog_search(facade, args):
             "total": total,
             "action": "/database",
             "note": "Catalog metadata is not body evidence; content revision history is not recorded.",
+            **({"order_by_publication": True} if publication else {}),
+            **({"order_by_first_seen": True} if collection else {}),
             **({"source_filter": source} if source else {}),
             **excluded,
             **window,
@@ -265,22 +289,23 @@ def grounded_answer(tool_id, data, locale):
     if tool_id in {"resources_updates.recent", "resources_updates.catalog_search"}:
         recent = tool_id.endswith("recent")
         source = data.get("source_filter")
-        publication = "published_time_from" in data
-        lines = [
-            (
-                (
-                    f"按系统首次收录时间找到 {data.get('total', 0)} 份资料。"
-                    if zh
-                    else f"{data.get('total', 0)} files by system first collection date."
-                )
-                if recent and not publication
-                else (
-                    f"目录检索找到 {data.get('total', 0)} 份资料。"
-                    if zh
-                    else f"{data.get('total', 0)} catalog matches."
-                )
+        publication = "published_time_from" in data or data.get("order_by_publication")
+        total = data.get("total", 0)
+        if publication:
+            heading = (
+                f"按已核实的原始发布日期排列，共 {total} 份资料。"
+                if zh
+                else f"{total} materials ordered by verified original publication date."
             )
-        ]
+        elif recent or data.get("order_by_first_seen"):
+            heading = (
+                f"按系统首次收录时间找到 {total} 份资料。"
+                if zh
+                else f"{total} files by system first collection date."
+            )
+        else:
+            heading = f"目录检索找到 {total} 份资料。" if zh else f"{total} catalog matches."
+        lines = [heading]
         if source:
             lines[0] += f"（{source}）" if zh else f" Source: {source}."
         if excluded := data.get("excluded_source") or ", ".join(data.get("excluded_sources", ())):
@@ -296,9 +321,9 @@ def grounded_answer(tool_id, data, locale):
             end := data.get("published_time_before")
         ):
             lines.append(
-                f"过去七天的发布日期（UTC）：自 {start}（含）至 {end}（不含）。"
+                f"最近七个 UTC 日的已核实原始发布日期：自 {start}（含）至 {end}（不含）。"
                 if zh
-                else f"Publication dates in the past seven days (UTC): "
+                else f"Verified original publication dates in the past seven UTC calendar days: "
                 f"from {start} (inclusive) to {end} (exclusive)."
             )
         if source_names := data.get("source_names"):
@@ -316,9 +341,9 @@ def grounded_answer(tool_id, data, locale):
             )
             if row.get("source_url"):
                 lines.append(f"  {row['source_url']}")
-            if row.get("publication_date") or row.get("published_time"):
+            if publication_date := row.get("publication_date", row.get("published_time")):
                 lines.append(
-                    f"  {'发布日期' if zh else 'Publication date'}: {row.get('publication_date') or row.get('published_time')}"
+                    f"  {'原始发布日期' if zh else 'Original publication date'}: {publication_date}"
                 )
             if row.get("system_first_seen") or row.get("first_seen"):
                 lines.append(

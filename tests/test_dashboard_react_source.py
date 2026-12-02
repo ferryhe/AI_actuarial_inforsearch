@@ -30,13 +30,22 @@ def test_dashboard_uses_customer_facing_entries_not_backend_ops_statuses():
         assert term not in src
 
 
-def test_dashboard_stat_cards_link_to_all_four_entries():
+def test_dashboard_stat_cards_and_material_shortcuts_link_to_their_own_views():
     src = DASHBOARD_TSX.read_text(encoding="utf-8")
 
-    assert 'label: t("dashboard.materials")' in src and 'href: "/database"' in src
-    assert 'label: t("dashboard.categories")' in src and 'href: "/categories"' in src
-    assert 'label: t("dashboard.this_week_count")' in src and 'href: "/weekly"' in src
-    assert 'label: t("dashboard.sources")' in src and 'href: "/source-portals"' in src
+    entries = (
+        ("label", "dashboard.original_files", "/database?view=files"),
+        ("label", "dashboard.categories", "/categories"),
+        ("label", "dashboard.this_week_count", "/weekly"),
+        ("label", "dashboard.sources", "/source-portals"),
+        ("title", "dashboard.browse_materials", "/database"),
+        ("title", "dashboard.recent_intake", "/database?order_by=first_seen&order_dir=desc"),
+    )
+    for field, key, destination in entries:
+        assert any(
+            f'{field}: t("{key}")' in line and f'href: "{destination}"' in line
+            for line in src.splitlines()
+        )
     assert "focus-visible:ring-2" in src
     assert "focus-visible:ring-primary" in src
 
@@ -45,10 +54,11 @@ def test_dashboard_i18n_has_customer_facing_en_and_zh_labels():
     src = I18N_TS.read_text(encoding="utf-8")
 
     expected_keys = [
-        "dashboard.materials",
+        "dashboard.original_files",
         "dashboard.categories",
         "dashboard.this_week_additions",
         "dashboard.browse_materials",
+        "dashboard.recent_intake",
         "dashboard.ask_agent",
         "dashboard.no_weekly_files",
         "dashboard.new_materials_count",
@@ -69,6 +79,14 @@ def test_dashboard_i18n_has_customer_facing_en_and_zh_labels():
     ]
     for key in expected_keys:
         assert src.count(f'"{key}"') == 2
+
+    for key, english, chinese in (
+        ("dashboard.original_files", "Original Files", "原件"),
+        ("dashboard.browse_materials", "Latest Materials", "最新资料"),
+        ("dashboard.recent_intake", "Recently Collected", "最近入库"),
+    ):
+        assert f'"{key}": "{english}"' in src
+        assert f'"{key}": "{chinese}"' in src
 
     assert "Ask Agent" in src
     assert "询问 Agent" in src

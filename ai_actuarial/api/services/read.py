@@ -69,7 +69,18 @@ PUBLIC_FILE_DETAIL_FIELDS: tuple[str, ...] = PUBLIC_FILE_LIST_FIELDS + (
 )
 
 FILE_LIST_ORDER_FIELDS = frozenset(
-    {"id", "url", "title", "source_site", "bytes", "first_seen", "last_seen", "crawl_time"}
+    {
+        "id",
+        "url",
+        "title",
+        "source_site",
+        "bytes",
+        "first_seen",
+        "last_seen",
+        "crawl_time",
+        "publication_date",
+        "snapshot_order",
+    }
 )
 _RFC3339_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
@@ -115,13 +126,6 @@ def _parse_first_seen_boundary(value: str, *, field: str) -> tuple[str, datetime
 
 
 def parse_file_list_query(raw_query: Mapping[str, str | None]) -> FileListQuery:
-    order_by = str(raw_query.get("order_by", "last_seen") or "").strip().lower()
-    order_dir = str(raw_query.get("order_dir", "desc") or "").strip().lower()
-    if order_by not in FILE_LIST_ORDER_FIELDS:
-        raise FileListValidationError("Invalid order_by")
-    if order_dir not in {"asc", "desc"}:
-        raise FileListValidationError("Invalid order_dir")
-
     first_seen_from_raw = str(raw_query.get("first_seen_from", "") or "").strip()
     first_seen_before_raw = str(raw_query.get("first_seen_before", "") or "").strip()
     has_period_boundary = "first_seen_from" in raw_query or "first_seen_before" in raw_query
@@ -154,6 +158,20 @@ def parse_file_list_query(raw_query: Mapping[str, str | None]) -> FileListQuery:
     include_deleted = str(raw_query.get("include_deleted", "false") or "false").lower() == "true"
     if snapshot_id or has_period_boundary or include_deleted:
         view = "files"
+
+    if snapshot_id:
+        default_order = "snapshot_order"
+    elif has_period_boundary:
+        default_order = "first_seen"
+    else:
+        default_order = "publication_date" if view == "materials" else "last_seen"
+    order_by = str(raw_query.get("order_by", default_order) or "").strip().lower()
+    if order_by not in FILE_LIST_ORDER_FIELDS or (order_by == "snapshot_order" and not snapshot_id):
+        raise FileListValidationError("Invalid order_by")
+    default_direction = "asc" if order_by == "snapshot_order" else "desc"
+    order_dir = str(raw_query.get("order_dir", default_direction) or "").strip().lower()
+    if order_dir not in {"asc", "desc"}:
+        raise FileListValidationError("Invalid order_dir")
 
     return FileListQuery(
         limit=parse_int_clamped(
@@ -490,31 +508,22 @@ def list_files(
             material_view=query.view == "materials",
             allow_material_markdown=allow_material_markdown,
         )
-        if query.view == "materials" and storage._conn.table_exists("original_date_events"):
-            from ai_actuarial.publication_date_site import (
-                public_date_decision,
-                site_file_date_projection,
-            )
-
-            for row in files:
-                dates = site_file_date_projection(storage, row, material=True)
-                if dates:
-                    row["date_evidence"] = (
-                        dates
-                        if include_sensitive
-                        else {key: public_date_decision(value) for key, value in dates.items()}
-                    )
-                    row["published_time"] = dates["publication"].get("value")
     finally:
         storage.close()
 
+    from ai_actuarial.publication_date_site import public_date_decision
+
     projected = project_database_files(files, include_sensitive=include_sensitive)
-    if query.view == "materials":
-        for row, original in zip(projected, files):
-            row["material_key"] = original["material_key"]
-            row["material_first_seen"] = original["material_first_seen"]
-            if "date_evidence" in original:
-                row["date_evidence"] = original["date_evidence"]
+    for row, original in zip(projected, files):
+        for field in ("material_key", "material_first_seen", "publication_date"):
+            if field in original:
+                row[field] = original[field]
+        if dates := original.get("date_evidence"):
+            row["date_evidence"] = (
+                dates
+                if include_sensitive
+                else {key: public_date_decision(value) for key, value in dates.items()}
+            )
     return {
         "files": projected,
         "total": total,

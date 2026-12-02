@@ -4,11 +4,27 @@ A material is a reader view over original files. A confirmed report can use the 
 
 ## Reader and file APIs
 
-- Use GET /api/files?view=materials for material totals and pagination. The response adds material_key and material_first_seen to each selected original. Existing ordering fields remain available.
+- Use GET /api/files?view=materials for material totals and pagination. The response adds material_key, material_first_seen and publication_date to each selected original. The material date uses verified evidence for the report and language version. A keyword that only matches the introduction returns the introduction URL with the material's date.
 - GET /api/files continues to enumerate original file URLs. Snapshot, intake-window and deleted-file queries use the original view. The database page offers a switch to original files for selection and management.
 - GET /api/files/detail continues to resolve an original URL to its current local version. Material links appear only for a matched current version. The original Markdown endpoint and all actions continue to use that URL.
 - When the PDF and the introduction archive are both unavailable, the material can open the introduction if its current bound version has verified Markdown and the reader has Markdown access.
 - A readable PDF can link back to the same verified introduction when its HTML archive is unavailable and the reader can open its Markdown. Material verification uses the same configured original paths and permitted directory as preview or download, with an additional checksum check.
+
+The default material order is original publication date descending. Dates keep their ISO year, month or day precision. In descending order, an unspecified month follows the known months in its year, and an unspecified day follows the known days in its month. Ascending order reverses the relationship. Both directions put pending or missing dates last and use the stable material key for ties. The publication_date field is null when the date is pending.
+
+```text
+GET /api/files?view=materials&limit=20&offset=0
+GET /api/files?view=materials&order_by=publication_date&order_dir=asc&limit=20&offset=20
+GET /api/files?view=materials&order_by=first_seen&order_dir=desc
+GET /api/files?view=materials&order_by=last_seen&order_dir=desc
+GET /api/files
+GET /api/files?snapshot_id=SNAPSHOT_ID
+GET /api/files?first_seen_from=2026-11-30T00:00:00Z&first_seen_before=2026-12-01T00:00:00Z
+```
+
+The database uses the same defaults, including its Latest Materials and Recently Collected links. Applying publication order to the original files API or export preserves each URL's stored published_time. The original files API supplies the separate verified publication_date when requested with publication order. A snapshot uses published member order and the recorded member first_seen by default. Existing explicit first_seen and last_seen links still select those orders. An intake-day range uses a half-open interval and lists the original URLs with first_seen inside it. Weekly package membership, recommendations, and the source calendar continue to use their established inputs.
+
+The assistant's most recent publications use verified original dates. A seven-day publication request covers seven UTC calendar dates up to and including today and uses day-precision evidence. A seven-day first-collection request uses the rolling UTC first_seen timestamps.
 
 ## Collection and replay
 
