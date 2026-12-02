@@ -2188,6 +2188,147 @@ def test_completed_catalog_reappearance_queues_the_existing_url_again():
     assert not catalog.catalog_candidates(inventory)
 
 
+def test_weekly_direct_receipt_counts_each_target_in_its_own_closed_utc_week():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    observed = "2026-12-06T23:59:00+00:00"
+    event = {
+        "event": "intake",
+        "lane": "changed",
+        "material_id": "8",
+        "version_id": "8",
+        "url": ENTRY + "same.pdf",
+        "raw_sha256": "a" * 64,
+        "origin": {
+            "run_id": "sun",
+            "date_local": "2026-12-06",
+            "site_id": "soa",
+            "observed_at": observed,
+        },
+        "targets": {
+            site: {
+                "status": "acknowledged",
+                "material_status": "confirmed",
+                "receipt_id": site,
+                "date_status": "pending",
+                "first_seen": stamp,
+                "first_seen_local_date": "2026-12-06",
+            }
+            for site, stamp in (("china", observed), ("overseas", "2026-12-07T00:01:00+00:00"))
+        },
+    }
+    receipts = {
+        ("2026-12-06", "soa"): {
+            "catalog_runs": [
+                {
+                    "run_id": "sun",
+                    "observed_at": observed,
+                    "status": "complete",
+                    "changes": [],
+                    "observation_only": False,
+                    "material_events": [event],
+                }
+            ]
+        }
+    }
+    start = dt.datetime(2026, 11, 30, tzinfo=dt.timezone.utc)
+    boundary = start + dt.timedelta(days=7)
+    earlier = flow._catalog_week(dt.date(2026, 12, 6), receipts, utc_period=(start, boundary))
+    later = flow._catalog_week(
+        dt.date(2026, 12, 13), receipts, utc_period=(boundary, boundary + dt.timedelta(days=7))
+    )
+    assert list(earlier["targets"]["china"]["material_ids"]) == ["8"]
+    assert not earlier["targets"]["overseas"]["material_ids"]
+    assert list(later["targets"]["overseas"]["material_ids"]) == ["8"]
+    assert not later["targets"]["china"]["material_ids"]
+    assert not later["new_material_ids"] and not later["rounds"]
+    (late,) = later["material_events"]
+    assert late["run_id"] == "sun" and late["report_event"] == "late_confirmation"
+    assert late["lane"] == "changed"
+
+
+def test_iaba_direct_file_hash_belongs_to_the_file_and_parent_is_attribution():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.SITES["iaba"]
+    scope = next(item for item in runtime.SITE_SKILLS["iaba"][1] if item.source_url)
+    page = {
+        "url": scope.url,
+        "content_type": "application/pdf",
+        "sha256": "a" * 64,
+        "artifact_path": "archived-pdf",
+    }
+    rows, links = runtime._catalog_parse_observation(site, scope, page, b"%PDF-1.4")
+    assert not links
+    (current,) = rows
+    assert current["parent_url"] == page["url"] and current["version_hint"] == page["sha256"]
+    assert current["attribution_url"] == scope.source_url
+    before = {**current, "parent_url": scope.source_url}
+    before.pop("attribution_url")
+    inventory = {}
+    catalog.finish_scope(inventory, scope, "old", "2026-12-02", [before], [page])
+    assert (
+        catalog.catalog_current_sources(inventory)[current["url"]][0]["parent_url"] == page["url"]
+    )
+    new = catalog.finish_scope(inventory, scope, "new", "2026-12-03", [current], [page])
+    assert not new["changes"]
+    assert inventory["scopes"][catalog.scope_key(scope)]["snapshots"]["old"]["entries"] == [before]
+
+
+def test_france_registrations_accept_the_official_high_document_number():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.SITES["france"]
+    direct = "https://www.institutdesactuaires.com/global/gene/link.php"
+    expected = {f"{direct}?doc_id={number}&fg=1" for number in (2, 19, 100, 17512)}
+    anchors = [(url, "Published original") for url in sorted(expected)]
+    anchors.extend((f"{direct}?doc_id={number}&fg=1", "Navigation") for number in (0, 1))
+    for scope in runtime.SITE_SKILLS["france"][1]:
+        raw = ("<html><body>" + body(*anchors).decode() + "</body></html>").encode()
+        rows, _ = runtime._catalog_parse_observation(site, scope, {"url": scope.url}, raw)
+        assert {row["url"] for row in rows} == expected
+        assert all(row["kind"] == "file" for row in rows)
+
+
+def test_revalidation_cursor_bounds_retries_and_keeps_changed_work_first():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    scope = catalog.Scope(ENTRY, r"^/reports/")
+    a, b = ENTRY + "a.pdf", ENTRY + "b/"
+    inventory = {}
+    catalog.finish_scope(
+        inventory, scope, "old", "2026-12-02", entries(body((a, "A"), (b, "B"))), []
+    )
+    for candidate in inventory["candidates"].values():
+        candidate.update(state="captured", article_key="retained")
+    current = catalog.catalog_current_sources(inventory)
+    day = "2026-12-03"
+    pending = catalog.catalog_revalidation(inventory, current, day)
+    assert pending["url"] == a
+    runtime._save_catalog_progress(inventory, {"queue": [pending]})
+    assert catalog.catalog_revalidation(inventory, current, day)["url"] == a
+    runtime._save_catalog_progress(inventory, {"queue": [{**pending, "last_error": "503"}]})
+    assert inventory["candidates"][a]["article_key"] == "retained"
+    assert catalog.catalog_revalidation(inventory, current, day) is None
+    assert catalog.catalog_revalidation(inventory, {}, "2026-12-04") is None
+    later = catalog.catalog_revalidation(inventory, current, "2026-12-04")
+    assert later["url"] == b
+    changed = {
+        "url": ENTRY + "changed",
+        "kind": "page",
+        "discovery_metadata": {"catalog_lane": "changed"},
+    }
+    history = {
+        "url": ENTRY + "history.pdf",
+        "kind": "document",
+        "discovery_metadata": {"catalog_lane": "history"},
+    }
+    queue = [history, later, changed]
+    runtime._prioritize_pending_documents(runtime.SITES["soa"], queue, 0)
+    assert queue == [changed, later, history]
+
+
 def test_stopped_catalog_queues_proven_discovery_without_current_version_evidence(monkeypatch):
     from ai_actuarial import local_collection_runtime as runtime
 

@@ -327,6 +327,18 @@ def compare_entries(
     return changes
 
 
+def catalog_observed_source(row, pages):
+    if row.get("cached_original") and not row.get("attribution_url"):
+        for page in pages:
+            if (
+                row["cached_original"] == page.get("artifact_path")
+                and row.get("version_hint") == page.get("sha256")
+                and row.get("parent_url") != page["url"]
+            ):
+                return {**row, "attribution_url": row["parent_url"], "parent_url": page["url"]}
+    return row
+
+
 def finish_scope(
     inventory: dict[str, Any],
     scope: Scope,
@@ -342,7 +354,14 @@ def finish_scope(
     if run_id in snapshots:
         return snapshots[run_id]
     previous = current.get("baseline")
-    before = snapshots[previous]["entries"] if previous else None
+    before = (
+        [
+            catalog_observed_source(row, snapshots[previous]["pages"])
+            for row in snapshots[previous]["entries"]
+        ]
+        if previous
+        else None
+    )
     changes = compare_entries(before, entries, page_query_key=scope.page_query_key)
     snapshot = {
         "scope_id": key,
@@ -412,7 +431,13 @@ def catalog_current_sources(inventory, observations=None):
     for scope_id, run_id in snapshots:
         snapshot = scopes[scope_id]["snapshots"].get(run_id, {})
         for row in snapshot.get("entries", []):
-            sources[row["url"]].append({**row, "scope_id": scope_id, "run_id": run_id})
+            sources[row["url"]].append(
+                {
+                    **catalog_observed_source(row, snapshot.get("pages", [])),
+                    "scope_id": scope_id,
+                    "run_id": run_id,
+                }
+            )
     for url, rows in sources.items():
         hints = {
             row["version_hint"]
@@ -448,7 +473,17 @@ def catalog_candidates(inventory: dict[str, Any], current_sources=None) -> list[
     for url, item in inventory.get("candidates", {}).items():
         if item["state"] != "queued":
             continue
-        evidence = item["sources"]
+        evidence = [
+            catalog_observed_source(
+                row,
+                inventory.get("scopes", {})
+                .get(row.get("scope_id"), {})
+                .get("snapshots", {})
+                .get(row.get("run_id"), {})
+                .get("pages", []),
+            )
+            for row in item["sources"]
+        ]
         first = next(
             (row for row in reversed(evidence) if not TRANSLATION.search(row["title"])),
             evidence[-1],
@@ -473,7 +508,11 @@ def catalog_candidates(inventory: dict[str, Any], current_sources=None) -> list[
             required = ("parent_url", "parent_sha256", "scope_id", "run_id")
             prior_discovery = next(
                 (
-                    {field: row[field] for field in (*required, "source_site") if field in row}
+                    {
+                        field: row[field]
+                        for field in (*required, "source_site", "attribution_url")
+                        if field in row
+                    }
                     for row in reversed(evidence)
                     if all(row.get(field) for field in required)
                     and re.fullmatch(r"[0-9a-f]{64}", row["parent_sha256"])
@@ -515,3 +554,29 @@ def catalog_candidates(inventory: dict[str, Any], current_sources=None) -> list[
             }
         )
     return sorted(ready, key=lambda row: row["discovery_metadata"]["catalog_lane"] != "changed")
+
+
+def catalog_revalidation(inventory, current_sources, date_local):
+    if inventory.get("catalog_revalidation_date") == date_local:
+        return None
+    candidates = inventory.get("candidates", {})
+    after = inventory.get("catalog_revalidation_after", "")
+    eligible = (
+        url
+        for url, rows in current_sources.items()
+        if (item := candidates.get(url))
+        and item["state"] == "captured"
+        and item.get("article_key")
+        and not catalog_cached_original(rows)
+        and any(not row.get("cached_original") and not catalog_source_digest(row) for row in rows)
+    )
+    url = min(eligible, key=lambda value: (value <= after, value), default=None)
+    if url is None:
+        return None
+    reread = {**candidates[url], "state": "queued", "lane": "history", "attempts": 0}
+    work = catalog_candidates({**inventory, "candidates": {url: reread}}, current_sources)
+    if not work:
+        return None
+    [candidate] = work
+    candidate["discovery_metadata"]["catalog_revalidation_date"] = date_local
+    return candidate

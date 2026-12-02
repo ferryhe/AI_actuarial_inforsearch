@@ -29,6 +29,11 @@ EAA_TRAINING = (
     r"^/en/continuing-education/(?:upcoming-trainings/detail/[^/]+|"
     r"convention-a/|certificates/|e-learning/)|^/(?:content/EAA|fileadmin|Documents)/.*\.pdf$"
 )
+FRANCE_DOCUMENT_LINK = (
+    r"^https://www\.institutdesactuaires\.com/global/gene/link\.php\?"
+    r"(?=(?:[^&#]*&)*fg=1(?:&|$))"
+    r"(?=(?:[^&#]*&)*doc_id=0*(?:[2-9]|[1-9][0-9]+)(?:&|$))"
+)
 
 # Locale applies to the catalog. A translated edition retains its own unverified identity.
 SITE_SKILLS: dict[str, tuple[str, tuple[Scope, ...]]] = {
@@ -180,13 +185,13 @@ SITE_SKILLS: dict[str, tuple[str, tuple[Scope, ...]]] = {
                 "https://www.institutdesactuaires.com/se-documenter/memoires/memoires-d-actuariat-4651",
                 r"^/se-documenter/memoires/[^/]+-\d+$",
                 BODY,
-                attachments=r"^https://www\.institutdesactuaires\.com/global/gene/link\.php\?(?=[^#]*\bfg=1\b)(?=[^#]*\bdoc_id=[2-9]\d*\b)",
+                attachments=FRANCE_DOCUMENT_LINK,
             ),
             Scope(
                 "https://www.institutdesactuaires.com/se-documenter/supports-des-presentations-39",
                 r"^/se-documenter/supports-des-presentations/|\.pdf$",
                 BODY,
-                attachments=r"^https://www\.institutdesactuaires\.com/global/gene/link\.php\?(?=[^#]*\bfg=1\b)(?=[^#]*\bdoc_id=[2-9]\d*\b)",
+                attachments=FRANCE_DOCUMENT_LINK,
             ),
         ),
     ),

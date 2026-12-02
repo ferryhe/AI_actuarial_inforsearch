@@ -1650,6 +1650,14 @@ def _catalog_week(
     def original_key(event, origin):
         return (origin["run_id"], event["url"], event.get("raw_sha256"))
 
+    def target_first_seen_in_period(targets):
+        return any(
+            ack.get("status") == "acknowledged"
+            and ack.get("material_status") == "confirmed"
+            and in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
+            for ack in targets.values()
+        )
+
     legacy_followups = {
         original_key(event, event["origin"])
         for event in (followups or {}).values()
@@ -1672,11 +1680,15 @@ def _catalog_week(
             and previous.get("material_id") == event.get("material_id")
             else {}
         )
+        targets = {**prior_targets, **event.get("targets", {})}
         origin_in_period = in_period(origin["date_local"], observed)
         origin_event = event.get("origin_event") or event["event"]
         report_event = origin_event
         if not origin_in_period:
-            if confirmed:
+            if confirmed or (
+                event.get("relationship_status") != "pending"
+                and target_first_seen_in_period(targets)
+            ):
                 report_event = "late_confirmation"
             elif (
                 followup
@@ -1700,7 +1712,7 @@ def _catalog_week(
             "event": origin_event,
             "report_event": report_event,
             "sources": list(sources.values()),
-            "targets": {**prior_targets, **event.get("targets", {})},
+            "targets": targets,
             "run_id": origin["run_id"],
             "site_id": origin["site_id"],
             "date_local": origin["date_local"],
@@ -1721,7 +1733,10 @@ def _catalog_week(
                         original_lanes.setdefault(key, event["lane"])
                     if key in legacy_followups:
                         original_events[key] = event
-                if run_in_period:
+                if run_in_period or (
+                    event.get("relationship_status") != "pending"
+                    and target_first_seen_in_period(event.get("targets", {}))
+                ):
                     record_event(event, origin, origin.get("observed_at") or run.get("observed_at"))
             if not run_in_period:
                 continue
@@ -1800,12 +1815,7 @@ def _catalog_week(
         date_text, observed = origin["date_local"], origin["observed_at"]
         origin_in_period = in_period(date_text, observed)
         retried = followup_in_period(event["followup_at"])
-        target_first_seen = any(
-            ack.get("status") == "acknowledged"
-            and ack.get("material_status") == "confirmed"
-            and in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
-            for ack in event["targets"].values()
-        )
+        target_first_seen = target_first_seen_in_period(event["targets"])
         if "confirmation_times" in event:
             confirmed = any(
                 followup_in_period(stamp) for stamp in event["confirmation_times"].values()

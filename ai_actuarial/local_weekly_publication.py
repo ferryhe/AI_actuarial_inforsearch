@@ -192,11 +192,11 @@ def _snapshot_catalog_week(week: dict[str, Any]) -> dict[str, Any]:
                 "sources": [
                     {
                         **{key: source.get(key) for key in source_keys},
-                        **(
-                            {"evidence_kind": source["evidence_kind"]}
-                            if "evidence_kind" in source
-                            else {}
-                        ),
+                        **{
+                            key: source[key]
+                            for key in ("evidence_kind", "attribution_url")
+                            if key in source
+                        },
                     }
                     for source in event.get("sources", [])
                 ],

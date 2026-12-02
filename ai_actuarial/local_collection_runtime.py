@@ -41,6 +41,8 @@ from ai_actuarial.collection_catalog import (
     catalog_cached_original,
     catalog_candidates,
     catalog_current_sources,
+    catalog_observed_source,
+    catalog_revalidation,
     catalog_source_digest,
     compare_entries,
     finish_scope,
@@ -1479,6 +1481,7 @@ def _prioritize_pending_documents(site: Site, queue: list[dict[str, Any]], curso
             queue[cursor:],
             key=lambda item: (
                 (item.get("discovery_metadata") or {}).get("catalog_lane") != "changed",
+                not (item.get("discovery_metadata") or {}).get("catalog_revalidation_date"),
                 item.get("kind") != "document",
             ),
         )
@@ -3462,6 +3465,7 @@ def _capture(
                             metadata.update(item.get("discovery_metadata") or {})
                             metadata.pop("catalog_original", None)
                             metadata.pop("catalog_prior_discovery", None)
+                            metadata.pop("catalog_revalidation_date", None)
                             metadata["catalog_attachment_source"] = {
                                 **metadata.get("catalog_scope_origin", {}),
                                 "parent_url": _canonical_url(final_url),
@@ -7030,7 +7034,8 @@ def _catalog_parse_observation(site: Site, scope: Scope, page, raw):
                 "title": scope.title or Path(urlsplit(url).path).name,
                 "kind": "file",
                 "version_hint": page["sha256"],
-                "parent_url": scope.source_url or url,
+                "parent_url": url,
+                **({"attribution_url": scope.source_url} if scope.source_url else {}),
                 "cached_original": page["artifact_path"],
             }
         ], []
@@ -7133,7 +7138,7 @@ def _replay_catalog(site_id: str, state: dict[str, Any], run_id: str | None) -> 
             expected = [
                 {
                     key: value
-                    for key, value in row.items()
+                    for key, value in catalog_observed_source(row, [page]).items()
                     if key not in {"source_site", "parent_sha256"}
                 }
                 for row in page["entries"]
@@ -7380,7 +7385,7 @@ def _observe_catalog_scopes(
                         previous_entries = [
                             {
                                 name: value
-                                for name, value in row.items()
+                                for name, value in catalog_observed_source(row, [previous]).items()
                                 if name not in {"parent_sha256", "source_site"}
                             }
                             for row in previous["entries"]
@@ -7658,9 +7663,21 @@ def _save_catalog_progress(
     candidates = inventory.get("candidates", {})
     for row in capture_state.get("queue", []):
         candidate = candidates.get(row["url"])
-        if candidate is None or candidate.get("generation") != (
-            row.get("discovery_metadata") or {}
-        ).get("catalog_generation"):
+        metadata = row.get("discovery_metadata") or {}
+        if candidate is None or candidate.get("generation") != metadata.get("catalog_generation"):
+            continue
+        if date_local := metadata.get("catalog_revalidation_date"):
+            if row.get("catalog_result"):
+                candidate["article_key"] = row["catalog_result"]
+            if (
+                row.get("catalog_result")
+                or row.get("catalog_checked")
+                or row.get("last_error")
+                or row.get("outcome") == "rejected_off_host"
+            ):
+                inventory.update(
+                    catalog_revalidation_date=date_local, catalog_revalidation_after=row["url"]
+                )
             continue
         if row.get("catalog_result"):
             candidate.update(state="captured", article_key=row["catalog_result"])
@@ -7745,6 +7762,7 @@ def _remember_catalog_version_source(article, origin, site_id):
         for field in (
             "parent_url",
             "parent_sha256",
+            "attribution_url",
             "scope_id",
             "run_id",
             "version_hint",
@@ -7775,7 +7793,14 @@ def _write_catalog_source_sightings(
         if not article or not article.get("hub_version"):
             continue
         exact_originals = (
-            row
+            catalog_observed_source(
+                row,
+                inventory.get("scopes", {})
+                .get(row.get("scope_id"), {})
+                .get("snapshots", {})
+                .get(row.get("run_id"), {})
+                .get("pages", []),
+            )
             for row in candidate["sources"]
             if catalog_source_digest(row) == article["raw_sha256"]
         )
@@ -8465,9 +8490,10 @@ def _run_site(
             ),
             len(initial_frontier),
         )
-        initial_frontier[insertion:insertion] = list(
-            {row["url"]: row for row in pending_links}.values()
-        )
+        resumes = list({row["url"]: row for row in pending_links}.values())
+        if revalidation := catalog_revalidation(inventory, current_sources, date_text):
+            resumes.append(revalidation)
+        initial_frontier[insertion:insertion] = resumes
         capture_state.update(
             queue=initial_frontier, visited=[], cursor=0, retry_queue=[], completed_frontier=False
         )
