@@ -74,6 +74,11 @@ it("keeps an unknown material version date separate from the original URL date",
   render(<Layout><DatabasePage /></Layout>);
   await screen.findByTestId("file-row-0");
   expect(screen.queryAllByText("Oct 15, 2026")).toHaveLength(0);
+  await userEvent.click(screen.getByTestId("button-toggle-filters"));
+  expect(screen.queryByTestId("button-bulk-delete")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("checkbox-include-deleted")).not.toBeInTheDocument();
   await userEvent.click(screen.getByTestId("button-switch-database-view"));
   expect((await screen.findAllByText("Oct 15, 2026")).length).toBeGreaterThan(0);
+  expect(screen.getByTestId("button-bulk-delete")).toBeInTheDocument();
+  expect(screen.getByTestId("checkbox-include-deleted")).toBeInTheDocument();
 });

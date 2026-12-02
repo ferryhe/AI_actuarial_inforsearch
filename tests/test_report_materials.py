@@ -2732,6 +2732,7 @@ def test_existing_indexes_cite_read_only_and_refuse_ambiguous_historical_version
         build_l0(site_db, str(ready))
 
         legacy_kb = "classic-published"
+        old_index = None
         if native_replacement is None:
             manager.create_kb(
                 kb_id=legacy_kb,
@@ -2790,6 +2791,7 @@ def test_existing_indexes_cite_read_only_and_refuse_ambiguous_historical_version
             )
             [citation], [block] = _serialize_citations(hits)
             expected_index = old_index if legacy else standard
+            assert expected_index is not None
             assert hits[0]["metadata"]["index_version_id"] == expected_index["index_version_id"]
             for result in (citation, block):
                 assert result["file_url"] == PDF and result["quote"] == text

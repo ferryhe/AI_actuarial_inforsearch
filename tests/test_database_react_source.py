@@ -79,7 +79,9 @@ def test_database_desktop_rows_are_content_first_and_always_show_first_seen():
     assert "data-testid={`text-summary-${i}`}" in src
     assert "line-clamp-3" in src
     assert "[overflow-wrap:anywhere]" in src
-    assert "const displayDate = file.first_seen" in src
+    assert (
+        '"material_first_seen" in file ? (file.material_first_seen ?? "") : file.first_seen' in src
+    )
     assert "data-testid={`text-md-${i}`}" not in src
     assert "data-testid={`text-size-${i}`}" not in src
     assert 't("table.md")' not in src
