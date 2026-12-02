@@ -795,6 +795,12 @@ def _write_item_locked(
             if record_version is not None:
                 storage._lock_postgres_key("file", item["url"])
             before = storage._ready_data_builder_metadata_snapshot(item["url"])
+            preserve_weekly_dates = getattr(storage, "preserve_legacy_weekly_dates", None)
+            if preserve_weekly_dates and item.get("published_time") not in {
+                None,
+                existing_before_write.get("published_time"),
+            }:
+                preserve_weekly_dates(item["url"])
             storage._conn.execute(
                 "UPDATE files SET published_time = COALESCE(?, published_time), source_site = ? "
                 "WHERE url = ? AND sha256 = ?",
@@ -1725,6 +1731,11 @@ def apply_metadata_backfill(
                     }
                     before = storage._ready_data_builder_metadata_snapshot(record["url"])
                     if item["effective_published_time"] != current.get("published_time"):
+                        preserve_weekly_dates = getattr(
+                            storage, "preserve_legacy_weekly_dates", None
+                        )
+                        if preserve_weekly_dates:
+                            preserve_weekly_dates(record["url"])
                         storage._conn.execute(
                             "UPDATE files SET published_time = ? WHERE url = ? AND sha256 = ?",
                             (
@@ -4716,6 +4727,10 @@ def main() -> int:
             from ai_actuarial.report_material_site import apply_material_projection
 
             result = apply_material_projection(payload)
+        elif isinstance(payload, dict) and payload.get("operation") == "sync_original_dates":
+            from ai_actuarial.publication_date_site import apply_date_projection
+
+            result = apply_date_projection(payload)
         elif isinstance(payload, dict) and payload.get("operation") == "sync_source_portals":
             result = apply_source_portals(payload)
         elif (

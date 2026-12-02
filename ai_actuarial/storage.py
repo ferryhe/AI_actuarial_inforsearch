@@ -2034,11 +2034,13 @@ class Storage:
             before = self._ready_data_builder_metadata_snapshot(url)
             old = (
                 self._conn.execute(
-                    "SELECT sha256, source_key FROM files WHERE url = ?", (url,)
+                    "SELECT sha256, source_key, published_time FROM files WHERE url = ?", (url,)
                 ).fetchone()
                 if not self._schema_only
                 else None
             )
+            if old and (old[0] != sha256 or old[2] != published_time):
+                self.preserve_legacy_weekly_dates(url)
             if old and old[0] != sha256 and self._conn.table_exists("report_material_versions"):
                 from ai_actuarial.report_material_site import preserve_replaced_site_version
 
@@ -2722,6 +2724,19 @@ class Storage:
                     with_shared_category(bilingual_metadata, category),
                     ensure_ascii=False,
                 )
+            if bilingual_metadata_json and bilingual_metadata_json != (
+                existing_row[3] if existing_row else None
+            ):
+
+                def publication_fact(raw):
+                    enrichment = self._decode_bilingual_metadata(raw).get("hub_enrichment")
+                    facts = enrichment.get("date_facts") if isinstance(enrichment, dict) else None
+                    return facts.get("publication_date") if isinstance(facts, dict) else None
+
+                if publication_fact(bilingual_metadata_json) != publication_fact(
+                    existing_row[3] if existing_row else None
+                ):
+                    self.preserve_legacy_weekly_dates(str(file_url or ""))
             self._conn.execute(
                 """
                 INSERT INTO catalog_items (
@@ -3544,7 +3559,7 @@ class Storage:
         """Return stable weekly member identities without preview limiting."""
         cur = self._conn.execute(
             """
-            SELECT url, first_seen, original_filename
+            SELECT url, first_seen, original_filename, sha256
             FROM files
             WHERE deleted_at IS NULL
               AND first_seen IS NOT NULL
@@ -3559,6 +3574,7 @@ class Storage:
                 "url": str(row[0]),
                 "first_seen": str(row[1]),
                 "original_filename": row[2],
+                "sha256": row[3],
             }
             for row in cur.fetchall()
         ]
@@ -4216,6 +4232,12 @@ class Storage:
             summaries.append(summary)
         return summaries, total
 
+    def preserve_legacy_weekly_dates(self, url: str) -> None:
+        if not self._schema_only and self._conn.table_exists("weekly_legacy_member_dates"):
+            from ai_actuarial.api.services.weekly_updates import preserve_legacy_weekly_dates
+
+            preserve_legacy_weekly_dates(self, url)
+
     def mark_file_deleted(self, url: str, deleted_time: str) -> None:
         """Mark a file and its catalog item as deleted.
 
@@ -4226,6 +4248,7 @@ class Storage:
         with self.transaction(immediate=True):
             self._lock_postgres_key("file", url)
             before = self._ready_data_builder_metadata_snapshot(url)
+            self.preserve_legacy_weekly_dates(url)
             self._conn.execute(
                 "UPDATE files SET deleted_at = ? WHERE url = ?",
                 (deleted_time, url),

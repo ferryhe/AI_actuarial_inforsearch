@@ -124,6 +124,30 @@ def _body_anchors(regions, *, full_page):
                 yield position, el, section
 
 
+def _attachment_reference(node, page_url, base):
+    href = node.get("href") or node.get("data") or node.get("src")
+    if not href or href.startswith("#"):
+        return None
+    target = _url(href, base=base)
+    return (href, target) if target and target != page_url else None
+
+
+def _pdf_declaration(node):
+    mime = (node.get("type") or "").partition(";")[0].strip().lower()
+    filename = (node.get("download") or "").strip() if node.tag == "a" else ""
+    pdf_filename = filename if _PDF_FILENAME.fullmatch(filename) else ""
+    return mime == "application/pdf" or bool(pdf_filename), pdf_filename
+
+
+def _attachment_language(node, label):
+    language = _language_code(node.get("hreflang"))
+    if not language and re.search(
+        r"中文版|中文译[本文]|(?:simplified|traditional) Chinese|Chinese translation", label, re.I
+    ):
+        return "zh"
+    return language
+
+
 def _report_document(raw):
     if _kind(raw) != "html":
         return None
@@ -145,6 +169,23 @@ def _report_regions(doc):
     return [node for node in scope if not any(p in selected for p in node.iterancestors())]
 
 
+def _report_headline(doc, regions):
+    return next(
+        (text for node in regions if (text := _text(node.xpath("string((.//h1)[1])")))),
+        _text(doc.xpath("string((//h1)[1])")),
+    )
+
+
+def _report_html_page_allowed(doc, page_url, title):
+    document_title = _text(doc.xpath("string((//title)[1])"))
+    return bool(
+        title
+        and _url(page_url)
+        and not _DOCUMENT.search(page_url)
+        and not _ERROR_PAGE.search(document_title or title)
+    )
+
+
 def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=False):
     """Read each physical anchor, including repeated URL/label pairs."""
     doc = _report_document(raw)
@@ -152,53 +193,34 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
         return "", "", False, []
     base = report_link_base(page_url, doc.xpath("string((//base[@href])[1]/@href)"))
     regions = _report_regions(doc)
-    title = next(
-        (text for node in regions if (text := _text(node.xpath("string((.//h1)[1])")))),
-        _text(doc.xpath("string((//h1)[1])")),
-    )
-    document_title = _text(doc.xpath("string((//title)[1])"))
+    title = _report_headline(doc, regions)
     language = _language_code(doc.get("lang"))
     canonical = doc.xpath('string((//link[@rel="canonical"])[1]/@href)')
     normalized = _url(canonical, base=base) if canonical else ""
     identify_page = normalize_url or _report_page_identity
     page_identity = _url(page_url)
     valid_page = (
-        bool(title)
+        _report_html_page_allowed(doc, page_url, title)
         and bool(normalized)
-        and bool(page_identity)
         and identify_page(normalized).rstrip("/") == identify_page(page_identity).rstrip("/")
-        and not _DOCUMENT.search(page_url)
-        and not _ERROR_PAGE.search(document_title or title)
     )
     tree = doc.getroottree()
     links = []
     for position, el, section in _body_anchors(regions or [doc], full_page=not regions):
-        href = el.get("href") or el.get("data") or el.get("src")
-        if not href or href.startswith("#"):
+        reference = _attachment_reference(el, page_url, base)
+        if not reference:
             continue
-        target = _url(href, base=base)
-        if not target or target == page_url:
-            continue
+        href, target = reference
         label = _text(el.text_content() or el.get("title"))[:500]
         mime = el.get("type", "")
-        filename = (el.get("download") or "").strip() if el.tag == "a" else ""
-        pdf_filename = filename if _PDF_FILENAME.fullmatch(filename) else ""
-        pdf_declared = mime.partition(";")[0].strip().lower() == "application/pdf" or bool(
-            pdf_filename
-        )
+        pdf_declared, pdf_filename = _pdf_declaration(el)
         if (
             pdf_downloads_only
             and not pdf_declared
             and (el.tag == "a" or not urlsplit(target).path.lower().endswith(".pdf"))
         ):
             continue
-        anchor_language = _language_code(el.get("hreflang"))
-        if not anchor_language and re.search(
-            r"中文版|中文译[本文]|(?:simplified|traditional) Chinese|Chinese translation",
-            label,
-            re.I,
-        ):
-            anchor_language = "zh"
+        anchor_language = _attachment_language(el, label)
         links.append(
             {
                 "position": position,
@@ -791,6 +813,8 @@ def observe_report_page(
 
 def read_report_artifact(root, version_id, raw_sha256, *, database_url=None, schema=hub.HUB_SCHEMA):
     """Read one known Hub original, its exact Markdown, and its preserved evidence."""
+    from .publication_date_hub import original_date_record
+
     connection = hub._connect(database_url)
     try:
         with connection.cursor(cursor_factory=DictCursor) as cursor:
@@ -813,6 +837,7 @@ def read_report_artifact(root, version_id, raw_sha256, *, database_url=None, sch
                 (version_id, version_id),
             )
             links = [row["payload"] for row in cursor.fetchall()]
+            dates = original_date_record(cursor, version_id)
     finally:
         connection.close()
     exact = hub.content_hub_read_version(url, raw_sha256, database_url, schema=schema)
@@ -823,6 +848,7 @@ def read_report_artifact(root, version_id, raw_sha256, *, database_url=None, sch
         "original_status": status,
         "actual_type": _kind(raw),
         "links": links,
+        **({"date_evidence": dates} if dates else {}),
     }
 
 

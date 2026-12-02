@@ -43,7 +43,7 @@ from .sqlite_schema import (
 
 MANIFEST_FORMAT = "ai_actuarial.content_hub.artifact_manifest"
 HUB_SCHEMA = "content_hub"
-HUB_SCHEMA_VERSION = 8
+HUB_SCHEMA_VERSION = 9
 _MIGRATION_DIR = Path(__file__).with_name("content_hub_migrations")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -2010,6 +2010,8 @@ def ingest_live_article(
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Append one verified live capture with immutable source and version provenance."""
+    from .publication_date_hub import capture_original_dates
+
     schema = _validate_schema(schema)
     if not isinstance(canonical_url, str) or not canonical_url.strip():
         raise ContentHubError("Live article URL is required")
@@ -2114,6 +2116,9 @@ def ingest_live_article(
                     "markdown_sha256": markdown_sha256,
                     "byte_size": len(raw_bytes),
                 }
+                capture_original_dates(
+                    cursor, schema, int(version_row[0]), canonical_url, raw_sha256, raw_bytes
+                )
                 connection.commit()
                 return result
 
@@ -2217,6 +2222,7 @@ def ingest_live_article(
                     raise ContentHubError("Live Markdown variant was not persisted")
             else:
                 markdown_row = None
+            capture_original_dates(cursor, schema, version_id, canonical_url, raw_sha256, raw_bytes)
         connection.commit()
         return {
             "success": True,

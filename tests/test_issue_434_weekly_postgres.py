@@ -17,6 +17,8 @@ from ai_actuarial.api.services.weekly_updates import (
 from ai_actuarial.storage import Storage
 from tests.postgres_helpers import postgres_url_for_path
 from tests.test_issue_267_weekly_explanations import (
+    PERIOD_END,
+    PERIOD_START,
     FakeWeeklyExplanationGenerator,
     _seed_files,
     _snapshot,
@@ -122,9 +124,12 @@ def test_source_and_weekly_guide_share_verified_publication_window(tmp_path):
                 )
     finally:
         storage.close()
-    snapshot = _snapshot(db_path)
     storage = Storage(db)
     try:
+        period = {"period_start": PERIOD_START, "period_end": PERIOD_END}
+        snapshot = storage.publish_weekly_snapshot(
+            period, members=storage.list_file_identities_first_seen_between(**period)
+        )
         storage._conn.execute(
             "UPDATE files SET deleted_at = ? WHERE url = ?",
             ("2026-03-18T00:00:00+00:00", "https://example.com/report-005.pdf"),
