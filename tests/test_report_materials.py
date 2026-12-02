@@ -3580,10 +3580,22 @@ def test_replaced_legacy_version_date_requires_exact_unambiguous_evidence(tmp_pa
         ).fetchone() == [v2["content_version_id"], None if other_version else legacy_date]
 
 
-@pytest.mark.parametrize("history", ["shared", "unshared", "no_blob"])
+@pytest.mark.parametrize(
+    ("history", "overseas_clock"),
+    [
+        ("shared", "same"),
+        ("unshared", "same"),
+        ("no_blob", "same"),
+        ("shared", "imported"),
+        ("shared", "equivalent_offset"),
+        ("shared", "later_microsecond"),
+        ("unshared", "missing"),
+        ("unshared", "invalid"),
+    ],
+)
 @pytest.mark.parametrize("replace_before_sync", [False, True])
 def test_migrated_sites_require_url_local_evidence_of_the_version_date(
-    tmp_path, monkeypatch, history, replace_before_sync
+    tmp_path, monkeypatch, history, overseas_clock, replace_before_sync
 ):
     from contextlib import closing
 
@@ -3648,9 +3660,18 @@ def test_migrated_sites_require_url_local_evidence_of_the_version_date(
                 None,
             )
 
+    overseas_first_seen = "2026-10-16T07:58:53.250729+08:00"
+    overseas_last_seen = {
+        "same": overseas_first_seen,
+        "imported": "2026-05-16T00:45:05.655005+00:00",
+        "equivalent_offset": "2026-10-15T23:58:53.250729+00:00",
+        "later_microsecond": "2026-10-16T07:58:53.250730+08:00",
+        "missing": None,
+        "invalid": "unknown crawl time",
+    }[overseas_clock]
     for target, original_date in (
         ("china", "2026-05-01T12:00:00Z"),
-        ("overseas", "2026-10-15T12:00:00Z"),
+        ("overseas", overseas_first_seen),
     ):
         site = tmp_path / target
         site_db = uninitialized_postgres_url_for_path(site / "db")
@@ -3664,6 +3685,14 @@ def test_migrated_sites_require_url_local_evidence_of_the_version_date(
                     put(storage, PDF, current, "2026-10-01T12:00:00Z", blob=history != "no_blob")
                 else:
                     put(storage, PDF, current, original_date)
+                    if overseas_clock == "later_microsecond":
+                        put(storage, PDF, current, overseas_last_seen)
+                    else:
+                        storage._conn.execute(
+                            "UPDATE files SET last_seen = ? WHERE url = ?",
+                            (overseas_last_seen, PDF),
+                        )
+                    assert storage.get_file_by_url(PDF)["last_seen"] == overseas_last_seen
                 put(storage, PAGE, intro_raw, intro_date, blob=False)
                 assert not storage._conn.table_exists("report_material_url_changes")
                 assert storage.get_file_by_url(PDF)["first_seen"] == original_date
@@ -3690,7 +3719,12 @@ def test_migrated_sites_require_url_local_evidence_of_the_version_date(
                 assert state["material_revision"] == 1 and not state.get("conflicts")
             assert storage.get_file_by_url(PDF)["first_seen"] == original_date
             assert (site / "files" / body["raw_sha256"]).read_bytes() == current
-            date = original_date if target == "overseas" else None
+            date = (
+                original_date
+                if target == "overseas"
+                and overseas_clock in {"same", "imported", "equivalent_offset"}
+                else None
+            )
             assert storage._conn.execute(
                 "SELECT version_id, first_seen FROM report_material_versions WHERE url = ? AND sha256 = ?",
                 (PDF, body["raw_sha256"]),
