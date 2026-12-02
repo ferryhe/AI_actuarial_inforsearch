@@ -10,11 +10,14 @@ from pypdf.errors import PyPdfError
 from .report_materials import (
     _attachment_language,
     _attachment_reference,
+    _australian_dialogue_cover,
+    _australian_report_pdf,
     _body_anchors,
     _inside_navigation,
     _kind,
     _language_code,
     _pdf_declaration,
+    _pdf_title_proof,
     _read_report_pdf,
     _report_document,
     _report_headline,
@@ -945,7 +948,7 @@ def _html_evidence(raw, url, title):
     return language, evidence, None
 
 
-def _pdf_evidence(raw, title):
+def _pdf_evidence(raw, title, url):
     reader, language = _read_report_pdf(raw)
     try:
         page = next(iter(reader.pages), None) if reader is not None else None
@@ -961,19 +964,44 @@ def _pdf_evidence(raw, title):
         if _REFERENCE.search(text) or _PREVIOUS_WORK.search(text):
             cover = cover[:boundary]
             break
+
+    def subject_end(subject, starts):
+        if not subject:
+            return None
+        return next(
+            (
+                start + width
+                for start in starts
+                for width in range(1, 5)
+                if "".join(_title(line) for _, line in cover[start : start + width]) == subject
+            ),
+            None,
+        )
+
     expected = _title(title)
-    end = next(
-        (
-            start + width
-            for start in range(min(4, len(cover)))
-            for width in range(1, 5)
-            if "".join(_title(line) for _, line in cover[start : start + width]) == expected
-        ),
-        None,
-    )
+    leading_lines = range(min(4, len(cover)))
+    end = subject_end(expected, leading_lines)
+    heading, separator, subtitle = title.partition(":")
+    if end is None and separator and _australian_report_pdf(url):
+        main = _title(heading)
+        heading_end = subject_end(main, leading_lines)
+        # The publisher prints the month between the heading and subtitle on this cover.
+        if (
+            heading_end
+            and _pdf_title_proof(reader, expected, cover_title=main)
+            and subject_end(_title(subtitle), range(heading_end, min(heading_end + 8, len(cover))))
+        ):
+            end = heading_end
     if not expected or end is None:
         return language, [], "pdf_cover_title_unconfirmed"
     evidence = []
+    if _australian_report_pdf(url) and _australian_dialogue_cover(
+        _title(reader.metadata.title or "") if reader.metadata else "",
+        expected,
+        [text for _, text in cover],
+    ):
+        index, text = cover[1]
+        evidence.append(_fact("publication", text, text, f"page 1, text line {index}"))
     cover_lines = cover[: end + 10]
     activity_positions = {
         position
@@ -1027,7 +1055,7 @@ def extract_original_dates(raw, url, title):
     if kind == "html":
         language, evidence, reason = _html_evidence(raw, url, title)
     elif kind == "pdf":
-        language, evidence, reason = _pdf_evidence(raw, title)
+        language, evidence, reason = _pdf_evidence(raw, title, url)
     else:
         language, evidence, reason = "", [], "unsupported_original_format"
     facts = [item for item in evidence if item]

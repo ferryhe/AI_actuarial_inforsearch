@@ -1,0 +1,2900 @@
+import datetime as dt
+
+from ai_actuarial import collection_catalog as catalog
+
+ENTRY = "https://publisher.example/reports/"
+PARENT_2 = ENTRY + "?page=2"
+
+
+def body(*links, tail=""):
+    anchors = "".join(f'<a href="{url}">{label}</a>' for url, label in links)
+    return f"<main>{anchors}{tail}</main>".encode()
+
+
+def parse(raw, parent=ENTRY):
+    rule = catalog.Scope(ENTRY, r"^/reports/[^?]+")
+    return catalog.parse_catalog_page(rule, parent, raw, {}, lambda url: url)
+
+
+def entries(raw, parent=ENTRY):
+    return parse(raw, parent)[0]
+
+
+def test_inventory_ab_reordering_label_and_second_parent_do_not_recount_material():
+    html_a = body(("/reports/old/", "Old report"), ("/reports/y.pdf", "Report Y"))
+    first = entries(html_a)
+    assert catalog.compare_entries(None, first) == []
+    reordered = entries(body(("/reports/y.pdf", " Report   Y "), ("/reports/old/", "Old report")))
+    assert catalog.compare_entries(first, reordered) == []
+    assert catalog.compare_entries(first, first) == []
+
+    html_b = body(
+        ("/reports/old/", "Old report"),
+        ("/reports/old/", "Old report – New Chinese Translation"),
+        ("/reports/y.pdf", "Report Y"),
+        ("/reports/new/", "New Report"),
+        ("/reports/download.pdf", "New direct PDF"),
+    )
+    second = entries(html_b) + entries(body(("/reports/old/", "Old report")), PARENT_2)
+    changes = catalog.compare_entries(first, second)
+    assert [change["change"] for change in changes].count("new_url") == 2
+    assert [change["change"] for change in changes].count("new_label") == 1
+    assert [change["change"] for change in changes].count("new_parent") == 1
+    assert [row["candidate_state"] for row in changes if row["change"] == "new_label"] == [
+        "version_review"
+    ]
+    assert catalog.compare_entries(second, second) == []
+
+
+def test_pagination_move_is_zero_and_extra_parent_still_has_evidence():
+    first = entries(body(("/reports/x.pdf", "Report X")), ENTRY)
+    second = entries(body(("/reports/y.pdf", "Report Y")), PARENT_2)
+    original = first + second
+    moved = [
+        {**first[0], "parent_url": PARENT_2},
+        {**second[0], "parent_url": ENTRY},
+    ]
+    assert catalog.compare_entries(original, moved) == []
+    assert [row["change"] for row in catalog.compare_entries(original, original + moved)] == [
+        "new_parent",
+        "new_parent",
+    ]
+    independent = "https://publisher.example/publications/"
+    (change,) = catalog.compare_entries(original, [*moved, {**first[0], "parent_url": independent}])
+    assert (change["change"], change["parent_url"]) == ("new_parent", independent)
+
+
+def test_inventory_pagination_cannot_confuse_report_links_and_empty_placeholder():
+    rows, next_pages = parse(
+        body(("/reports/old/", "Old report"), tail='<a rel="next" href="?page=2">Next</a>')
+    )
+    assert [row["url"] for row in rows] == ["https://publisher.example/reports/old/"]
+    assert next_pages == [PARENT_2]
+    assert not entries(b"<main><h1>Demo</h1><p>Under construction</p></main>")
+
+
+def test_snapshot_advance_and_queue_are_replay_safe_and_scope_bound():
+    inventory = {}
+    day = dt.datetime(2026, 12, 2, tzinfo=dt.timezone.utc).isoformat()
+    scope = catalog.Scope(ENTRY, r"^/reports/[^?]+")
+    a = entries(body(("/reports/old/", "Old report")))
+    b = a + entries(body(("/reports/new.pdf", "New Report")))
+    first = catalog.finish_scope(inventory, scope, "R1", day, a, [])
+    assert first["changes"] == []
+    assert len(inventory["candidates"]) == 1
+    second = catalog.finish_scope(inventory, scope, "R2", day, b, [])
+    assert [row["change"] for row in second["changes"]] == ["new_url"]
+    assert len(inventory["candidates"]) == 2
+    assert catalog.finish_scope(inventory, scope, "R2", day, b, []) == second
+    pending = catalog.catalog_candidates(inventory)
+    assert [row["discovery_metadata"]["catalog_lane"] for row in pending] == [
+        "changed",
+        "history",
+    ]
+    changed = catalog.Scope(ENTRY, r"^/reports/new")
+    assert catalog.finish_scope(inventory, changed, "R3", day, b[1:], [])["changes"] == []
+    assert inventory["scopes"][catalog.scope_key(scope)]["baseline"] == "R2"
+    assert len(inventory["candidates"]) == 2
+
+
+def test_catalog_resume_keeps_complete_baseline_and_preserves_partial_original(
+    tmp_path, monkeypatch
+):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.Site("probe", "collect", (ENTRY,), ("publisher.example",), 0)
+    scope = catalog.Scope(ENTRY, r"^/reports/[^?]+")
+    monkeypatch.setitem(runtime.SITES, site.site_id, site)
+    monkeypatch.setitem(runtime.SITE_SKILLS, "probe", ("en", (scope,)))
+    state_root = tmp_path / "state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_root)
+    html_a = body(("/reports/old/", "Original"))
+    html_b = body(("/reports/old/", "Original"), tail='<a rel="next" href="?page=2">Next</a>')
+    second = body(("/reports/new.pdf", "New direct PDF"))
+
+    class FixtureCrawler:
+        def __init__(self, responses):
+            self.responses = responses
+            self.paths = []
+
+        def _request(self, url, **_kwargs):
+            self.paths.append(url)
+            result = self.responses[url]
+            if isinstance(result, Exception):
+                raise result
+            return result, {"content-type": "text/html"}, url
+
+    initial = runtime._load_state(state_root)
+    inventory, a = runtime._observe_catalog_scopes(
+        site, "2026-12-02", initial, FixtureCrawler({ENTRY: html_a}), tmp_path
+    )
+    original = inventory["scopes"][catalog.scope_key(scope)]["baseline"]
+    failed = FixtureCrawler(
+        {ENTRY: html_b, PARENT_2: runtime.RequestBudgetExceeded("fixture pause")}
+    )
+    _, interrupted = runtime._observe_catalog_scopes(site, "2026-12-03", initial, failed, tmp_path)
+    assert interrupted["status"] == "pending"
+    assert interrupted["scopes"][0]["resume_url"] == PARENT_2
+    assert inventory["scopes"][catalog.scope_key(scope)]["baseline"] == original
+    assert interrupted["changes"] == []
+    restored_head = body(
+        ("/reports/old/", "Original"),
+        ("/reports/head.pdf", "New front-page report"),
+        tail='<a rel="next" href="?page=2">Next</a>',
+    )
+    resumed = FixtureCrawler({ENTRY: restored_head, PARENT_2: second})
+    inventory, b = runtime._observe_catalog_scopes(
+        site, "2026-12-04", runtime._load_state(state_root), resumed, tmp_path
+    )
+    assert resumed.paths == [ENTRY, PARENT_2]
+    assert b["scopes"][0]["revalidated_resume_url"] == PARENT_2
+    assert b["scopes"][0]["previous_snapshot_id"] == a["run_id"]
+    assert b["scopes"][0]["observation_run_id"] == interrupted["run_id"]
+    assert [(change["change"], change["url"]) for change in b["changes"]] == [
+        ("new_url", "https://publisher.example/reports/head.pdf"),
+        ("new_url", "https://publisher.example/reports/new.pdf"),
+    ]
+    assert len(inventory["candidates"]) == 3
+    assert all(row["parent_sha256"] for row in b["changes"])
+
+    third = FixtureCrawler({ENTRY: restored_head, PARENT_2: second})
+    _, repeated = runtime._observe_catalog_scopes(
+        site, "2026-12-05", runtime._load_state(state_root), third, tmp_path
+    )
+    assert repeated["changes"] == []
+    offline = runtime._replay_catalog(
+        site.site_id, runtime._load_state(state_root), repeated["run_id"]
+    )
+    assert offline["http_requests"] == 0
+    assert offline["scopes"][0]["status"] == "verified"
+
+
+def test_istituto_placeholder_and_restored_directory_leave_distinct_receipts(tmp_path, monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.SITES["istituto-italiano-degli-attuari"]
+    url = runtime.SITE_SKILLS[site.site_id][1][0].url
+    contents = iter(
+        [
+            b"<body><p>This is a free demo result from the Wayback Machine Downloader.</p></body>",
+            body(("/pubblicazioni/annali/", "Annali dell'Istituto")),
+            body(
+                ("/pubblicazioni/annali/", "Annali dell'Istituto"), ("/giornale-1.pdf", "Nuovo PDF")
+            ),
+            body(
+                ("/pubblicazioni/annali/", "Annali dell'Istituto"), ("/giornale-1.pdf", "Nuovo PDF")
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        runtime._BudgetCrawler,
+        "_request",
+        lambda *args, **kwargs: (
+            next(contents),
+            {"content-type": "text/html"},
+            url,
+        ),
+    )
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "state.json")
+    config = {"data_root": str(tmp_path), "state_root": str(tmp_path)}
+    receipts = []
+    for day in range(2, 6):
+        state = runtime._load_state(tmp_path / "state.json")
+        receipts.append(
+            runtime._run_site(
+                site.site_id, f"2026-12-0{day}", config, state, None, observe_only=True
+            )
+        )
+    first, restored, changed, replay = (r["catalog_runs"][0] for r in receipts)
+    assert not first["changes"] and first["status"] == "pending"
+    assert first["scopes"][0]["resume_url"] == url
+    assert not restored["changes"] and restored["status"] == "complete"
+    assert replay["changes"] == []
+    assert [row["kind"] for row in changed["changes"]] == ["file"]
+    assert len({r["catalog_runs"][0]["run_id"] for r in receipts}) == 4
+    archive = runtime._load_state(tmp_path / "state.json")["sites"][site.site_id]["catalog"]
+    assert len(archive["candidates"]) == 2
+    report = runtime._load_flow_module().make_report(
+        dt.date(2026, 12, 5), runtime._load_receipts(tmp_path / "receipts")
+    )
+    assert not report["catalog_week"]["new_material_ids"]
+    assert len(report["catalog_week"]["rounds"]) == 4
+    assert (
+        next(row for row in report["site_statuses"] if row["site_id"] == site.site_id)["state"]
+        == "partial"
+    )
+
+
+def test_budget_counts_robots_redirect_failure_and_blocks_send_before_exhaustion(
+    tmp_path, monkeypatch
+):
+    import ipaddress
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from urllib.parse import urlsplit
+
+    import pytest
+
+    from ai_actuarial import crawler as base
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial.security.url_safety import SafeUrlResolution
+
+    seen = []
+    responses = {
+        "/robots.txt": (200, None, b"User-agent: *\nDisallow: /forbidden\n"),
+        "/dir/": (302, "/moved/", b""),
+        "/moved/": (503, None, b""),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            seen.append(self.path)
+            status, target, raw = responses[self.path]
+            self.send_response(status)
+            if target:
+                self.send_header("Location", target)
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    origin = f"http://publisher.example:{port}"
+
+    def resolver(url):
+        return SafeUrlResolution(url, urlsplit(url).hostname, (ipaddress.ip_address("127.0.0.1"),))
+
+    monkeypatch.setattr(base, "resolve_safe_http_url", resolver)
+    monkeypatch.setattr(base, "_CURL_CFFI_AVAILABLE", False)
+    crawler = runtime._new_crawler(tmp_path)
+    crawler.begin_site(3)
+    crawler.catalog_site = runtime.Site(
+        "probe", "collect", (origin + "/dir/",), ("publisher.example",), 0
+    )
+    try:
+        with pytest.raises(RuntimeError, match="HTTP Error 503"):
+            crawler._request(origin + "/dir/", delay_seconds=0)
+        with pytest.raises(runtime.RuntimeErrorSafe, match="robots.txt disallows"):
+            crawler._request(origin + "/forbidden", delay_seconds=0)
+        with pytest.raises(runtime.RequestBudgetExceeded):
+            crawler._request(origin + "/dir/", delay_seconds=0)
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    assert seen == ["/robots.txt", "/dir/", "/moved/"]
+    assert crawler.request_counts == {"robots": 1, "directory": 1, "redirect": 1}
+
+
+def test_confirmed_hub_material_and_target_receipts_drive_the_catalog_week(tmp_path, monkeypatch):
+    import hashlib
+
+    from ai_actuarial import content_hub as hub
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import publication_date_hub, report_materials
+    from tests.test_report_materials import (
+        PAGE,
+        PDF,
+        TITLE,
+        _database,
+        _ingest,
+        _page,
+        _pdf,
+        _schema,
+    )
+
+    db = _database(tmp_path, "catalog-material-test")
+    schema = _schema(db)
+    hub.apply_content_hub_schema(db, schema=schema)
+    root = tmp_path / "hub"
+    pdf = _pdf(b"body")
+    page = _page().replace(
+        b"</main>", b'<p>Published <time datetime="2026-11-09">November 9, 2026</time></p></main>'
+    )
+    body_result = _ingest(db, root, PDF, pdf, markdown="## Body")
+    page_result = _ingest(db, root, PAGE, page, markdown="## Introduction")
+    links = report_materials.observe_report_page(
+        root,
+        {"url": PAGE, "sha256": page_result["raw_sha256"]},
+        {PDF: {"url": PDF, "sha256": body_result["raw_sha256"], "status": "fetched"}},
+        database_url=db,
+        schema=schema,
+        live=True,
+    )
+    assert any(row["status"] == "confirmed" for row in links["links"])
+    version_body, version_page = map(
+        str, (body_result["content_version_id"], page_result["content_version_id"])
+    )
+    monkeypatch.setattr(
+        runtime,
+        "catalog_material_members",
+        lambda ids, db_url: (report_materials.catalog_material_members(ids, db_url, schema=schema)),
+    )
+    read_original_dates = publication_date_hub.catalog_original_publications
+    monkeypatch.setattr(
+        publication_date_hub,
+        "catalog_original_publications",
+        lambda ids, db_url: (read_original_dates(ids, db_url, schema=schema)),
+    )
+    records = {}
+    for url, raw, result in [(PAGE, page, page_result), (PDF, pdf, body_result)]:
+        version = result["content_version_id"]
+        full = hub.content_hub_read_version(url, result["raw_sha256"], db, schema=schema)
+        assert full and full["markdown"].startswith("## ")
+        key = runtime._file_key(url, result["raw_sha256"])
+        records[key] = {
+            "url": url,
+            "raw_sha256": hashlib.sha256(raw).hexdigest(),
+            "content_version_id": version,
+            "hub_version": full,
+            "title": TITLE,
+            "detected_kind": "html" if url == PAGE else "pdf",
+        }
+    page_key = runtime._file_key(PAGE, page_result["raw_sha256"])
+    inventory = {"candidates": {PAGE: {"article_key": page_key, "lane": "changed"}}}
+    for site, parent in (
+        ("soa", "https://www.soa.org/research/"),
+        ("alternate", "https://www.naa.org/proceedings/"),
+    ):
+        runtime._remember_catalog_version_source(
+            records[page_key],
+            {"parent_url": parent, "version_hint": page_result["raw_sha256"]},
+            site,
+        )
+    target_dates = {"china": "2026-12-03T06:00:00-05:00", "overseas": "2026-12-04T06:00:00-05:00"}
+    state = {
+        "articles": records,
+        "target_acks": {
+            runtime._target_ack_key(target, item): {
+                "status": "acknowledged",
+                "ready_pending": False,
+                "ack": {"first_seen": first_seen},
+            }
+            for target, first_seen in target_dates.items()
+            for item in records.values()
+        },
+    }
+    processing = {
+        "database": {"new_version_ids": [version_page], "duplicate_version_ids": [version_body]}
+    }
+    events = runtime._catalog_material_events(
+        state,
+        inventory,
+        {"downloads": list(records.values())},
+        processing,
+        {"targets": target_dates},
+        db,
+        preview=False,
+    )
+    assert len({row["material_id"] for row in events}) == 1
+    assert {row["event"] for row in events} == {"supplement", "reused"}
+    supplement = next(row for row in events if row["event"] == "supplement")
+    assert [row["source_site"] for row in supplement["sources"]] == ["soa", "alternate"]
+    assert set(supplement["targets"]) == set(target_dates)
+    assert {
+        target: ack["original_first_seen"] for target, ack in supplement["targets"].items()
+    } == target_dates
+    for ack in supplement["targets"].values():
+        assert ack["receipt_id"] and ack["status"] == "acknowledged"
+        assert ack["material_status"] == "pending"
+        assert "first_seen" not in ack and "verified_publication_date" not in ack
+
+    plans = runtime._load_flow_module()
+    run = {
+        "run_id": "a" * 64,
+        "status": "complete",
+        "changes": [],
+        "observation_only": False,
+        "material_events": events,
+    }
+    receipt = {"catalog_runs": [run]}
+    weekly = plans._catalog_week(
+        dt.date(2026, 12, 5),
+        {
+            ("2026-12-02", "soa"): receipt,
+            ("2026-12-03", "cia-ica"): receipt,
+        },
+    )
+    assert weekly["new_material_ids"] == []
+    assert weekly["supplement_versions"] == [version_page]
+    assert all(not row["material_ids"] for row in weekly["targets"].values())
+
+
+def test_existing_weekly_cli_uses_the_closed_utc_window(tmp_path, monkeypatch, capsys):
+    import json
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import local_weekly_publication as relay
+
+    root = tmp_path / "receipt-state"
+    receipts = root / "receipts"
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "state_root": str(root),
+                "data_root": str(root),
+                "hub_connection_file": str(root / "unused"),
+                "targets": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for day, observed, prefix in [
+        ("2026-12-02", "2026-12-02T09:00:00+00:00", "a"),
+        # Same plan date, but observation took place just after the closed UTC period.
+        ("2026-12-03", "2026-12-07T00:00:00+00:00", "b"),
+    ]:
+        runtime._write_receipt(
+            receipts,
+            day,
+            "soa",
+            {"catalog": runtime._receipt_stage("succeeded")},
+            [],
+            None,
+            catalog_run={
+                "run_id": prefix * 64,
+                "site_id": "soa",
+                "date_local": day,
+                "observed_at": observed,
+                "status": "complete",
+                "scopes": [
+                    {
+                        "status": "complete",
+                        "scope_id": catalog.scope_key(scope),
+                        "url": scope.url,
+                        "snapshot_id": prefix * 64,
+                        "observation_run_id": prefix * 64,
+                        "observation_owner": "soa",
+                        "entry_count": 1,
+                        "page_count": 1,
+                    }
+                    for scope in runtime.SITE_SKILLS["soa"][1]
+                ],
+                "changes": [],
+                "history_remaining": 1,
+                "observation_only": True,
+                "request_count": 2,
+                "request_limit": 30,
+                "request_breakdown": {"directory": 2},
+            },
+        )
+    period_start = "2026-11-30T00:00:00+00:00"
+    period_end = "2026-12-07T00:00:00+00:00"
+    monkeypatch.setattr(
+        relay,
+        "_export_source",
+        lambda *_args, **_kwargs: {
+            "pending_reason": "fixture source guide pending",
+        },
+    )
+    relay.main(
+        [
+            "preview",
+            "--config",
+            str(config),
+            "--period-start",
+            period_start,
+            "--period-end",
+            period_end,
+            "--json",
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "pending"
+    assert result["period_end"] == period_end
+    assert [row["run_id"] for row in result["catalog_week"]["rounds"]] == ["a" * 64]
+    assert not result["catalog_week"]["new_material_ids"]
+
+
+def test_existing_daily_cli_hands_catalog_candidates_to_normal_collection(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from tests.test_source_portal_daily import _processed
+
+    flow = runtime._load_flow_module()
+    day = dt.date(2026, 12, 2)
+    planned = flow.make_plan(day)["baseline_sites"]
+    for site_id in planned:
+        host = runtime.SITES[site_id].hosts[0]
+        scope = catalog.Scope(f"https://{host}/reports/", r"^/reports/[^/]")
+        monkeypatch.setitem(runtime.SITE_SKILLS, site_id, ("en", (scope,)))
+
+    def observe(self, url, **kwargs):
+        self.site_attempts += 1
+        self.request_counts["directory"] = 1
+        return (
+            body(("/reports/confirmed.pdf", "Historic report")),
+            {"content-type": "text/html"},
+            url,
+        )
+
+    monkeypatch.setattr(runtime._BudgetCrawler, "_request", observe)
+    monkeypatch.setattr(runtime, "_connection_url", lambda *_args: "fixture-hub")
+    handed_off = []
+
+    def collect(
+        site, _state, crawler, _root, _site_state, *, initial_frontier, preserve_budget, **kwargs
+    ):
+        assert preserve_budget and crawler.site_attempts == 1
+        assert initial_frontier[0]["kind"] == "document"
+        assert initial_frontier[0]["discovery_metadata"]["catalog_lane"] == "history"
+        handed_off.append(site.site_id)
+        return {
+            "downloads": [],
+            "errors": [],
+            "request_count": 1,
+            "request_limit": 30,
+            "frontier_remaining": 1,
+            "budget_exhausted": False,
+        }
+
+    monkeypatch.setattr(runtime, "_capture", collect)
+    monkeypatch.setattr(runtime, "_process_articles", lambda *a, **k: _processed())
+    monkeypatch.setattr(runtime, "_persist_report_observations", lambda *a, **k: 0)
+    monkeypatch.setattr(runtime, "_sync_report_materials", lambda *a, **k: {})
+    monkeypatch.setattr(runtime, "_sync_original_dates", lambda *a, **k: {})
+    monkeypatch.setattr(runtime, "_queue_source_portal_annotation_changes", lambda *a, **k: None)
+    monkeypatch.setattr(runtime, "_sync_source_portals", lambda *a, **k: {})
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "state_root": str(tmp_path),
+                "data_root": str(tmp_path),
+                "hub_connection_file": str(tmp_path / "fixture-hub"),
+                "targets": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        runtime.main(
+            [
+                "run-daily",
+                "--date",
+                day.isoformat(),
+                "--config",
+                str(config),
+                "--reconcile-limit",
+                "0",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    output = json.loads(capsys.readouterr().out)
+    assert handed_off == planned
+    assert output["run_count"] == 6
+    assert all(run["catalog_runs"][0]["status"] == "complete" for run in output["runs"])
+    assert all(run["catalog_runs"][0]["material_events"] == [] for run in output["runs"])
+
+
+def test_durable_catalog_outbox_delivers_interrupted_diff_once(tmp_path, monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.SITES["soa"]
+    scope = catalog.Scope("https://www.soa.org/reports/", r"^/reports/")
+    archive = tmp_path / "runtime-state.json"
+    receipts = tmp_path / "receipts"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", archive)
+    monkeypatch.setitem(runtime.SITE_SKILLS, site.site_id, ("en", (scope,)))
+
+    class Reader:
+        def __init__(self, content):
+            self.content = content
+
+        def _request(self, url, **_kwargs):
+            return self.content, {"content-type": "text/html"}, url
+
+    state = runtime._load_state(archive)
+    a = body(("/reports/y.pdf", "Report Y"))
+    b = body(("/reports/y.pdf", "Report Y"), ("/reports/x.pdf", "Report X"))
+    runtime._observe_catalog_scopes(site, "2026-12-02", state, Reader(a), tmp_path)
+    _, failed = runtime._observe_catalog_scopes(site, "2026-12-02", state, Reader(b), tmp_path)
+    assert not list(receipts.rglob("*.json"))
+    state = runtime._load_state(archive)
+    inventory = state["sites"]["soa"]["catalog"]
+    assert len(runtime._flush_catalog_receipts(receipts, state, inventory)) == 2
+    assert not runtime._flush_catalog_receipts(receipts, runtime._load_state(archive), inventory)
+    receipt = runtime._load_receipts(receipts)["2026-12-02", "soa"]
+    [change_run] = [run for run in receipt["catalog_runs"] if run["changes"]]
+    assert change_run["observation_only"]
+    assert change_run["run_id"] == failed["run_id"]
+    assert change_run["changes"][0]["url"] == "https://www.soa.org/reports/x.pdf"
+    _, replay = runtime._observe_catalog_scopes(site, "2026-12-02", state, Reader(b), tmp_path)
+    assert not replay["changes"]
+
+
+def test_run_site_preview_keeps_official_catalog_and_capture_work(tmp_path, monkeypatch, capsys):
+    import json
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from tests.test_source_portal_daily import _processed
+
+    site = "istituto-italiano-degli-attuari"
+    scope = runtime.SITE_SKILLS[site][1][0]
+    new_url = scope.url + "giornale-1.pdf"
+    saved_url = scope.url + "saved-pending.pdf"
+    state_root = tmp_path / "state"
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "state_root": str(state_root),
+                "data_root": str(tmp_path / "cas"),
+                "hub_connection_file": str(tmp_path / "hub"),
+                "targets": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    saved_path = state_root / "runtime-state.json"
+    receipts = state_root / "receipts"
+    listing = body(("/pubblicazioni/annali/", "Annali dell’Istituto"))
+    delivered = []
+    requested = []
+    fail = False
+
+    def fetch(crawler, url, **_kwargs):
+        crawler._account_http(url)
+        requested.append(url)
+        if url == scope.url:
+            if fail:
+                raise RuntimeError("HTTP Error 503")
+            return listing, {"content-type": "text/html"}, url
+        return body(), {"content-type": "text/html"}, url
+
+    def download(crawler, url, directory, **_kwargs):
+        crawler._account_http(url)
+        requested.append(url)
+        raw = b"%PDF-1.4\n% capture fixture\n"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "fixture.pdf"
+        path.write_bytes(raw)
+        return (
+            path,
+            {"content-type": "application/pdf"},
+            url,
+            runtime.hashlib.sha256(raw).hexdigest(),
+            len(raw),
+        )
+
+    def process(_site, state, *_args, preview, **_kwargs):
+        if not preview:
+            origin = state["active_catalog_material_run"]
+            for row in state["articles"].values():
+                if row["url"] == new_url and row["stage"] == "downloaded":
+                    delivered.append(origin["run_id"])
+                    row["stage"] = "complete"
+        return _processed()
+
+    monkeypatch.setattr(runtime._BudgetCrawler, "_request", fetch)
+    monkeypatch.setattr(runtime._BudgetCrawler, "_download_file", download)
+    monkeypatch.setattr(runtime, "_process_articles", process)
+    monkeypatch.setattr(runtime, "_connection_url", lambda _path: "fixture-hub")
+    monkeypatch.setattr(runtime, "_persist_report_observations", lambda *_args: 0)
+    monkeypatch.setattr(runtime, "_sync_report_materials", lambda *_args: {})
+    monkeypatch.setattr(runtime, "_sync_original_dates", lambda *_args: {})
+    monkeypatch.setattr(
+        runtime, "_queue_source_portal_annotation_changes", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(runtime, "_sync_source_portals", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(runtime, "_write_catalog_source_sightings", lambda *_args, **_kwargs: [])
+
+    def run(day, *args):
+        code = runtime.main(
+            ["run-site", "--site", site, "--date", day, "--config", str(config), "--json", *args]
+        )
+        return code, json.loads(capsys.readouterr().out)
+
+    def official():
+        return saved_path.read_bytes(), {
+            path.name: path.read_bytes() for path in receipts.rglob("*.json")
+        }
+
+    initial_code, initial = run("2026-12-02")
+    assert initial_code == 0
+    official_a = initial["catalog_runs"][0]["run_id"]
+    saved = runtime._load_state(saved_path)
+    catalog_state = saved["sites"][site]
+    catalog_state["catalog_frontier"]["retry_queue"] = [
+        {
+            "url": saved_url,
+            "kind": "document",
+            "referrer": scope.url,
+            "title": "Saved pending document",
+            "attempts": 1,
+            "discovery_metadata": {"catalog_lane": "history"},
+        }
+    ]
+    runtime._atomic_json(saved_path, saved)
+    formal_state = official()
+
+    listing = body(("/pubblicazioni/annali/", "Annali dell’Istituto"), (new_url, "Nuovo PDF"))
+    code, peek = run("2026-12-03", "--preview")
+    (preview_run,) = peek["catalog_runs"]
+    assert code == 0 and preview_run["changes"][0]["url"] == new_url
+    assert preview_run["scopes"][0]["previous_snapshot_id"] == official_a
+    assert official() == formal_state and not delivered
+    assert saved_url in requested and new_url in requested
+
+    code, stopped = run("2026-12-03", "--preview", "--request-limit", "1")
+    assert code == 3 and stopped["stages"]["downloaded"]["request_budget"]["paused"]
+    assert official() == formal_state
+    fail = True
+    code, stopped = run("2026-12-03", "--preview")
+    assert code in {2, 3} and stopped["catalog_runs"][0]["status"] == "pending"
+    assert official() == formal_state
+    fail = False
+
+    code, live = run("2026-12-03")
+    assert code == 0
+    report = runtime._load_flow_module().make_report(
+        dt.date(2026, 12, 3), runtime._load_receipts(receipts)
+    )
+    (actual,) = [
+        row for row in report["catalog_week"]["rounds"] if row["date_local"] == "2026-12-03"
+    ]
+    (production,) = live["catalog_runs"]
+    assert production["run_id"] != preview_run["run_id"]
+    assert production["scopes"][0]["previous_snapshot_id"] == official_a
+    assert actual["run_id"] == production["run_id"] and actual["changes"] == 1
+    assert delivered == [production["run_id"]]
+    code, repeat = run("2026-12-03")
+    assert code == 0 and not repeat["catalog_runs"][-1]["changes"]
+    assert delivered == [production["run_id"]]
+
+
+def test_run_daily_preview_only_reads_a_plan_with_or_without_saved_state(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("plan preview opened the Hub or made a source run")
+
+    monkeypatch.setattr(runtime, "_connection_url", unexpected)
+    monkeypatch.setattr(runtime, "_run_site", unexpected)
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "state_root": str(tmp_path),
+                "data_root": str(tmp_path / "cas"),
+                "hub_connection_file": str(tmp_path / "hub"),
+                "targets": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    state_path = tmp_path / "runtime-state.json"
+    for date in ("2026-11-01", "2026-12-03"):
+        before = state_path.read_bytes() if state_path.exists() else None
+        code = runtime.main(
+            ["run-daily", "--date", date, "--config", str(config), "--preview", "--json"]
+        )
+        result = json.loads(capsys.readouterr().out)
+        assert code == 0 and result["preview"] and len(result["runs"]) == 6
+        assert all(row["preview"] and "catalog_runs" not in row for row in result["runs"])
+        assert (state_path.read_bytes() if state_path.exists() else None) == before
+        assert not (tmp_path / "receipts").exists()
+        if before is None:
+            state_path.write_text(
+                '{"schema_version":1,"sites":{},"articles":{},"target_acks":{},"backlog_cursor":2}\n',
+                encoding="utf-8",
+            )
+
+
+def test_current_receipt_requires_verified_catalog_but_historical_result_is_readable(
+    tmp_path, monkeypatch
+):
+    import pytest
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    scope = catalog.Scope(ENTRY, r"^/reports/")
+    monkeypatch.setitem(runtime.SITE_SKILLS, "soa", ("en", (scope,)))
+    stages = {name: runtime._receipt_stage("succeeded", count=0) for name in flow.COUNT_STAGES}
+    for target in flow.ACK_STAGES:
+        stages[target] = {
+            "status": "succeeded",
+            "acknowledged": 0,
+            "pending": 0,
+            "failed": 0,
+            "ready_status": "succeeded",
+        }
+    dates = {
+        day: runtime._write_receipt(tmp_path, day, "soa", stages, [], None)
+        for day in ("2026-12-01", "2026-12-02")
+    }
+    assert flow._effective_status(dates["2026-12-01"])[0] == "succeeded"
+    assert dates["2026-12-02"]["run_status"] == "succeeded"
+    assert flow._effective_status(dates["2026-12-02"])[0] == "partial"
+    stale = {
+        "run_id": "d" * 64,
+        "site_id": "soa",
+        "date_local": "2026-12-02",
+        "observed_at": "2026-12-02T11:00:00+00:00",
+        "status": "complete",
+        "scopes": [
+            {
+                "scope_id": catalog.scope_key(scope),
+                "url": ENTRY,
+                "status": "pending",
+                "resume_url": PARENT_2,
+                "error": "timeout",
+            }
+        ],
+        "changes": [],
+        "history_remaining": None,
+        "observation_only": False,
+        "request_count": 2,
+        "request_limit": 30,
+        "request_breakdown": {"directory": 2},
+    }
+    with pytest.raises(ValueError, match="contradicts"):
+        runtime._write_receipt(
+            tmp_path,
+            stale["date_local"],
+            "soa",
+            {**stages, "catalog": runtime._receipt_stage("succeeded")},
+            [],
+            None,
+            catalog_run=stale,
+        )
+
+
+def test_captured_url_translation_review_survives_identical_catalog():
+    scope = catalog.Scope(ENTRY, r"^/reports/[^?]+")
+    a = entries(body(("/reports/y.pdf", "Report Y")))
+    b = entries(
+        body(("/reports/y.pdf", "Report Y"), ("/reports/y.pdf", "Report Y – Chinese Translation"))
+    )
+    inventory = {}
+    observed = "2026-12-02T11:00:00+00:00"
+    catalog.finish_scope(inventory, scope, "original", observed, a, [])
+    item = inventory["candidates"]["https://publisher.example/reports/y.pdf"]
+    item["state"] = "captured"
+    original = catalog.finish_scope(inventory, scope, "translated", observed, b, [])
+    assert [row["candidate_state"] for row in original["changes"]] == ["version_review"]
+    replay = catalog.finish_scope(inventory, scope, "unchanged", observed, b, [])
+    assert not replay["changes"] and not catalog.catalog_candidates(inventory)
+    [review] = inventory["translation_reviews"].values()
+    assert review["status"] == "pending" and review["run_id"] == "translated"
+    assert item["state"] == "captured"
+
+
+def test_target_material_date_and_delayed_receipt_require_native_readback(tmp_path, monkeypatch):
+    import hashlib
+    from contextlib import closing
+
+    from ai_actuarial import content_hub as hub
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import local_collection_target_worker as worker
+    from ai_actuarial import publication_date_hub, report_materials
+    from ai_actuarial.publication_date_site import apply_date_projection
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _cover, _write_original
+    from tests.test_report_materials import PAGE, PDF, TITLE, _database, _page, _schema
+
+    db = _database(tmp_path, "catalog-native-hub")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(**opts)
+    markdown = "# " + TITLE
+    originals = {
+        PAGE: _page(),
+        PDF: _cover(TITLE, TITLE, "Published: November 30, 2026"),
+    }
+    records = {}
+    for url, source in originals.items():
+        receipt = hub.ingest_live_article(
+            canonical_url=url,
+            source_page_url=PAGE,
+            source_site="soa",
+            title=TITLE,
+            raw_bytes=source,
+            markdown=markdown,
+            content_type="application/pdf" if url == PDF else "text/html",
+            data_root=tmp_path / "hub",
+            **opts,
+        )
+        key = runtime._file_key(url, receipt["raw_sha256"])
+        records[key] = {
+            "url": url,
+            "raw_sha256": receipt["raw_sha256"],
+            "hub_version": {
+                "content_version_id": receipt["content_version_id"],
+                "markdown_sha256": None,
+            },
+            "markdown_sha256": hashlib.sha256(markdown.encode()).hexdigest(),
+            "catalog_material_origin": {
+                "new_version": str(receipt["content_version_id"]),
+                "run_id": "b" * 64,
+                "site_id": "soa",
+                "date_local": "2026-12-02",
+                "observed_at": "2026-12-02T11:00:00+00:00",
+            },
+        }
+    page, pdf = records.values()
+    lookup = report_materials.observe_report_page(
+        tmp_path / "hub",
+        {"url": PAGE, "sha256": page["raw_sha256"]},
+        {PDF: {"url": PDF, "sha256": pdf["raw_sha256"], "status": "fetched"}},
+        live=True,
+        **opts,
+    )
+    assert lookup["links"][0]["status"] == "confirmed"
+
+    def site_storage(site):
+        path = tmp_path / site
+        return Storage(postgres_url_for_path(path / "native"), data_root=path)
+
+    def deliver(site, urls, seen, *, project=False):
+        with closing(site_storage(site)) as storage:
+            for url in urls:
+                row = page if url == PAGE else pdf
+                _write_original(
+                    storage,
+                    url,
+                    originals[url],
+                    {**row["hub_version"], "raw_sha256": row["raw_sha256"]},
+                    seen,
+                    title=TITLE,
+                    markdown=markdown,
+                )
+                key = runtime._target_ack_key(site, {**row, **row["hub_version"]})
+                state["target_acks"][key] = {"status": "acknowledged", "ack": {"first_seen": seen}}
+        if project:
+            for apply, list_page in (
+                (apply_material_projection, report_materials.material_projection_page),
+                (apply_date_projection, publication_date_hub.date_projection_page),
+            ):
+                apply(
+                    {"schema_version": 1, "target": site, "events": list_page(0, **opts)},
+                    storage_factory=lambda: site_storage(site),
+                )
+
+    dates = publication_date_hub.catalog_original_publications
+    monkeypatch.setattr(
+        publication_date_hub, "catalog_original_publications", lambda ids, _: dates(ids, **opts)
+    )
+    monkeypatch.setattr(
+        runtime,
+        "catalog_material_members",
+        lambda ids, _: report_materials.catalog_material_members(ids, **opts),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_invoke_target_worker",
+        lambda _cfg, target, payload: worker.read_catalog_material_receipts(
+            payload, storage_factory=lambda: site_storage(target)
+        ),
+    )
+    archive = tmp_path / "runtime-state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", archive)
+    config = {
+        "targets": {"china": {"host": "isolated"}, "overseas": {"host": "isolated"}},
+        "state_root": str(tmp_path),
+        "data_root": str(tmp_path),
+    }
+    state = runtime._load_state(archive)
+    state["articles"] = records
+    deliver("china", [PAGE], "2026-12-02T11:00:00+00:00")
+    deliver("overseas", [], "2026-12-03T11:00:00+00:00")
+    first = runtime._catalog_material_events(
+        state,
+        {},
+        {"downloads": list(records.values())},
+        {},
+        config,
+        db,
+        preview=False,
+    )
+    assert first[0]["original_publication"]["status"] == "verified"
+    assert first[0]["targets"]["china"]["material_status"] == "pending"
+    assert "verified_publication_date" not in first[0]["targets"]["china"]
+    assert first[1]["targets"]["china"]["status"] == "not_sent"
+    state["catalog_material_pending"] = dict(zip(records, first, strict=True))
+    deliver("china", [PDF], "2026-12-02T12:00:00+00:00", project=True)
+    deliver("overseas", [PAGE, PDF], "2026-12-03T11:00:00+00:00", project=True)
+    monkeypatch.setattr(runtime, "content_hub_list_ai_versions", lambda **_kwargs: {"versions": []})
+    runtime.reconcile_backlog(config, state, db)
+    flow = runtime._load_flow_module()
+    receipts_root = tmp_path / "receipts"
+    ledger = flow.read_catalog_followups(receipts_root)
+    assert len(ledger) == 2 and not state["catalog_material_pending"]
+    digest = (receipts_root / flow.CATALOG_FOLLOWUPS_FILE).read_bytes()
+    runtime.reconcile_backlog(config, runtime._load_state(archive), db)
+    assert (receipts_root / flow.CATALOG_FOLLOWUPS_FILE).read_bytes() == digest
+    aggregate = flow._catalog_week(dt.date(2026, 12, 5), {}, followups=ledger)
+    for target, seen_day in (("china", "2026-12-02"), ("overseas", "2026-12-03")):
+        assert len(aggregate["targets"][target]["material_ids"]) == 1
+        for event in ledger.values():
+            decision = event["targets"][target]
+            assert decision["material_status"] == "confirmed"
+            assert decision["date_status"] == "verified"
+            assert decision["verified_publication_date"] == "2026-11-30"
+            assert decision["first_seen_local_date"] == seen_day
+
+
+def test_catalog_does_not_count_raw_or_ambiguous_same_url_versions(monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import publication_date_hub
+
+    url = "https://www.soa.org/reports/edition.pdf"
+    records = {}
+    for number, raw_sha, markdown in (
+        (101, "a" * 64, None),
+        (102, "b" * 64, "d" * 64),
+        (103, "c" * 64, "e" * 64),
+    ):
+        records[runtime._file_key(url, raw_sha)] = {
+            "url": url,
+            "raw_sha256": raw_sha,
+            "hub_version": {"content_version_id": number, "markdown_sha256": markdown},
+        }
+    version_ids = ["101", "102", "103"]
+    monkeypatch.setattr(runtime, "catalog_material_members", lambda *_args: {})
+    monkeypatch.setattr(publication_date_hub, "catalog_original_publications", lambda *_args: {})
+    result = runtime._catalog_material_events(
+        {"articles": records, "target_acks": {}},
+        {},
+        {"downloads": list(records.values())},
+        {"database": {"new_version_ids": version_ids}},
+        {"targets": {}},
+        None,
+        preview=False,
+    )
+    assert [event["event"] for event in result] == [
+        "original_only",
+        "identity_pending",
+        "identity_pending",
+    ]
+    assert all(event["material_id"] is None for event in result)
+    flow = runtime._load_flow_module()
+    run = {
+        "run_id": "a" * 64,
+        "status": "complete",
+        "changes": [],
+        "observation_only": False,
+        "material_events": result,
+    }
+    week = flow._catalog_week(
+        dt.date(2026, 12, 2),
+        {("2026-12-02", "soa"): {"catalog_runs": [run]}},
+    )
+    assert week["identity_pending_versions"] == version_ids
+    assert not week["new_material_ids"]
+
+
+def test_catalog_followup_batch_advances_after_reloading_sorted_state(tmp_path, monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    archive = tmp_path / "runtime-state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", archive)
+    config = {"data_root": str(tmp_path), "state_root": str(tmp_path), "targets": {}}
+    state = runtime._load_state(archive)
+    keys = [f"{number:02}" for number in range(20)]
+    state["articles"] = {key: {"key": key} for key in keys}
+    state["catalog_material_pending"] = {key: {} for key in keys}
+    runtime._atomic_json(archive, state)
+    checked = set()
+
+    def verify(_state, _inventory, captured, *_args, **_kwargs):
+        checked.update(row["key"] for row in captured["downloads"])
+        return [
+            {
+                "event": "identity_pending",
+                "material_id": None,
+                "original_publication": {},
+                "targets": {},
+            }
+            for row in captured["downloads"]
+        ]
+
+    monkeypatch.setattr(runtime, "_catalog_material_events", verify)
+    for _ in range(2):
+        runtime._publish_catalog_followups(runtime._load_state(archive), config, None)
+    assert checked == set(keys)
+
+
+def test_real_http_long_catalog_resumes_each_budget_and_revalidates_before_baseline(
+    tmp_path, monkeypatch
+):
+    import ipaddress
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from urllib.parse import parse_qs, urlsplit
+
+    from ai_actuarial import crawler as base
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial.security.url_safety import SafeUrlResolution
+
+    seen = []
+    gap = False
+    fallback = False
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            seen.append(self.path)
+            url = urlsplit(self.path)
+            number = int(parse_qs(url.query).get("page", ["1"])[0])
+            response = 200
+            if url.path == "/robots.txt":
+                raw = b"User-agent: *\nDisallow:\n"
+            elif gap and number == 2 and not fallback:
+                response = 503
+                raw = b"Temporary failure"
+            else:
+                displayed = 1 if gap and number == 2 else number
+                next_page = 3 if gap and displayed == 1 else displayed + 1
+                stop = 3 if gap else 30
+                tail = (
+                    f'<a rel="next" href="?page={next_page}">Next</a>' if displayed < stop else ""
+                )
+                raw = body(
+                    (f"/resources/research-reports/2026/item-{displayed}/", f"Report {displayed}"),
+                    tail=tail,
+                )
+            self.send_response(response)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    seed = f"http://publisher.test:{server.server_address[1]}/catalog/"
+    scope = catalog.Scope(seed, r"^/resources/research-reports/")
+    site = runtime.Site("soa", "collect", (seed,), ("publisher.test",), 0)
+    archive = tmp_path / "runtime-state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", archive)
+    monkeypatch.setitem(runtime.SITE_SKILLS, site.site_id, ("en", (scope,)))
+    monkeypatch.setattr(base, "_CURL_CFFI_AVAILABLE", False)
+    monkeypatch.setattr(
+        base,
+        "resolve_safe_http_url",
+        lambda url: SafeUrlResolution(
+            url, urlsplit(url).hostname, (ipaddress.ip_address("127.0.0.1"),)
+        ),
+    )
+    try:
+        for day, expected_seen, status in (
+            ("2026-12-02", 29, "pending"),
+            ("2026-12-03", 30, "pending"),
+            ("2026-12-04", 30, "complete"),
+        ):
+            seen.clear()
+            crawler = runtime._new_crawler(tmp_path)
+            crawler.begin_site(30)
+            crawler.catalog_site = site
+            inventory, result = runtime._observe_catalog_scopes(
+                site,
+                day,
+                runtime._load_state(archive),
+                crawler,
+                tmp_path,
+            )
+            assert crawler.request_counts["robots"] == 1
+            assert len(seen) == crawler.site_attempts <= 30
+            assert result["status"] == status and result["scopes"][0]["page_count"] == expected_seen
+            if day == "2026-12-03":
+                assert "/catalog/?page=30" in seen
+            if status == "pending":
+                assert not inventory.get("scopes")
+        snapshot = inventory["scopes"][catalog.scope_key(scope)]["snapshots"][result["run_id"]]
+        assert len(snapshot["pages"]) == 30 and len(snapshot["entries"]) == 30
+        assert not result["changes"] and snapshot["revalidated_from"]["resume_url"].endswith(
+            "page=30"
+        )
+        previous = result["run_id"]
+
+        gap = True
+        seen.clear()
+        crawler = runtime._new_crawler(tmp_path)
+        crawler.begin_site(30)
+        crawler.catalog_site = site
+        inventory, result = runtime._observe_catalog_scopes(
+            site,
+            "2026-12-05",
+            runtime._load_state(archive),
+            crawler,
+            tmp_path,
+        )
+        assert result["status"] == "pending"
+        assert result["scopes"][0]["resume_url"].endswith("page=2")
+        assert "/catalog/?page=3" not in seen
+        assert inventory["scopes"][catalog.scope_key(scope)]["baseline"] == previous
+
+        fallback = True
+        crawler = runtime._new_crawler(tmp_path)
+        crawler.begin_site(30)
+        crawler.catalog_site = site
+        inventory, result = runtime._observe_catalog_scopes(
+            site,
+            "2026-12-05",
+            runtime._load_state(archive),
+            crawler,
+            tmp_path,
+        )
+        assert result["status"] == "pending"
+        assert "repeated an earlier page" in result["scopes"][0]["error"]
+        assert inventory["scopes"][catalog.scope_key(scope)]["baseline"] == previous
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_receipt_requires_recorded_scope_set_and_preserves_historic_rule_version(
+    tmp_path, monkeypatch
+):
+    import pytest
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    registry = runtime.SITE_SKILLS["soa-ai-bulletin-focused"]
+    site = "soa-ai-bulletin-focused"
+    run_id = "a" * 64
+    day = "2026-12-02"
+    scopes = [
+        {
+            "scope_id": catalog.scope_key(scope),
+            "url": scope.url,
+            "status": "complete",
+            "observation_owner": site,
+            "snapshot_id": run_id,
+            "observation_run_id": run_id,
+            "page_count": 1,
+            "entry_count": 1,
+        }
+        for scope in registry[1]
+    ]
+    run = {
+        "run_id": run_id,
+        "site_id": site,
+        "date_local": day,
+        "observed_at": day + "T14:30:00+00:00",
+        "status": "complete",
+        "observation_only": False,
+        "material_events": [],
+        "scopes": scopes,
+        "changes": [],
+        "request_limit": 30,
+        "request_count": 2,
+        "request_breakdown": {"directory": 2},
+    }
+    stages = {"catalog": runtime._receipt_stage("succeeded")}
+    receipt = runtime._write_receipt(
+        tmp_path / "archive", day, site, stages, [], None, catalog_run=run
+    )
+    manifest = receipt["catalog_runs"][0]["catalog_rules"]
+    assert manifest == runtime._site_catalog_rules(site)
+    flow = runtime._load_flow_module()
+    missing_ledger = {
+        key: value for key, value in receipt["catalog_runs"][0].items() if key != "material_events"
+    }
+    with pytest.raises(flow.FlowError, match="requires a catalog material ledger"):
+        flow.normalize_receipt({**receipt, "catalog_runs": [missing_ledger]}, tmp_path)
+    observed_only = {**missing_ledger, "observation_only": True}
+    assert flow.normalize_receipt({**receipt, "catalog_runs": [observed_only]}, tmp_path)[
+        "catalog_runs"
+    ] == [observed_only]
+    for invalid in (None, "not-a-time", "2026-12-02T13:00:00"):
+        altered = {**receipt["catalog_runs"][0], "observed_at": invalid}
+        if invalid is None:
+            altered.pop("observed_at")
+        with pytest.raises(flow.FlowError, match="catalog observation time is invalid"):
+            flow.normalize_receipt({**receipt, "catalog_runs": [altered]}, tmp_path)
+    legacy = {
+        key: value
+        for key, value in receipt["catalog_runs"][0].items()
+        if key not in {"observed_at", "catalog_rules", "material_events"}
+    }
+    assert flow.normalize_receipt({**receipt, "catalog_runs": [legacy]}, tmp_path)[
+        "catalog_runs"
+    ] == [legacy]
+    with pytest.raises(ValueError, match="missing registered scopes"):
+        runtime._write_receipt(
+            tmp_path / "missing",
+            day,
+            site,
+            stages,
+            [],
+            None,
+            catalog_run={**run, "scopes": scopes[:-1]},
+        )
+    wrong = {**scopes[0], "observation_owner": "italy"}
+    with pytest.raises(ValueError, match="outside the recorded site rules"):
+        runtime._write_receipt(
+            tmp_path / "wrong",
+            day,
+            site,
+            stages,
+            [],
+            None,
+            catalog_run={**run, "scopes": [wrong, *scopes[1:]]},
+        )
+    monkeypatch.setitem(runtime.SITE_SKILLS, site, ("en", (catalog.Scope(ENTRY, r"^/reports/"),)))
+    assert runtime._site_catalog_rules(site)["version"] != manifest["version"]
+    old = runtime._load_receipts(tmp_path / "archive")[day, site]
+    assert old["catalog_runs"][0]["catalog_rules"] == manifest
+
+
+def test_planned_run_shares_failed_read_once_and_independent_retry_observes_freshly(
+    tmp_path, monkeypatch
+):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    day = "2026-12-07"
+    site, follower = "soa", "soa-ai-bulletin-focused"
+    scope = catalog.Scope(
+        "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/",
+        r"^/resources/research-reports/",
+        shared=True,
+    )
+    for key in (site, follower):
+        monkeypatch.setitem(runtime.SITE_SKILLS, key, ("en", (scope,)))
+    fail = True
+    shared_requests = []
+
+    def request(crawler, url, **_kwargs):
+        crawler.site_attempts += 1
+        crawler.request_counts["directory"] = crawler.site_attempts
+        if url != scope.url:
+            raise RuntimeError("controlled non-overlapping scope")
+        shared_requests.append(url)
+        if fail:
+            raise RuntimeError("HTTP Error 503")
+        raw = body(("/resources/research-reports/2026/fresh/", "New release"))
+        return raw, {"content-type": "text/html"}, url
+
+    monkeypatch.setattr(runtime._BudgetCrawler, "_request", request)
+    config = {
+        "state_root": str(tmp_path / "state"),
+        "data_root": str(tmp_path / "data"),
+        "targets": {},
+    }
+    output = runtime._daily_run(day, config, observe_only=True)
+    runs = {
+        item["site_id"]: item["catalog_runs"][-1]
+        for item in output["runs"]
+        if item["site_id"] in {site, follower}
+    }
+    assert shared_requests == [scope.url]
+    assert [runs[key]["status"] for key in (site, follower)] == ["pending", "pending"]
+    copied = runs[follower]["scopes"][0]
+    assert copied["observation_owner"] == site
+    assert copied["observation_run_id"] == runs[site]["run_id"]
+    assert copied["observation_execution_id"] == runs[follower]["catalog_execution_id"]
+    replayed = runtime._replay_catalog(
+        follower, runtime._load_state(runtime._state_path(config)), None
+    )
+    assert replayed["scopes"][0]["resume_url"] == scope.url
+
+    fail = False
+    retry = runtime._run_site(
+        follower,
+        day,
+        config,
+        runtime._load_state(runtime._state_path(config)),
+        None,
+        observe_only=True,
+    )["catalog_runs"][-1]
+    assert shared_requests == [scope.url, scope.url]
+    assert retry["status"] == "complete" and retry["scopes"][0]["observation_owner"] == follower
+    assert retry["catalog_execution_id"] != runs[follower]["catalog_execution_id"]
+
+
+def test_standalone_html_requires_exact_article_body_and_no_unresolved_attachment(
+    tmp_path, monkeypatch
+):
+    import hashlib
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import publication_date_hub
+
+    url = "https://publisher.example/research/complete-analysis/"
+    title = "An analysis of actuarial pricing and decision support"
+    prose = [
+        "The report examines how different actuarial assumptions change the premiums estimated across a large portfolio.",
+        "Sensitivity tests applied to three distinct scenarios quantify the uncertainty and show when the projected result changes.",
+    ]
+    markdown = f"# {title}\n\n" + "\n\n".join(prose)
+    doc = (
+        f'<html><head><link rel="canonical" href="{url}"></head>'
+        f'<body><main><h1>{title}</h1>{"".join(f"<p>{p}</p>" for p in prose)}{{attachment}}</main></body></html>'
+    )
+    version = "18"
+    relation = {
+        "material_id": None,
+        "role": None,
+        "members": [],
+        "relationship_pending": False,
+        "has_attachment_evidence": False,
+    }
+    monkeypatch.setattr(runtime, "catalog_material_members", lambda *_: {version: relation})
+    monkeypatch.setattr(publication_date_hub, "catalog_original_publications", lambda *_: {})
+    artifact = tmp_path / "source.html"
+    state = {"articles": {}, "target_acks": {}}
+    processing = {"database": {"new_version_ids": [version]}}
+
+    def classify(source, text=markdown):
+        artifact.write_bytes(source.encode())
+        digest = hashlib.sha256(source.encode()).hexdigest()
+        row = {
+            "url": url,
+            "artifact_path": str(artifact),
+            "raw_sha256": digest,
+            "detected_kind": "html",
+            "hub_version": {
+                "content_version_id": int(version),
+                "raw_sha256": digest,
+                "blob_available": True,
+                "markdown": text,
+                "markdown_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            },
+        }
+        return runtime._catalog_material_events(
+            state,
+            {},
+            {"downloads": [row]},
+            processing,
+            {"targets": {}},
+            "isolated",
+            preview=False,
+        )[0]
+
+    plain = doc.format(attachment="")
+    assert classify(plain)["material_id"] == version
+    assert (
+        classify(doc.format(attachment='<a href="/full-report.pdf">Download full report</a>'))[
+            "material_id"
+        ]
+        is None
+    )
+    assert classify(plain, f"# {title}\n\n{prose[0]}")["material_id"] is None
+    relation["has_attachment_evidence"] = True
+    assert classify(plain)["event"] == "identity_pending"
+    relation.update(has_attachment_evidence=False, relationship_pending=True)
+    assert classify(plain)["event"] == "identity_pending"
+    relation.update(material_id=version, role="introduction", members=[version])
+    intro = classify(plain)
+    assert intro["event"] == "identity_pending" and intro["relationship_status"] == "pending"
+
+
+def test_late_confirmation_retains_origin_and_counts_only_current_intake():
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import local_weekly_publication as relay
+
+    flow = runtime._load_flow_module()
+    origin = {
+        "run_id": "a" * 64,
+        "site_id": "italy",
+        "date_local": "2026-12-02",
+        "observed_at": "2026-12-02T11:00:00+00:00",
+    }
+    target = {
+        "status": "acknowledged",
+        "material_status": "confirmed",
+        "timing": "other",
+        "receipt_id": "overseas:42",
+        "first_seen": "2026-12-08T12:15:00+00:00",
+        "first_seen_local_date": "2026-12-08",
+    }
+    old = {
+        "event": "intake",
+        "material_id": "42",
+        "version_id": "42",
+        "url": "https://ordineattuari.it/old.pdf",
+        "origin": origin,
+        "followup_at": "2026-12-08T13:00:00+00:00",
+        "targets": {"overseas": target},
+    }
+    new = {
+        **old,
+        "material_id": "43",
+        "version_id": "43",
+        "url": "https://ordineattuari.it/new.pdf",
+        "origin": {
+            **origin,
+            "date_local": "2026-12-08",
+            "observed_at": "2026-12-08T11:00:00+00:00",
+            "run_id": "b" * 64,
+        },
+    }
+    ledger = {"old": old, "new": new}
+    end = dt.date(2026, 12, 9)
+    utc = (
+        dt.datetime.fromisoformat("2026-12-07T00:00:00+00:00"),
+        dt.datetime.fromisoformat("2026-12-14T00:00:00+00:00"),
+    )
+    week = relay._snapshot_catalog_week(
+        flow._catalog_week(end, {}, utc_period=utc, followups=ledger)
+    )
+    assert week["new_material_ids"] == ["43"]
+    assert list(week["targets"]["overseas"]["material_ids"]) == ["42", "43"]
+    archived, current = week["material_events"]
+    assert archived["run_id"] == origin["run_id"] and archived["date_local"] == "2026-12-02"
+    assert archived["event"] == "intake" and archived["report_event"] == "late_confirmation"
+    assert archived["origin_in_period"] is False and current["report_event"] == "intake"
+    unconfirmed = {**old, "event": "identity_pending", "material_id": None, "targets": {}}
+    pending = flow._catalog_week(end, {}, utc_period=utc, followups={"pending": unconfirmed})
+    assert pending["material_events"][0]["report_event"] == "identity_pending"
+    daily = flow.make_report(end, {}, catalog_followups=ledger)
+    for lang, late, fresh, name in (
+        ("zh", "迟到确认", "新资料", "资料"),
+        ("en", "Late confirmation", "New material", "Material"),
+    ):
+        markdown = flow.render_markdown(daily, lang)
+        assert f"- {late} · {name} 42" in markdown
+        assert f"- {fresh} · {name} 43" in markdown
+        assert f"- {fresh} · {name} 42" not in markdown
+
+
+def test_aaa_pager_is_scoped_and_old_snapshot_does_not_seed_coverage(tmp_path):
+    import hashlib
+    from dataclasses import replace
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    scope = runtime.SITE_SKILLS["aaa"][1][0]
+    url = scope.url
+    first = body(("/resources/a/", "Report A"), tail='<a href="?gp=3">Last</a>')
+    old = replace(scope, page_query_key=None)
+    old_entries, old_successors = catalog.parse_catalog_page(
+        old, url, first, {}, runtime._canonical_url
+    )
+    entries_now, successors = catalog.parse_catalog_page(
+        scope, url, first, {}, runtime._canonical_url
+    )
+    assert len(entries_now) == len(old_entries) == 1
+    assert old_successors == [] and successors == [url + "?gp=3"]
+    assert catalog.pagination_number(successors[0], scope.page_query_key) == 3
+    assert (
+        catalog.preceding_pagination_url(successors[0], {1}, scope.page_query_key) == url + "?gp=2"
+    )
+    saved = tmp_path / "first.html"
+    saved.write_bytes(first)
+    inventory = {}
+    past = catalog.finish_scope(
+        inventory,
+        old,
+        "old-one-page",
+        "2026-12-02T11:00:00+00:00",
+        old_entries,
+        [{"url": url, "artifact_path": str(saved), "sha256": hashlib.sha256(first).hexdigest()}],
+    )
+    state = {"sites": {"aaa": {"catalog": inventory}}}
+    replay = runtime._replay_catalog("aaa", state, "old-one-page")
+    [result] = replay["scopes"]
+    assert result["status"] == "pending"
+    assert result["previous_snapshot_id"] is None
+    assert result["superseded_snapshot"]["run_id"] == past["run_id"]
+    assert inventory["candidates"][old_entries[0]["url"]]["state"] == "queued"
+    assert catalog.scope_key(scope) not in inventory["scopes"]
+
+
+def test_distinct_translation_candidates_queue_while_same_address_label_only_waits():
+    scope = catalog.Scope(ENTRY, r"^/reports/")
+    first = entries(body(("/reports/english.pdf", "Original English")))
+    scan = entries(
+        body(
+            ("/reports/english.pdf", "Original English"),
+            ("/reports/english.pdf", "Simplified Chinese translation"),
+            ("/reports/chinese.pdf", "Separate Chinese translation"),
+            ("/reports/english-review/", "Final Standards: Translation Review"),
+        )
+    )
+    inventory = {}
+    stamp = "2026-12-02T11:00:00+00:00"
+    catalog.finish_scope(inventory, scope, "first", stamp, first, [])
+    inventory["candidates"].clear()  # A legacy baseline need not retain all consumed candidates.
+    observed = catalog.finish_scope(inventory, scope, "second", stamp, scan, [])
+    queued = {row["url"] for row in catalog.catalog_candidates(inventory)}
+    assert queued == {
+        "https://publisher.example/reports/chinese.pdf",
+        "https://publisher.example/reports/english-review/",
+    }
+    assert any(row["change"] == "new_label" for row in observed["changes"])
+    assert {record["status"] for record in inventory["translation_reviews"].values()} == {"pending"}
+
+
+def test_readback_timeout_preserves_exact_site_evidence_and_negative_does_not(
+    tmp_path, monkeypatch
+):
+    import copy
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    config = {"targets": {site: {"host": "isolated"} for site in ("china", "overseas")}}
+    digest = "a" * 64
+    url = "https://publisher.example/report.pdf"
+    event = {
+        "version_id": "7",
+        "material_id": "7",
+        "raw_sha256": digest,
+        "markdown_sha256": "b" * 64,
+        "url": url,
+        "members": ["7"],
+        "standalone": True,
+        "relation_role": "body",
+        "targets": {},
+    }
+    state = {"target_acks": {}}
+    state["target_acks"][f"china:7:{digest}"] = {
+        "status": "acknowledged",
+        "ack": {"first_seen": "2026-12-08T12:00:00+00:00"},
+        "ready_pending": False,
+    }
+    status = {"china": "good", "overseas": "good"}
+
+    def invoke(_cfg, site, request):
+        if status[site] == "timeout":
+            raise runtime.RuntimeErrorSafe("SSH timed out")
+        found = []
+        if status[site] == "good":
+            first = "2026-12-08" if site == "china" else "2026-12-09"
+            found.append(
+                {
+                    **request["versions"][0],
+                    "first_seen": first + "T12:00:00+00:00",
+                    "date_status": "verified",
+                    "published_time": "2026-12-07",
+                }
+            )
+        return {"target": site, "schema_version": 1, "confirmed": found}
+
+    monkeypatch.setattr(runtime, "_invoke_target_worker", invoke)
+
+    def read(value=event):
+        row = copy.deepcopy(value)
+        runtime._catalog_target_evidence([row], state, config)
+        return row["targets"]
+
+    initial = read()
+    assert initial["china"]["material_status"] == "confirmed"
+    assert initial["overseas"]["status"] == "not_sent"
+    state["catalog_material_pending"] = {
+        runtime._file_key(url, digest): {**event, "targets": initial}
+    }
+
+    status["china"] = "timeout"
+    state["target_acks"][f"overseas:7:{digest}"] = {
+        "status": "acknowledged",
+        "ack": {"first_seen": "2026-12-09T12:00:00+00:00"},
+    }
+    partial = read()
+    assert partial["china"]["readback_status"] == "retry"
+    assert partial["china"]["verified_publication_date"] == "2026-12-07"
+    assert partial["china"]["first_seen"] == initial["china"]["first_seen"]
+    assert partial["overseas"]["first_seen_local_date"] == "2026-12-09"
+
+    changed = read({**event, "markdown_sha256": "c" * 64})
+    assert changed["china"]["material_status"] == "pending"
+    state["catalog_target_confirmations"].clear()
+    status["china"] = "good"
+    assert read()["china"]["material_status"] == "confirmed"
+    status["china"] = "conflict"
+    assert read()["china"]["material_status"] == "pending"
+    status["china"] = "timeout"
+    assert read()["china"]["material_status"] == "pending"
+
+
+def test_catalog_cutover_preserves_the_old_monitor_and_current_run(tmp_path):
+    import pytest
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    site = "iaba"
+    day = "2026-12-06"
+    old = runtime._write_receipt(
+        tmp_path, day, site, {"monitor": runtime._receipt_stage("succeeded")}, ["old"], None
+    )
+    key = (day, site)
+    before = flow._window_day(dt.date.fromisoformat(day), {key: old})
+    assert before["monitor_attempted_sites"] == [site]
+    assert before["collection_attempted_sites"] == []
+    run_id = "a" * 64
+    run = {
+        "run_id": run_id,
+        "site_id": site,
+        "date_local": day,
+        "observed_at": f"{day}T14:00:00+00:00",
+        "status": "complete",
+        "observation_only": True,
+        "changes": [],
+        "request_limit": 30,
+        "request_count": 3,
+        "request_breakdown": {"directory": 3},
+        "scopes": [
+            {
+                "scope_id": catalog.scope_key(scope),
+                "url": scope.url,
+                "status": "complete",
+                "snapshot_id": run_id,
+                "observation_run_id": run_id,
+                "observation_owner": site,
+                "page_count": 1,
+                "entry_count": 1,
+            }
+            for scope in runtime.SITE_SKILLS[site][1]
+        ],
+    }
+    stages = {"catalog": runtime._receipt_stage("succeeded")}
+    current = runtime._write_receipt(tmp_path, day, site, stages, ["new"], None, catalog_run=run)
+    repeated = runtime._write_receipt(tmp_path, day, site, stages, ["new"], None, catalog_run=run)
+    assert current == repeated and current["attempt_count"] == 2
+    assert current["legacy_monitor"] == old and current["evidence"] == ["new"]
+    assert set(current["stages"]) == {"catalog"}
+    report = flow.make_report(dt.date.fromisoformat(day), flow.read_receipts(tmp_path))
+    assert report["coverage"]["actual_monitor_receipt_sites"] == [site]
+    assert report["coverage"]["actual_collection_receipt_sites"] == [site]
+    assert report["receipts"][0]["legacy_monitor"] == old
+    assert report["receipts"][0]["action"] == "collect"
+    assert "Check succeeded" in flow.render_markdown(report, "en")
+    with pytest.raises(flow.FlowError, match="invalid retained monitor"):
+        flow.normalize_receipt(
+            {**current, "legacy_monitor": {**old, "receipt_id": "elsewhere"}}, tmp_path
+        )
+
+
+def test_catalog_history_uses_only_the_current_verified_original(tmp_path):
+    import hashlib
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    url = ENTRY + "material.pdf"
+
+    def record(name, raw):
+        path = tmp_path / name
+        path.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        return {"url": url, "raw_sha256": digest, "artifact_path": str(path), "stage": "complete"}
+
+    old = record("old", b"original")
+    revised = record("new", b"revised")
+    old_source = {
+        "scope_id": "a",
+        "cached_original": old["artifact_path"],
+        "version_hint": old["raw_sha256"],
+    }
+    revised_source = {
+        "scope_id": "a",
+        "cached_original": revised["artifact_path"],
+        "version_hint": revised["raw_sha256"],
+    }
+    old_key = runtime._file_key(url, old["raw_sha256"])
+    new_key = runtime._file_key(url, revised["raw_sha256"])
+    state = {"articles": {old_key: old}}
+    candidate = {"lane": "history", "state": "queued", "sources": [old_source, revised_source]}
+    inventory = {"candidates": {url: candidate}}
+    assert not runtime._reuse_catalog_history("iaba", state, inventory)
+    state["articles"][new_key] = revised
+    candidate["sources"].append({**old_source, "scope_id": "b"})
+    assert not runtime._reuse_catalog_history("iaba", state, inventory)
+    candidate["sources"] = [{"parent_url": ENTRY}]
+    assert not runtime._reuse_catalog_history("iaba", state, inventory)
+    assert candidate["state"] == "queued"
+    candidate["sources"] = [old_source, revised_source]
+    assert runtime._reuse_catalog_history("iaba", state, inventory) == [revised]
+    assert candidate["article_key"] == new_key
+
+
+def test_catalog_failure_fold_preserves_real_errors_and_skips_budget_only():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    day = dt.date(2026, 12, 3)
+    site = "aaa"
+    budget_stop = {"status": "pending", "error": "RequestBudgetExceeded: test limit"}
+    real_failure = {"status": "pending", "error": "RuntimeError: source unavailable"}
+    run = {"scopes": [budget_stop]}
+    receipt = {
+        "run_status": "partial",
+        "date_local": day.isoformat(),
+        "receipt_id": f"{day}/{site}",
+        "site_id": site,
+        "reason": "retained scope",
+        "evidence": [],
+        "attempt_count": 1,
+        "stages": {"catalog": runtime._receipt_stage("partial", error="retained scope")},
+        "catalog_runs": [run],
+    }
+    receipts = {(day.isoformat(), site): receipt}
+    assert not flow._active_failure_cases(receipts, day)
+    assert site not in flow.make_plan(day + dt.timedelta(days=1), receipts)["extra_retry_sites"]
+    run["scopes"].append(real_failure)
+    assert {row["stage"] for row in flow._active_failure_cases(receipts, day).values()} == {
+        "catalog"
+    }
+    run["scopes"].pop()
+    run["material_events_error"] = "material ledger pending readback: OperationalError: fault"
+    assert {row["stage"] for row in flow._active_failure_cases(receipts, day).values()} == {
+        "catalog"
+    }
+
+
+def test_catalog_sightings_bind_current_parents_and_exact_archived_originals(tmp_path, monkeypatch):
+    import hashlib
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import publication_date_hub
+    from ai_actuarial.local_weekly_publication import _snapshot_catalog_week
+
+    inventory = {}
+    url = ENTRY + "report.pdf"
+    current = catalog.Scope(ENTRY, "report")
+    archive = catalog.Scope(ENTRY + "archive", "report")
+    stamp = "2026-12-02T12:00:00+00:00"
+    base = {"url": url, "title": "Report", "kind": "file", "version_hint": "2025"}
+    catalog.finish_scope(
+        inventory, current, "old", stamp, [{**base, "parent_url": current.url}], []
+    )
+    catalog.finish_scope(
+        inventory, archive, "old", stamp, [{**base, "parent_url": archive.url}], []
+    )
+    sightings = []
+
+    def ingest(article, *_args):
+        sightings.append((article["hub_version"]["content_version_id"], article["source_page_url"]))
+        return article["hub_version"]
+
+    monkeypatch.setattr(runtime, "_ingest_live_capture", ingest)
+
+    def captured(version, raw):
+        path = tmp_path / str(version)
+        path.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        article = {
+            "url": url,
+            "raw_sha256": digest,
+            "artifact_path": str(path),
+            "hub_version": {"content_version_id": version},
+        }
+        key = runtime._file_key(url, digest)
+        inventory["candidates"][url].update(state="captured", article_key=key)
+        return {"articles": {key: article}}, article
+
+    old_state, old_version = captured(1, b"old report")
+    assert not runtime._write_catalog_source_sightings("soa", inventory, old_state, {}, None)
+    assert set(sightings) == {(1, current.url), (1, archive.url)}
+    revised = {**base, "version_hint": "2026", "parent_url": current.url}
+    revised["parent_sha256"] = "a" * 64
+    catalog.finish_scope(inventory, current, "new", stamp, [revised], [])
+    inventory["pending"] = {catalog.scope_key(archive): {"queue": [archive.url]}}
+    assert catalog.catalog_candidates(inventory)[0]["referrer"] == current.url
+    new_state, new = captured(2, b"new report")
+    assert not runtime._write_catalog_source_sightings("soa", inventory, new_state, {}, None)
+    assert sightings[-1] == (2, current.url) and len(sightings) == 3
+    assert inventory["pending"]
+    monkeypatch.setattr(runtime, "catalog_material_members", lambda *_: {})
+    monkeypatch.setattr(publication_date_hub, "catalog_original_publications", lambda *_: {})
+    new_state["target_acks"] = {}
+    new["markdown_sha256"] = "b" * 64
+    event = runtime._catalog_material_events(
+        new_state, inventory, {"downloads": [new]}, {}, {}, None, preview=False
+    )[0]
+    assert [(source["parent_url"], source["version_hint"]) for source in event["sources"]] == [
+        (current.url, "2026")
+    ]
+    source = _snapshot_catalog_week({"material_events": [event]})["material_events"][0]["sources"][
+        0
+    ]
+    assert source["parent_sha256"] == "a" * 64 and source["version_hint"] == "2026"
+    followup = runtime._catalog_material_events(
+        new_state, {}, {"downloads": [new]}, {}, {}, None, preview=False
+    )[0]
+    assert followup["sources"] == event["sources"]
+
+    catalog.finish_scope(
+        inventory,
+        archive,
+        "new",
+        stamp,
+        [{**base, "url": ENTRY + "another.pdf", "parent_url": archive.url}],
+        [],
+    )
+    inventory["pending"].clear()
+    stale_digest = catalog.Scope(ENTRY + "stale-digest", "report")
+    catalog.finish_scope(
+        inventory,
+        stale_digest,
+        "new",
+        stamp,
+        [{**base, "parent_url": stale_digest.url, "version_hint": old_version["raw_sha256"]}],
+        [],
+    )
+    assert not runtime._write_catalog_source_sightings("soa", inventory, new_state, {}, None)
+    assert len(sightings) == 3
+    exact_parent = ENTRY + "official-attachment"
+    inventory["candidates"][url]["sources"].append(
+        {
+            "parent_url": exact_parent,
+            "cached_original": new["artifact_path"],
+            "version_hint": new["raw_sha256"],
+        }
+    )
+    independent = catalog.Scope(ENTRY + "independent", "report")
+    catalog.finish_scope(
+        inventory, independent, "again", stamp, [{**revised, "parent_url": independent.url}], []
+    )
+    assert not runtime._write_catalog_source_sightings("soa", inventory, new_state, {}, None)
+    assert {row[1] for row in sightings if row[0] == 2} == {
+        current.url,
+        exact_parent,
+        independent.url,
+    }
+    assert not runtime._write_catalog_source_sightings("soa", inventory, new_state, {}, None)
+    assert len(sightings) == 5
+    archived = inventory["scopes"][catalog.scope_key(archive)]["snapshots"]["old"]["entries"]
+    assert archived[0]["url"] == url and archived[0]["version_hint"] == "2025"
+
+
+def test_target_catalog_member_readback_rejects_crossed_html_and_pdf(tmp_path):
+    import hashlib
+    from contextlib import closing
+
+    from ai_actuarial import content_hub, local_collection_target_worker, report_materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _write_original
+    from tests.test_report_materials import PAGE, PDF, TITLE, _database, _page, _pdf, _schema
+
+    db = _database(tmp_path, "catalog-member-identity")
+    opts = {"database_url": db, "schema": _schema(db)}
+    content_hub.apply_content_hub_schema(**opts)
+    originals = {PAGE: _page(), PDF: _pdf(b"body")}
+    markdown = {PAGE: "## Introduction", PDF: "## Body"}
+    rows = {
+        url: content_hub.ingest_live_article(
+            canonical_url=url,
+            source_page_url=PAGE,
+            source_site="soa",
+            title=TITLE,
+            raw_bytes=raw,
+            markdown=markdown[url],
+            content_type="application/pdf" if url == PDF else "text/html",
+            data_root=tmp_path,
+            **opts,
+        )
+        for url, raw in originals.items()
+    }
+    report_materials.observe_report_page(
+        tmp_path,
+        {"url": PAGE, "sha256": rows[PAGE]["raw_sha256"]},
+        {PDF: {"url": PDF, "sha256": rows[PDF]["raw_sha256"], "status": "fetched"}},
+        live=True,
+        **opts,
+    )
+    versions = {url: str(row["content_version_id"]) for url, row in rows.items()}
+    group = report_materials.catalog_material_members(
+        {int(v) for v in versions.values()}, db, schema=opts["schema"]
+    )
+    material_id = group[versions[PDF]]["material_id"]
+    records = {
+        url: {
+            "version_id": versions[url],
+            "material_id": material_id,
+            "url": url,
+            "raw_sha256": row["raw_sha256"],
+            "markdown_sha256": hashlib.sha256(markdown[url].encode()).hexdigest(),
+            "members": sorted(versions.values()),
+            "standalone": False,
+        }
+        for url, row in rows.items()
+    }
+    for site, day in (("china", "2026-12-02"), ("overseas", "2026-12-03")):
+        root = tmp_path / site
+        target_db = postgres_url_for_path(root / "native")
+
+        def factory():
+            return Storage(target_db, data_root=root)
+
+        with closing(factory()) as storage:
+            for url, raw in originals.items():
+                hour = "15" if url == PAGE else "12"
+                _write_original(
+                    storage,
+                    url,
+                    raw,
+                    rows[url],
+                    f"{day}T{hour}:00:00+00:00",
+                    title=TITLE,
+                    markdown=markdown[url],
+                )
+        apply_material_projection(
+            {
+                "schema_version": 1,
+                "target": site,
+                "events": report_materials.material_projection_page(0, **opts),
+            },
+            storage_factory=factory,
+        )
+        requests = [
+            records[PAGE],
+            records[PDF],
+            {**records[PAGE], "version_id": versions[PDF]},
+            {**records[PDF], "version_id": versions[PAGE]},
+        ]
+        confirmed = local_collection_target_worker.read_catalog_material_receipts(
+            {"schema_version": 1, "target": site, "versions": requests},
+            storage_factory=factory,
+        )["confirmed"]
+        assert [(row["version_id"], row["raw_sha256"]) for row in confirmed] == [
+            (versions[url], rows[url]["raw_sha256"]) for url in (PAGE, PDF)
+        ]
+        assert {row["first_seen"] for row in confirmed} == {f"{day}T12:00:00+00:00"}
+
+
+def test_target_catalog_members_accept_bound_history_at_the_same_url(tmp_path):
+    import hashlib
+    from contextlib import closing
+
+    from ai_actuarial import content_hub, local_collection_target_worker, report_materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_report_materials import (
+        PAGE,
+        PDF,
+        _database,
+        _ingest,
+        _page,
+        _pdf,
+        _schema,
+        _serve,
+        _source,
+    )
+
+    db = _database(tmp_path, "catalog-member-history")
+    opts = {"database_url": db, "schema": _schema(db)}
+    content_hub.apply_content_hub_schema(**opts)
+    old = _page().replace(b"</main>", b"<p>The paper describes actuarial work.</p></main>")
+    revised = old.replace(b"</main>", b"<p>Publisher contact details updated.</p></main>")
+    raw = [old, revised, _pdf(b"body")]
+    urls = [PAGE, PAGE, PDF]
+    markdown = ["Archived introduction", "Current introduction", "PDF text"]
+    originals = [_ingest(db, tmp_path, PAGE, old, markdown=markdown[0])]
+    report_materials.observe_report_page(
+        tmp_path, _source(PAGE, originals[0]), {}, live=True, **opts
+    )
+    pending = report_materials.material_projection_page(0, **opts)
+    originals.extend(
+        _ingest(db, tmp_path, url, content, markdown=md)
+        for url, content, md in zip(urls[1:], raw[1:], markdown[1:], strict=True)
+    )
+    result = report_materials.observe_report_page(
+        tmp_path,
+        _source(PAGE, originals[1]),
+        {PDF: {"status": "fetched", **_source(PDF, originals[2])}},
+        apply=True,
+        **opts,
+    )
+    assert result["links"][0]["status"] == "confirmed"
+    versions = [str(row["content_version_id"]) for row in originals]
+    final = report_materials.material_projection_page(pending[-1]["revision"], **opts)
+    requests = [
+        {
+            "version_id": version,
+            "material_id": versions[0],
+            "url": url,
+            "raw_sha256": row["raw_sha256"],
+            "markdown_sha256": hashlib.sha256(md.encode()).hexdigest(),
+            "members": versions,
+            "standalone": False,
+        }
+        for version, url, row, md in zip(versions, urls, originals, markdown, strict=True)
+    ]
+    controls = [
+        {**requests[1], "version_id": versions[2]},
+        {**requests[2], "markdown_sha256": requests[1]["markdown_sha256"]},
+    ]
+    for target, first_seen in (("china", "2026-05-15"), ("overseas", "2026-10-15")):
+        root = tmp_path / target
+        target_db = postgres_url_for_path(root / "native")
+
+        def factory():
+            return Storage(target_db, data_root=root)
+
+        def apply(events):
+            return apply_material_projection(
+                {"schema_version": 1, "target": target, "events": events}, storage_factory=factory
+            )
+
+        older = f"{first_seen}T16:00:00+00:00"
+        _serve(target_db, root, PAGE, old, originals[0], older, markdown[0])
+        apply(pending)
+        for index in (1, 2):
+            first = older if index == 1 else "2026-12-03T16:00:00+00:00"
+            _serve(
+                target_db, root, urls[index], raw[index], originals[index], first, markdown[index]
+            )
+        apply(final)
+        with closing(factory()) as storage:
+            rows, count = storage.query_files_with_catalog(material_view=True)
+            assert count == 1 and rows[0]["material_first_seen"] == older
+        confirmed = local_collection_target_worker.read_catalog_material_receipts(
+            {"schema_version": 1, "target": target, "versions": requests + controls},
+            storage_factory=factory,
+        )["confirmed"]
+        assert [(row["version_id"], row["first_seen"]) for row in confirmed] == [
+            (version, older) for version in versions[1:]
+        ]
+
+
+def test_completed_catalog_reappearance_queues_the_existing_url_again():
+    scope = catalog.Scope(ENTRY, r"^/reports/")
+    snapshot = body(("/reports/again.pdf", "Report"), ("/reports/other.pdf", "Other"))
+    absent = body(("/reports/other.pdf", "Other"))
+    inventory = {}
+    stamp = "2026-12-04T12:00:00+00:00"
+    url = ENTRY + "again.pdf"
+    catalog.finish_scope(inventory, scope, "a", stamp, entries(snapshot), [])
+    for candidate in inventory["candidates"].values():
+        candidate.update(state="captured", article_key="known")
+    gone = catalog.finish_scope(inventory, scope, "b", stamp, entries(absent), [])
+    assert not gone["changes"] and not catalog.catalog_candidates(inventory)
+    current = catalog.finish_scope(inventory, scope, "c", stamp, entries(snapshot), [])
+    assert [row["change"] for row in current["changes"]] == ["new_url"]
+    (item,) = catalog.catalog_candidates(inventory)
+    assert item["url"] == url
+    assert item["discovery_metadata"]["catalog_lane"] == "changed"
+    assert item["discovery_metadata"]["catalog_generation"] == "c"
+    inventory["candidates"][url].update(state="captured", article_key="checked")
+    assert catalog.finish_scope(inventory, scope, "c", stamp, entries(snapshot), []) == current
+    assert not catalog.catalog_candidates(inventory)
+
+
+def test_weekly_direct_receipt_counts_each_target_in_its_own_closed_utc_week():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    observed = "2026-12-06T23:59:00+00:00"
+    event = {
+        "event": "intake",
+        "lane": "changed",
+        "material_id": "8",
+        "version_id": "8",
+        "url": ENTRY + "same.pdf",
+        "raw_sha256": "a" * 64,
+        "origin": {
+            "run_id": "sun",
+            "date_local": "2026-12-06",
+            "site_id": "soa",
+            "observed_at": observed,
+        },
+        "targets": {
+            site: {
+                "status": "acknowledged",
+                "material_status": "confirmed",
+                "receipt_id": site,
+                "date_status": "pending",
+                "first_seen": stamp,
+                "first_seen_local_date": "2026-12-06",
+            }
+            for site, stamp in (("china", observed), ("overseas", "2026-12-07T00:01:00+00:00"))
+        },
+    }
+    receipts = {
+        ("2026-12-06", "soa"): {
+            "catalog_runs": [
+                {
+                    "run_id": "sun",
+                    "observed_at": observed,
+                    "status": "complete",
+                    "changes": [],
+                    "observation_only": False,
+                    "material_events": [event],
+                }
+            ]
+        }
+    }
+    start = dt.datetime(2026, 11, 30, tzinfo=dt.timezone.utc)
+    boundary = start + dt.timedelta(days=7)
+    earlier = flow._catalog_week(dt.date(2026, 12, 6), receipts, utc_period=(start, boundary))
+    later = flow._catalog_week(
+        dt.date(2026, 12, 13), receipts, utc_period=(boundary, boundary + dt.timedelta(days=7))
+    )
+    assert list(earlier["targets"]["china"]["material_ids"]) == ["8"]
+    assert not earlier["targets"]["overseas"]["material_ids"]
+    assert list(later["targets"]["overseas"]["material_ids"]) == ["8"]
+    assert not later["targets"]["china"]["material_ids"]
+    assert not later["new_material_ids"] and not later["rounds"]
+    (late,) = later["material_events"]
+    assert late["run_id"] == "sun" and late["report_event"] == "late_confirmation"
+    assert late["lane"] == "changed"
+
+
+def test_iaba_direct_file_hash_belongs_to_the_file_and_parent_is_attribution():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.SITES["iaba"]
+    scope = next(item for item in runtime.SITE_SKILLS["iaba"][1] if item.source_url)
+    page = {
+        "url": scope.url,
+        "content_type": "application/pdf",
+        "sha256": "a" * 64,
+        "artifact_path": "archived-pdf",
+    }
+    rows, links = runtime._catalog_parse_observation(site, scope, page, b"%PDF-1.4")
+    assert not links
+    (current,) = rows
+    assert current["parent_url"] == page["url"] and current["version_hint"] == page["sha256"]
+    assert current["attribution_url"] == scope.source_url
+    before = {**current, "parent_url": scope.source_url}
+    before.pop("attribution_url")
+    inventory = {}
+    catalog.finish_scope(inventory, scope, "old", "2026-12-02", [before], [page])
+    assert (
+        catalog.catalog_current_sources(inventory)[current["url"]][0]["parent_url"] == page["url"]
+    )
+    new = catalog.finish_scope(inventory, scope, "new", "2026-12-03", [current], [page])
+    assert not new["changes"]
+    assert inventory["scopes"][catalog.scope_key(scope)]["snapshots"]["old"]["entries"] == [before]
+
+
+def test_france_registrations_accept_the_official_high_document_number():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.SITES["france"]
+    direct = "https://www.institutdesactuaires.com/global/gene/link.php"
+    expected = {f"{direct}?doc_id={number}&fg=1" for number in (2, 19, 100, 17512)}
+    anchors = [(url, "Published original") for url in sorted(expected)]
+    anchors.extend((f"{direct}?doc_id={number}&fg=1", "Navigation") for number in (0, 1))
+    for scope in runtime.SITE_SKILLS["france"][1]:
+        raw = ("<html><body>" + body(*anchors).decode() + "</body></html>").encode()
+        rows, _ = runtime._catalog_parse_observation(site, scope, {"url": scope.url}, raw)
+        assert {row["url"] for row in rows} == expected
+        assert all(row["kind"] == "file" for row in rows)
+
+
+def test_revalidation_cursor_bounds_retries_and_keeps_changed_work_first():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    scope = catalog.Scope(ENTRY, r"^/reports/")
+    a, b = ENTRY + "a.pdf", ENTRY + "b/"
+    inventory = {}
+    catalog.finish_scope(
+        inventory, scope, "old", "2026-12-02", entries(body((a, "A"), (b, "B"))), []
+    )
+    for candidate in inventory["candidates"].values():
+        candidate.update(state="captured", article_key="retained")
+    current = catalog.catalog_current_sources(inventory)
+    day = "2026-12-03"
+    pending = catalog.catalog_revalidation(inventory, current, day)
+    assert pending["url"] == a
+    runtime._save_catalog_progress(inventory, {"queue": [pending]})
+    assert catalog.catalog_revalidation(inventory, current, day)["url"] == a
+    runtime._save_catalog_progress(inventory, {"queue": [{**pending, "last_error": "503"}]})
+    assert inventory["candidates"][a]["article_key"] == "retained"
+    assert catalog.catalog_revalidation(inventory, current, day) is None
+    assert catalog.catalog_revalidation(inventory, {}, "2026-12-04") is None
+    later = catalog.catalog_revalidation(inventory, current, "2026-12-04")
+    assert later["url"] == b
+    changed = {
+        "url": ENTRY + "changed",
+        "kind": "page",
+        "discovery_metadata": {"catalog_lane": "changed"},
+    }
+    history = {
+        "url": ENTRY + "history.pdf",
+        "kind": "document",
+        "discovery_metadata": {"catalog_lane": "history"},
+    }
+    queue = [history, later, changed]
+    runtime._prioritize_pending_documents(runtime.SITES["soa"], queue, 0)
+    assert queue == [changed, later, history]
+
+
+def test_stopped_catalog_queues_proven_discovery_without_current_version_evidence(monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    scope = catalog.Scope(ENTRY, r"^/reports/")
+    url = ENTRY + "saved.pdf"
+    (row,) = entries(body((url, "Saved report")))
+    stamp = "2026-12-03T12:00:00+00:00"
+    inventory = {}
+    catalog.finish_scope(inventory, scope, "first", stamp, [{**row, "parent_sha256": "d" * 64}], [])
+    (work,) = catalog.catalog_candidates(inventory, {})
+    assert work["referrer"] == ENTRY
+    metadata = work["discovery_metadata"]
+    assert metadata["catalog_prior_discovery"] == {
+        "parent_url": ENTRY,
+        "parent_sha256": "d" * 64,
+        "scope_id": catalog.scope_key(scope),
+        "run_id": "first",
+    }
+    assert "catalog_original" not in metadata and "catalog_scope_origin" not in metadata
+    ingested = []
+    monkeypatch.setattr(runtime, "ingest_live_article", lambda **fields: ingested.append(fields))
+    runtime._ingest_live_capture(
+        {"url": url, "site_id": "soa", "source_page_url": ENTRY, "discovery_metadata": metadata},
+        {"data_root": "fixture"},
+        None,
+        b"%PDF-1.4",
+        None,
+    )
+    assert ingested[0]["source_page_url"] == url
+    (current,) = catalog.catalog_candidates(inventory)
+    assert current["referrer"] == ENTRY
+    assert "catalog_prior_discovery" not in current["discovery_metadata"]
+
+
+def test_catalog_reuse_preserves_the_original_lane_and_adds_other_target_evidence():
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial.local_weekly_publication import _snapshot_catalog_week
+
+    flow = runtime._load_flow_module()
+    for original_lane, reuse_lane in (("changed", "history"), ("history", "changed")):
+        stamp = "2026-12-03T12:00:00+00:00"
+        origin = {"run_id": "a", "site_id": "soa", "date_local": "2026-12-03", "observed_at": stamp}
+        first = {
+            "event": "intake",
+            "origin_event": "intake",
+            "origin": origin,
+            "lane": original_lane,
+            "url": ENTRY + "same.pdf",
+            "raw_sha256": "f" * 64,
+            "version_id": "3",
+            "material_id": "3",
+            "targets": {"china": {"status": "acknowledged", "receipt_id": "cn"}},
+            "sources": [{"source_site": "soa"}],
+        }
+        next_event = {
+            **first,
+            "event": "reused",
+            "lane": reuse_lane,
+            "targets": {"overseas": {"status": "acknowledged", "receipt_id": "os"}},
+            "sources": [{"source_site": "soa-ai-bulletin-focused"}],
+        }
+        inputs = {
+            (date, site): {
+                "catalog_runs": [
+                    {
+                        "run_id": run_id,
+                        "status": "complete",
+                        "observation_only": False,
+                        "changes": [],
+                        "material_events": [event],
+                    }
+                ]
+            }
+            for date, site, run_id, event in (
+                ("2026-12-03", "soa", "a", first),
+                ("2026-12-04", "soa-ai-bulletin-focused", "b", next_event),
+                ("2026-12-05", "soa-ai-bulletin-focused", "c", next_event),
+            )
+        }
+        week = _snapshot_catalog_week(flow._catalog_week(dt.date(2026, 12, 5), inputs))
+        (event,) = week["material_events"]
+        assert event["lane"] == original_lane and event["run_id"] == "a"
+        assert week["new_material_ids"] == ["3"]
+        assert {row["source_site"] for row in event["sources"]} == {
+            "soa",
+            "soa-ai-bulletin-focused",
+        }
+        assert {site: fact["receipt_id"] for site, fact in event["targets"].items()} == {
+            "china": "cn",
+            "overseas": "os",
+        }
+
+
+def test_first_confirmed_body_is_intake_after_an_earlier_pending_introduction(monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import publication_date_hub
+
+    state = {"articles": {}, "target_acks": {}}
+    groups = {
+        "1": {"role": "introduction", "material_id": None, "members": []},
+        "2": {"role": "body", "material_id": "1", "members": ["1", "2"], "body_versions": ["2"]},
+    }
+    monkeypatch.setattr(runtime, "catalog_material_members", lambda *_: groups)
+    monkeypatch.setattr(publication_date_hub, "catalog_original_publications", lambda *_: {})
+
+    def add(version, letter):
+        key = runtime._file_key(ENTRY + version, letter * 64)
+        item = {
+            "url": ENTRY + version,
+            "raw_sha256": letter * 64,
+            "hub_version": {"content_version_id": int(version), "markdown_sha256": "d" * 64},
+            "catalog_material_origin": {"run_id": letter * 64, "new_version": version},
+        }
+        state["articles"][key] = item
+        return item
+
+    def describe(item, round_id):
+        return runtime._catalog_material_events(
+            state,
+            {},
+            {"downloads": [item]},
+            {},
+            {},
+            None,
+            preview=False,
+            current_run_id=round_id * 64,
+        )[0]
+
+    intro = add("1", "a")
+    prior = describe(intro, "a")
+    assert prior["event"] == "identity_pending" and prior["material_id"] is None
+    pdf = add("2", "b")
+    groups["1"].update(material_id="1", members=["1", "2"], body_versions=["2"])
+    first = describe(pdf, "b")
+    assert first["event"] == "intake" and first["material_id"] == "1"
+    later_intro = describe(intro, "b")
+    assert later_intro["event"] == "reused" and later_intro["origin"]["run_id"] == "a" * 64
+    retry = describe(pdf, "c")
+    assert retry["event"] == "reused" and retry["origin_event"] == "intake"
+    second_intro = add("3", "c")
+    groups["3"] = {**groups["1"], "members": ["1", "2", "3"]}
+    assert describe(second_intro, "c")["event"] == "supplement"
+
+
+def test_followup_only_stamps_new_confirmation_and_keeps_its_original_period(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    version = "42"
+    raw = "b" * 64
+    origin = {
+        "run_id": "a" * 64,
+        "site_id": "soa",
+        "date_local": "2026-12-02",
+        "observed_at": "2026-12-02T11:00:00+00:00",
+    }
+    ack = {
+        "status": "acknowledged",
+        "material_status": "pending",
+        "date_status": "pending",
+        "ready_pending": True,
+    }
+    original = {
+        "url": ENTRY + "body.pdf",
+        "version_id": version,
+        "raw_sha256": raw,
+        "material_id": version,
+        "event": "intake",
+        "origin_event": "intake",
+        "origin": origin,
+        "original_publication": {},
+        "targets": {"china": ack, "overseas": deepcopy(ack)},
+    }
+    key = runtime._file_key(original["url"], raw)
+    state = {"articles": {key: original}, "catalog_material_pending": {key: deepcopy(original)}}
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "state.json")
+    real_datetime = dt.datetime
+
+    class FakeClock(real_datetime):
+        stamp = "2026-12-10T11:00:00+00:00"
+
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime.fromisoformat(cls.stamp).astimezone(tz)
+
+    monkeypatch.setattr(runtime.dt, "datetime", FakeClock)
+    current = deepcopy(original)
+    monkeypatch.setattr(runtime, "_catalog_material_events", lambda *_, **__: [deepcopy(current)])
+    week_end = dt.date(2026, 12, 13)
+
+    def settle(day=week_end):
+        runtime._publish_catalog_followups(state, {"state_root": str(tmp_path)}, None)
+        report = flow._catalog_week(
+            day, {}, followups=flow.read_catalog_followups(tmp_path / "receipts")
+        )
+        return report["material_events"][0]
+
+    current["targets"]["china"]["readback_status"] = "retry"
+    current["targets"]["overseas"]["readback_status"] = "retry"
+    failed = settle()
+    assert failed["report_event"] == "confirmation_pending" and failed["confirmation_times"] == {}
+    FakeClock.stamp = "2026-12-11T11:00:00+00:00"
+    current["targets"]["china"] = {
+        **ack,
+        "material_status": "confirmed",
+        "first_seen": "2026-12-09T14:00:00+00:00",
+        "first_seen_local_date": "2026-12-09",
+        "timing": "other",
+        "receipt_id": "china:42",
+    }
+    success = settle()
+    assert success["report_event"] == "late_confirmation" and success["run_id"] == origin["run_id"]
+    assert success["confirmation_times"] == {"china.material": FakeClock.stamp}
+    assert settle()["confirmation_times"] == success["confirmation_times"]
+    FakeClock.stamp = "2026-12-17T11:00:00+00:00"
+    current["targets"]["china"]["readback_status"] = "retry"
+    retried = settle(dt.date(2026, 12, 20))
+    assert retried["report_event"] == "confirmation_pending"
+    assert retried["confirmation_times"] == success["confirmation_times"]
+    assert retried["targets"]["china"]["material_status"] == "confirmed"
+    assert settle()["report_event"] == "late_confirmation"
+    legacy = {key: value for key, value in retried.items() if key != "confirmation_times"}
+    day = origin["date_local"]
+    old_round = {**origin, "material_events": [original]}
+    legacy_retry = flow._catalog_week(
+        dt.date(2026, 12, 20),
+        {(day, origin["site_id"]): {"catalog_runs": [old_round]}},
+        followups={"old-material": legacy},
+    )
+    assert legacy_retry["material_events"][0]["report_event"] == "confirmation_pending"
+    current["targets"]["china"]["ready_pending"] = False
+    assert settle(dt.date(2026, 12, 20))["confirmation_times"]["china.ready"] == FakeClock.stamp
+    ready_at = FakeClock.stamp
+    FakeClock.stamp = "2026-12-19T11:00:00+00:00"
+    current["targets"]["china"].update(
+        date_status="verified", verified_publication_date="2026-12-01"
+    )
+    with_date = settle(dt.date(2026, 12, 20))["confirmation_times"]
+    assert (
+        with_date["china.publication"] == FakeClock.stamp and with_date["china.ready"] == ready_at
+    )
+
+
+def test_catalog_counts_exact_target_first_seen_independently_of_hub_events():
+    from copy import deepcopy
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    day = dt.date(2026, 12, 9)
+    stamp = f"{day}T12:00:00+00:00"
+    origin = {
+        "run_id": "d" * 64,
+        "date_local": day.isoformat(),
+        "site_id": "italy",
+        "observed_at": stamp,
+    }
+    fresh = {
+        "status": "acknowledged",
+        "material_status": "confirmed",
+        "date_status": "verified",
+        "first_seen": stamp,
+        "first_seen_local_date": day.isoformat(),
+        "verified_publication_date": "2019-11-06",
+        "timing": "backfill",
+    }
+    early = {
+        **fresh,
+        "first_seen": "2026-11-27T12:00:00+00:00",
+        "first_seen_local_date": "2026-11-27",
+    }
+    supplement = {
+        "event": "supplement",
+        "origin": origin,
+        "material_id": "50",
+        "version_id": "51",
+        "url": ENTRY + "introduction/",
+        "relationship_status": "related",
+        "targets": {
+            "china": {**early, "receipt_id": "china:51"},
+            "overseas": {**fresh, "receipt_id": "overseas:51"},
+        },
+    }
+    body = {**supplement, "event": "intake", "version_id": "50", "url": ENTRY + "body.pdf"}
+
+    def week(rows, *, end=day, followups=None):
+        run = {
+            **origin,
+            "status": "complete",
+            "observation_only": False,
+            "changes": [],
+            "material_events": rows,
+        }
+        return flow._catalog_week(
+            end, {(day.isoformat(), "italy"): {"catalog_runs": [run]}}, followups=followups
+        )
+
+    missing_hub_event = week([supplement])
+    assert missing_hub_event["new_material_ids"] == []
+    assert missing_hub_event["supplement_versions"] == ["51"]
+    assert missing_hub_event["targets"]["china"]["material_ids"] == {}
+    assert missing_hub_event["targets"]["overseas"]["material_ids"] == {
+        "50": {"timing": "backfill", "receipt_id": "overseas:51"}
+    }
+    with_body = week([body, supplement])
+    assert with_body["new_material_ids"] == ["50"]
+    assert with_body["targets"]["overseas"]["timing"] == {"backfill": 1}
+    old = deepcopy(supplement)
+    old["targets"]["overseas"].update(early)
+    assert not week([old])["targets"]["overseas"]["material_ids"]
+    pending_date = deepcopy(supplement)
+    pending_date["targets"]["overseas"].update(
+        date_status="pending", verified_publication_date=None
+    )
+    assert week([pending_date])["targets"]["overseas"]["timing"] == {"other": 1}
+    pending_date["targets"]["overseas"]["material_status"] = "pending"
+    assert not week([pending_date])["targets"]["overseas"]["material_ids"]
+    conflict = {**supplement, "relationship_status": "pending"}
+    assert not week([conflict])["targets"]["overseas"]["material_ids"]
+    later = week(
+        [],
+        end=day + dt.timedelta(days=7),
+        followups={
+            "replayed": {
+                **supplement,
+                "followup_at": "2026-12-16T12:00:00+00:00",
+                "confirmation_times": {},
+            }
+        },
+    )
+    assert not later["new_material_ids"] and not later["supplement_versions"]
+    assert not later["targets"]["overseas"]["material_ids"]
+
+
+def test_weekly_target_intake_preserves_first_confirmed_original_through_a_revision():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    url = ENTRY + "report.pdf"
+    first = "2026-12-03T14:00:00+00:00"
+    revised = "2026-12-08T14:00:00+00:00"
+
+    def ack(target, version, first_seen):
+        return {
+            "status": "acknowledged",
+            "receipt_id": f"{target}:{version}",
+            "material_status": "confirmed",
+            "first_seen": first_seen,
+            "first_seen_local_date": first_seen[:10],
+        }
+
+    def run(version, stamp, event, targets):
+        origin = {"run_id": f"run-{version}", "date_local": stamp[:10], "site_id": "italy"}
+        return {
+            **origin,
+            "observed_at": stamp,
+            "status": "complete",
+            "observation_only": False,
+            "changes": [],
+            "material_events": [
+                {
+                    "origin": {**origin, "observed_at": stamp},
+                    "event": event,
+                    "version_id": version,
+                    "material_id": version,
+                    "relationship_status": "standalone",
+                    "url": url,
+                    "raw_sha256": version * 64,
+                    "targets": targets,
+                }
+            ],
+        }
+
+    a = run("1", first, "intake", {"china": ack("china", "1", first)})
+    b = run(
+        "3",
+        revised,
+        "revision",
+        {"china": ack("china", "3", revised), "overseas": ack("overseas", "3", revised)},
+    )
+    [original] = a["material_events"]
+    [revision] = b["material_events"]
+    pending = {
+        "status": "acknowledged",
+        "material_status": "pending",
+        "receipt_id": "china:1",
+        "original_first_seen": first,
+        "readback_status": "retry",
+    }
+    b["material_events"].append(
+        {**original, "event": "reused", "origin_event": "intake", "targets": {"china": pending}}
+    )
+    receipts = {
+        (a["date_local"], "italy"): {"catalog_runs": [a]},
+        (b["date_local"], "italy"): {"catalog_runs": [b]},
+    }
+    both = flow._catalog_week(dt.date(2026, 12, 9), receipts)
+    assert both["new_material_ids"] == ["1"]
+    assert both["targets"]["china"]["material_ids"] == {
+        "1": {"timing": "other", "receipt_id": "china:1"}
+    }
+    assert both["targets"]["overseas"]["material_ids"] == {
+        "3": {"timing": "other", "receipt_id": "overseas:3"}
+    }
+    merged = next(row for row in both["material_events"] if row["version_id"] == "1")
+    assert merged["targets"]["china"]["material_status"] == "pending"
+    assert merged["targets"]["china"]["confirmed_first_seen"] == {
+        "first_seen": first,
+        "first_seen_local_date": first[:10],
+        "receipt_id": "china:1",
+    }
+    later = flow._catalog_week(dt.date(2026, 12, 13), receipts)
+    assert not later["targets"]["china"]["material_ids"]
+    assert set(later["targets"]["overseas"]["material_ids"]) == {"3"}
+    assert any(row["event"] == "revision" for row in later["material_events"])
+    assert flow._catalog_week(dt.date(2026, 12, 9), dict(reversed(receipts.items()))) == both
+
+    supplement = {
+        **revision,
+        "event": "supplement",
+        "version_id": "4",
+        "raw_sha256": "4" * 64,
+        "url": ENTRY + "introduction/",
+        "targets": {"china": ack("china", "4", revised)},
+    }
+    b["material_events"].append(supplement)
+    with_supplement = flow._catalog_week(dt.date(2026, 12, 13), receipts)
+    assert with_supplement["supplement_versions"] == ["4"]
+    assert not with_supplement["targets"]["china"]["material_ids"]
+
+    revision["targets"]["overseas"] = {"status": "acknowledged", "material_status": "pending"}
+    assert not flow._catalog_week(dt.date(2026, 12, 13), receipts)["targets"]["overseas"][
+        "material_ids"
+    ]
+    revision["targets"]["overseas"] = ack("overseas", "3", revised)
+    original["targets"]["overseas"] = {**pending, "receipt_id": "overseas:1"}
+    assert not flow._catalog_week(dt.date(2026, 12, 13), receipts)["targets"]["overseas"][
+        "material_ids"
+    ]
+
+
+def test_australian_report_requires_official_hero_link_pdf_and_matching_title():
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import publication_dates, report_materials
+    from tests.test_publication_dates import _cover
+
+    page = "https://www.actuaries.asn.au/research-analysis/thought-leadership/verified-research"
+    official = "https://content.actuaries.asn.au/resources/resource-publisher-123456-12345"
+    headline = "Actuarial decision research"
+    title = headline + ": A practical guide"
+    first = "This is the first substantive paragraph from the Australian actuaries' own ongoing research."
+    second = "This second substantive paragraph discusses the practical scope, methods and limits of the analysis."
+    markdown = f"# {title}\n\n{first}\n\n{second}"
+
+    def html(link, label="Read the Paper", container="hero-standard-ctas", canonical=page):
+        return (
+            f'<html lang="en"><head><link rel="canonical" href="{canonical}"></head>'
+            f'<body><h1>{title}</h1><div class="{container}"><a href="{link}">{label}</a></div>'
+            f"<p>{first}</p><p>{second}</p></body></html>"
+        ).encode()
+
+    raw = html(official)
+    found_title, lang, valid, links = report_materials.parse_report_links(
+        raw, page, pdf_downloads_only=True
+    )
+    assert found_title == title and valid and links[0]["target_url"] == official
+    assert links[0]["publisher_primary"] and links[0]["declared_document"]
+    for label in ("Read paper", "Read the Report", "View the Report"):
+        assert report_materials.parse_report_links(
+            html(official, label), page, pdf_downloads_only=True
+        )[3][0]["publisher_primary"]
+    body = _cover(title, headline, "Discussion Paper", "November 2026", "A practical guide")
+    reader, _ = report_materials._read_report_pdf(body)
+    assert report_materials._role(links[0], title, lang, valid, reader) == "primary"
+    other, _ = report_materials._read_report_pdf(_cover("Other report", "Other report"))
+    assert report_materials._role(links[0], title, lang, valid, other) == "unclassified"
+    wrong_subtitle, _ = report_materials._read_report_pdf(
+        _cover(title, headline, "Discussion Paper", "November 2026", "A different study")
+    )
+    assert report_materials._role(links[0], title, lang, valid, wrong_subtitle) == "unclassified"
+    contiguous, _ = report_materials._read_report_pdf(_cover(title, title, "November 2026"))
+    assert report_materials._role(links[0], title, lang, valid, contiguous) == "primary"
+    assert not report_materials.catalog_standalone_html_body(raw, page, markdown)
+    for independent in (
+        html(official, label="Read more"),
+        html(official, container="article-references"),
+    ):
+        assert not report_materials.parse_report_links(independent, page, pdf_downloads_only=True)[
+            3
+        ]
+        assert report_materials.catalog_standalone_html_body(independent, page, markdown)
+    offsite = html("https://publisher.example/paper")
+    assert not report_materials.parse_report_links(offsite, page, pdf_downloads_only=True)[3]
+    assert not report_materials.catalog_standalone_html_body(offsite, page, markdown)
+    assert not report_materials.parse_report_links(
+        html(official, canonical=page + "-different"), page, pdf_downloads_only=True
+    )[3]
+
+    site = runtime.SITES["australia"]
+    assert runtime._site_candidate_allowed(site, official, title, {"catalog_lane": "history"})
+    assert not runtime._site_candidate_allowed(site, official, title, {"contentTypes": []})
+    unsupported_media = b"<html><body>The paper isn't served here.</body></html>"
+    assert runtime._detect_kind(unsupported_media, "application/pdf", official) == "html"
+    dates = publication_dates.extract_original_dates(body, official, title)
+    assert [(fact["semantic"], fact["value"], fact["precision"]) for fact in dates["evidence"]] == [
+        ("publication", "2026-11", "month")
+    ]
+    assert not publication_dates.extract_original_dates(
+        body, "https://publisher.example/paper.pdf", title
+    )["evidence"]
+    for unproven in (
+        _cover(title, headline, "November 2026"),
+        _cover("Other metadata title", headline, "November 2026", "A practical guide"),
+    ):
+        assert not publication_dates.extract_original_dates(unproven, official, title)["evidence"]
+
+    dialogue = _cover(title, "Dialogue Paper", "November 2025", headline, "A practical guide")
+    reader, _ = report_materials._read_report_pdf(dialogue)
+    assert report_materials._role(links[0], title, lang, valid, reader) == "primary"
+    evidence = publication_dates.extract_original_dates(dialogue, official, title)["evidence"]
+    assert [(d["value"], d["location"], d["excerpt"]) for d in evidence] == [
+        ("2025-11", "page 1, text line 2", "November 2025")
+    ]
+    conflict = _cover(title, "Dialogue Paper", "November 2025", title, "Published: December 2025")
+    dates = publication_dates.extract_original_dates(conflict, official, title)
+    result = publication_dates.date_decision(dates["evidence"])["publication"]
+    assert result["status"] == "pending" and result["reason"] == "conflicting_dates"
+    assert not publication_dates.extract_original_dates(
+        dialogue, "https://publisher.example/paper.pdf", title
+    )["evidence"]
+    for unproven in (
+        _cover(title, "Media Release", "November 2025", title),
+        _cover(title, "Dialogue Paper", "Meeting Date: November 2025", title),
+        _cover(title, "Dialogue Paper", "November 2025", "A different print title"),
+        _cover("A different metadata title", "Dialogue Paper", "November 2025", title),
+    ):
+        reader, _ = report_materials._read_report_pdf(unproven)
+        assert report_materials._role(links[0], title, lang, valid, reader) == "unclassified"
+        assert not publication_dates.extract_original_dates(unproven, official, title)["evidence"]
+
+
+def test_catalog_backlog_counts_dynamic_attachment_retries_once():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    a, b, c = (ENTRY + f"{name}.pdf" for name in ("a", "b", "c"))
+    inventory = {
+        "candidates": {
+            a: {"state": "queued", "lane": "history"},
+            c: {"state": "captured", "lane": "history"},
+        }
+    }
+    status = {"status": "complete"}
+    first = {"url": a, "discovery_metadata": {"catalog_lane": "history"}}
+    child = {"url": b, "discovery_metadata": {"catalog_lane": "history"}, "attempts": 1}
+    frontier = {"queue": [child, first, child], "cursor": 1, "retry_queue": [first, child]}
+    summary = runtime._catalog_run_summary(inventory, status, None, capture_state=frontier)
+    assert summary["history_remaining"] == summary["known_history_remaining"] == 2
+    assert summary["changed_remaining"] == 0
+    incomplete = runtime._catalog_run_summary(
+        inventory, {"status": "pending"}, None, capture_state=frontier
+    )
+    assert incomplete["history_remaining"] is None and incomplete["known_history_remaining"] == 2
+    inventory["candidates"][a]["state"] = "captured"
+    resolved = runtime._catalog_run_summary(
+        inventory, status, None, capture_state={"queue": [first, child], "cursor": 2}
+    )
+    assert resolved["history_remaining"] == resolved["known_history_remaining"] == 0

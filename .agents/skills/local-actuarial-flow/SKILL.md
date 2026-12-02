@@ -18,7 +18,7 @@ description: 规划和核查本仓库 32 个精算资料监控项的每日轮换
 
 ## 离线 helper
 
-`scripts/local_flow.py` 仅读取最终 v2 JSON 回执、给出每日轮换计划、日报和最多两项研究建议。它不访问网站、运行采集器、写 Hub/两站，也不写 case ledger 或启用 Scheduler。基线是美东每日 06:00 固定六项；失败重试最多另加两个不同监控项。连续七个自然日计划覆盖 32 个监控项，但计划覆盖不证明实际执行或成功。IABA/EAA 是 monitor-only，Istituto 保留 baseline 位置并 hold。
+`scripts/local_flow.py` 仅读取最终 v2 JSON 回执、给出每日轮换计划、日报和最多两项研究建议。它不访问网站、运行采集器、写 Hub/两站，也不写 case ledger 或启用 Scheduler。基线是美东每日 06:00 固定六项；失败重试最多另加两个不同监控项。连续七个自然日计划覆盖 32 个监控项，但计划覆盖不证明实际执行或成功。当前轮转执行全部 32 项的栏目观察。IABA、EAA 和 Istituto 保留独立位置。旧日计划和回执继续按当时的结构监测或暂停展示。
 
 ```powershell
 python .agents/skills/local-actuarial-flow/scripts/local_flow.py plan --date 2026-10-25 --receipts reports/local-automation-state/receipts --json

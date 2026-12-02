@@ -24,15 +24,34 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from bisect import bisect_right
+from dataclasses import dataclass, replace
+from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.robotparser import RobotFileParser
 from zoneinfo import ZoneInfo
 
 from ai_actuarial.codex_environment import codex_environment
+from ai_actuarial.collection_catalog import (
+    Scope,
+    catalog_cached_original,
+    catalog_candidates,
+    catalog_current_sources,
+    catalog_observed_source,
+    catalog_revalidation,
+    catalog_source_digest,
+    compare_entries,
+    finish_scope,
+    pagination_number,
+    parse_catalog_page,
+    preceding_pagination_url,
+    scope_key,
+)
+from ai_actuarial.collection_site_skills import IABA_FILES, SITE_SKILLS
 from ai_actuarial.collectors.web_page import WebPageCollector
 from ai_actuarial.content_hub import (
     apply_content_hub_schema,
@@ -58,6 +77,8 @@ from ai_actuarial.crawler import Crawler
 from ai_actuarial.postgres import DatabaseConfig
 from ai_actuarial.report_materials import (
     backfill_materials,
+    catalog_material_members,
+    catalog_standalone_html_body,
     material_projection_page,
     observe_report_page,
     parse_report_links,
@@ -179,7 +200,7 @@ SITES: dict[str, Site] = {
     ),
     "iaba": Site(
         "iaba",
-        "monitor_only",
+        "collect",
         ("https://www.blackactuaries.org/sitemap_index.xml",),
         ("blackactuaries.org",),
         0.6,
@@ -284,7 +305,7 @@ SITES: dict[str, Site] = {
     ),
     "eaa": Site(
         "eaa",
-        "monitor_only",
+        "collect",
         ("https://actuarial-academy.com/en/sitemap.xml",),
         ("actuarial-academy.com",),
         0.6,
@@ -344,7 +365,11 @@ SITES: dict[str, Site] = {
         0.6,
     ),
     "istituto-italiano-degli-attuari": Site(
-        "istituto-italiano-degli-attuari", "hold", (), ("italian-actuaries.org",), 0.5
+        "istituto-italiano-degli-attuari",
+        "collect",
+        ("https://www.italian-actuaries.org/",),
+        ("italian-actuaries.org",),
+        0.5,
     ),
     "spain": Site(
         "spain",
@@ -518,17 +543,90 @@ class _BudgetCrawler(Crawler):
         self.site_budget = MAX_SITE_REQUESTS
         self.caa_cookie: str | None = None
         self.algolia_key: str | None = None
+        self.catalog_site: Site | None = None
+        self.catalog_request_kind = "directory"
+        self.request_counts: dict[str, int] = {}
+        self._robots: dict[str, RobotFileParser] = {}
+        self._reading_robots = False
+        self._next_redirect: str | None = None
 
     def begin_site(self, budget: int = MAX_SITE_REQUESTS) -> None:
         self.site_attempts = 0
         self.site_budget = min(MAX_SWISS_SITE_REQUESTS, max(1, int(budget)))
+        self.request_counts.clear()
+        self._robots.clear()
+
+    def _preferred_addresses(self, resolution: Any):
+        addresses = super()._preferred_addresses(resolution)
+        # Each budgeted dispatch must have a single transport send.
+        return addresses[:1] if self.catalog_site else addresses
+
+    def _check_catalog_url(self, url: str, *, timeout: int, delay_seconds: float | None) -> None:
+        site = self.catalog_site
+        if site is None:
+            return
+        if not (
+            _allowed_host(url, site)
+            or (
+                site.site_id == "conac-mexico"
+                and self._next_redirect == url
+                and re.fullmatch(
+                    r"https://static1\.squarespace\.com/static/694987771d60827a9dbf41de/t/"
+                    r"[0-9a-f]{24}/[0-9]+/[^/?]+\.pdf",
+                    url,
+                    re.I,
+                )
+            )
+            or (self._reading_robots and url == "https://static1.squarespace.com/robots.txt")
+        ):
+            raise RuntimeErrorSafe("HTTP destination is outside the approved site skill")
+        if self._reading_robots:
+            return
+        target = urlsplit(url)
+        origin = urlunsplit((target.scheme, target.netloc, "", "", ""))
+        if origin not in self._robots:
+            robots_url = origin + "/robots.txt"
+            policy = RobotFileParser(robots_url)
+            self._reading_robots = True
+            redirect = self._next_redirect
+            self._next_redirect = None
+            try:
+                raw, _, _ = super()._request(
+                    robots_url, timeout=timeout, delay_seconds=delay_seconds
+                )
+                policy.parse(raw.decode("utf-8", errors="replace").splitlines())
+            except RuntimeError as exc:
+                if not str(exc).startswith(("HTTP Error 404 ", "HTTP Error 410 ")):
+                    raise
+                policy.parse(["User-agent: *", "Allow: /"])
+            finally:
+                self._reading_robots = False
+                self._next_redirect = redirect
+            self._robots[origin] = policy
+        if not self._robots[origin].can_fetch(self.user_agent, url):
+            raise RuntimeErrorSafe(f"publisher robots.txt disallows {url}")
+
+    def _redirect_target(self, url: str, status: int, headers: dict[str, str]) -> str | None:
+        self._next_redirect = super()._redirect_target(url, status, headers)
+        return self._next_redirect
+
+    def _account_http(self, url: str) -> None:
+        if self.site_attempts >= self.site_budget:
+            raise RequestBudgetExceeded("site HTTP request budget reached before the next request")
+        self.site_attempts += 1
+        kind = (
+            "robots"
+            if self._reading_robots
+            else "redirect" if self._next_redirect == url else self.catalog_request_kind
+        )
+        self._next_redirect = None
+        self.request_counts[kind] = self.request_counts.get(kind, 0) + 1
 
     def _open_pinned_http(
         self, url: str, resolution: Any, *, timeout: int, delay_seconds: float | None
     ):
-        if self.site_attempts >= self.site_budget:
-            raise RequestBudgetExceeded("site HTTP request budget reached before the next request")
-        self.site_attempts += 1
+        self._check_catalog_url(url, timeout=timeout, delay_seconds=delay_seconds)
+        self._account_http(url)
         return super()._open_pinned_http(
             url, resolution, timeout=timeout, delay_seconds=delay_seconds
         )
@@ -537,9 +635,8 @@ class _BudgetCrawler(Crawler):
         self, url: str, body: bytes, headers: dict[str, str], *, timeout: int, delay_seconds: float
     ) -> tuple[bytes, dict[str, str], str]:
         """POST through the crawler's DNS validation, pinning, and host pacing."""
-        if self.site_attempts >= self.site_budget:
-            raise RequestBudgetExceeded("site HTTP request budget reached before the next request")
-        self.site_attempts += 1
+        self._check_catalog_url(url, timeout=timeout, delay_seconds=delay_seconds)
+        self._account_http(url)
         resolution = resolve_safe_http_url(url)
         parsed = urlsplit(url)
         scheme = parsed.scheme.lower()
@@ -1007,6 +1104,14 @@ def _canonical_url(value: str) -> str:
 
 def _allowed_host(url: str, site: Site) -> bool:
     hostname = (urlsplit(url).hostname or "").lower().rstrip(".")
+    if site.site_id == "iaba" and hostname == "cdn.ymaws.com":
+        return url == "https://cdn.ymaws.com/robots.txt" or bool(re.search(IABA_FILES, url, re.I))
+    if site.site_id == "eaa" and hostname == "actuview.com":
+        return url in {
+            "https://actuview.com/events/165",
+            "https://actuview.com/events/165/",
+            "https://actuview.com/robots.txt",
+        }
     if site.site_id == "australia" and hostname in {"content.actuaries.asn.au", ALGOLIA_HOST}:
         return True
     return any(hostname == allowed or hostname.endswith("." + allowed) for allowed in site.hosts)
@@ -1309,7 +1414,7 @@ def _site_candidate_allowed(
                     re.I,
                 )
             )
-    if site.site_id == "australia" and metadata:
+    if site.site_id == "australia" and metadata is not None and "contentTypes" in metadata:
         content_types = metadata.get("contentTypes") or []
         return any(kind in content_types for kind in AUSTRALIA_RESEARCH_TYPES)
     return True
@@ -1369,7 +1474,19 @@ _DOCUMENT_PRIORITY_SITES = {
 
 def _prioritize_pending_documents(site: Site, queue: list[dict[str, Any]], cursor: int) -> None:
     """Stable-partition the unconsumed queue suffix for audited sources only."""
-    if site.site_id not in _DOCUMENT_PRIORITY_SITES or cursor < 0 or cursor >= len(queue):
+    if cursor < 0 or cursor >= len(queue):
+        return
+    if any((item.get("discovery_metadata") or {}).get("catalog_lane") for item in queue[cursor:]):
+        queue[cursor:] = sorted(
+            queue[cursor:],
+            key=lambda item: (
+                (item.get("discovery_metadata") or {}).get("catalog_lane") != "changed",
+                not (item.get("discovery_metadata") or {}).get("catalog_revalidation_date"),
+                item.get("kind") != "document",
+            ),
+        )
+        return
+    if site.site_id not in _DOCUMENT_PRIORITY_SITES:
         return
 
     def priority(item: dict[str, Any]) -> int:
@@ -2611,18 +2728,23 @@ def _capture(
     request_limit: int = MAX_SITE_REQUESTS,
     record_portals: bool = True,
     refresh_portal_roots: bool = False,
+    preserve_budget: bool = False,
 ) -> dict[str, Any]:
     """Enumerate one resumable source frontier, capturing verified files/pages."""
     if site_state.get("completed_frontier"):
         site_state["cycle"] = int(site_state.get("cycle") or 0) + 1
         site_state["completed_frontier"] = False
-        site_state["queue"] = initial_frontier or _initial_frontier(site)
+        site_state["queue"] = (
+            _initial_frontier(site) if initial_frontier is None else initial_frontier
+        )
         site_state["visited"] = []
         site_state["cursor"] = 0
         site_state["retry_queue"] = []
         site_state.pop("material_round", None)
     if not site_state.get("queue"):
-        site_state["queue"] = initial_frontier or _initial_frontier(site)
+        site_state["queue"] = (
+            _initial_frontier(site) if initial_frontier is None else initial_frontier
+        )
         site_state["visited"] = []
         site_state["cursor"] = 0
         site_state["retry_queue"] = []
@@ -2648,7 +2770,8 @@ def _capture(
         _repair_saved_frontier(site, site_state)
     # A previous partial/budget result describes that attempt only.
     site_state.pop("partial_reason", None)
-    crawler.begin_site(request_limit)
+    if not preserve_budget:
+        crawler.begin_site(request_limit)
     downloads: list[dict[str, Any]] = []
     errors: list[str] = []
     successful_requests = 0
@@ -2818,7 +2941,7 @@ def _capture(
             site_state["visited"] = sorted(visited)
     queued_urls = {_queue_identity(row) for row in queue if isinstance(row, dict)}
     _prioritize_pending_documents(site, queue, cursor)
-    if record_portals and initial_frontier is None:
+    if record_portals and (initial_frontier is None or preserve_budget):
         _queue_report_recheck(site, state, queue, cursor, queued_urls, visited, frontier=round_key)
 
     if site.site_id == "caa" and any(
@@ -2889,11 +3012,20 @@ def _capture(
                 from ai_actuarial.capacity import ensure_capacity
 
                 ensure_capacity(path=str(data_root), operation="local_document_download")
-                staging, headers, final_url, digest, size = crawler._download_file(
-                    url, data_root / "downloads", delay_seconds=site.delay
-                )
-                raw = staging.read_bytes()
-                staging.unlink(missing_ok=True)
+                metadata = item.get("discovery_metadata") or {}
+                cached = metadata.get("catalog_original")
+                if cached:
+                    raw = Path(cached["cached_original"]).read_bytes()
+                    digest = cached["version_hint"]
+                    size, headers, final_url = len(raw), {}, url
+                else:
+                    if preserve_budget:
+                        crawler.catalog_request_kind = "attachment"
+                    staging, headers, final_url, digest, size = crawler._download_file(
+                        url, data_root / "downloads", delay_seconds=site.delay
+                    )
+                    raw = staging.read_bytes()
+                    staging.unlink(missing_ok=True)
                 if (
                     size > MAX_ARTICLE_BYTES
                     or len(raw) != size
@@ -2966,6 +3098,16 @@ def _capture(
                         "discovery_sites": [site.site_id],
                     }
                     downloads.append(state["articles"][key])
+                attachment_source = (item.get("discovery_metadata") or {}).get(
+                    "catalog_attachment_source"
+                )
+                if attachment_source:
+                    _remember_catalog_version_source(
+                        state["articles"][key],
+                        {**attachment_source, "version_hint": digest},
+                        site.site_id,
+                    )
+                item["catalog_result"] = key
                 visited.add(work_key)
                 item.pop("last_error", None)
                 item.pop("attempts", None)
@@ -3036,6 +3178,8 @@ def _capture(
                     delay_seconds=site.delay,
                 )
             else:
+                if preserve_budget:
+                    crawler.catalog_request_kind = "article"
                 body, headers, final_url = crawler._request(
                     url, timeout=40, delay_seconds=site.delay
                 )
@@ -3211,10 +3355,16 @@ def _capture(
                     else [(href, label, "") for href, label in parser.links]
                 )
                 pdf_titles = {}
-                if item.get("kind") == "page" and re.search(
-                    rb"application/pdf|\bdownload\s*=|<(?:object|iframe|embed)\b", body, re.I
+                if item.get("kind") == "page" and (
+                    (
+                        site.site_id == "australia"
+                        and b"content.actuaries.asn.au/resources/resource-" in body
+                    )
+                    or re.search(
+                        rb"application/pdf|\bdownload\s*=|<(?:object|iframe|embed)\b", body, re.I
+                    )
                 ):
-                    _, _, valid_page, pdf_links = parse_report_links(
+                    page_title, _, valid_page, pdf_links = parse_report_links(
                         body,
                         _canonical_url(final_url),
                         normalize_url=_canonical_url,
@@ -3224,7 +3374,10 @@ def _capture(
                         for link in pdf_links:
                             target = _canonical_http_link(link_base, link["target_url"])
                             if target is not None:
-                                pdf_titles.setdefault(target, link["anchor"])
+                                pdf_titles.setdefault(
+                                    target,
+                                    page_title if link.get("publisher_primary") else link["anchor"],
+                                )
                         links.extend((target, title, "") for target, title in pdf_titles.items())
                 for href, label, date_hint in links:
                     if (item.get("discovery_metadata") or {}).get("operator_exact_url"):
@@ -3307,9 +3460,24 @@ def _capture(
                                 ),
                             }
                         )
+                        if preserve_budget:
+                            metadata = queue[-1].setdefault("discovery_metadata", {})
+                            metadata.update(item.get("discovery_metadata") or {})
+                            metadata.pop("catalog_original", None)
+                            metadata.pop("catalog_prior_discovery", None)
+                            metadata.pop("catalog_revalidation_date", None)
+                            metadata["catalog_attachment_source"] = {
+                                **metadata.get("catalog_scope_origin", {}),
+                                "parent_url": _canonical_url(final_url),
+                                "parent_sha256": hashlib.sha256(body).hexdigest(),
+                                "title": label,
+                                "kind": "file",
+                            }
                         queued_urls.add(candidate)
-                    elif int(item.get("depth") or 0) < site.max_depth and _relevant_page(
-                        candidate, label, site
+                    elif (
+                        not preserve_budget
+                        and int(item.get("depth") or 0) < site.max_depth
+                        and _relevant_page(candidate, label, site)
                     ):
                         queue.append(
                             {
@@ -3333,6 +3501,7 @@ def _capture(
                     and (
                         _relevant_page(url, str(item.get("title") or ""), site)
                         or (item.get("discovery_metadata") or {}).get("operator_exact_url")
+                        or preserve_budget
                     )
                 ):
                     kind = _detect_kind(body, content_type, final_url)
@@ -3402,6 +3571,7 @@ def _capture(
                                     prior["discovery_sites"].append(site.site_id)
                                 retain_directory_period(prior, record)
                                 downloads.append(prior)
+                            item["catalog_result"] = key
             # Parsing and adapter work must finish before this item becomes visited.
             # Failed JSON/XML parsing remains eligible for the durable retry queue.
             if item.get("kind") != "document":
@@ -3419,6 +3589,8 @@ def _capture(
                 article_title=article_title,
             )
             visited.add(work_key)
+            if preserve_budget:
+                item["catalog_checked"] = True
             cursor += 1
             _prioritize_pending_documents(site, queue, cursor)
             site_state["cursor"] = cursor
@@ -3460,10 +3632,15 @@ def _capture(
     site_state["queue"] = queue
     site_state["last_request_count"] = crawler.site_attempts
     site_state["last_successful_requests"] = successful_requests
+    frontier_remaining = (
+        len({row["url"] for row in _pending_capture_frontier(site_state)})
+        if preserve_budget
+        else max(0, len(queue) - cursor)
+    )
     daily_run["limits"].update(
         request_count=crawler.site_attempts,
         budget_exhausted=bool(site_state.get("partial_reason")),
-        frontier_remaining=max(0, len(queue) - cursor),
+        frontier_remaining=frontier_remaining,
         source_error_count=len(errors),
         finished=True,
     )
@@ -3490,7 +3667,7 @@ def _capture(
         "request_limit": crawler.site_budget,
         "successful_requests": successful_requests,
         "budget_exhausted": bool(site_state.get("partial_reason")),
-        "frontier_remaining": max(0, len(queue) - cursor),
+        "frontier_remaining": frontier_remaining,
         "telemetry": {
             "request_count": crawler.site_attempts,
             "pages_visited": pages_visited,
@@ -3543,10 +3720,15 @@ def _ingest_live_capture(
     raw: bytes,
     markdown: str | None,
 ) -> dict[str, Any]:
+    discovery = article.get("discovery_metadata") or {}
     return ingest_live_article(
         canonical_url=article["url"],
         source_site=article["site_id"],
-        source_page_url=article.get("source_page_url") or article["url"],
+        source_page_url=(
+            article["url"]
+            if discovery.get("catalog_prior_discovery")
+            else article.get("source_page_url") or article["url"]
+        ),
         title=article.get("title") or article["url"],
         raw_bytes=raw,
         markdown=markdown,
@@ -3557,11 +3739,7 @@ def _ingest_live_capture(
             "last_modified": article.get("last_modified"),
             "etag": article.get("etag"),
             "detected_kind": article.get("detected_kind"),
-            **(
-                {"date_hint": article["discovery_metadata"]["date_hint"]}
-                if (article.get("discovery_metadata") or {}).get("date_hint")
-                else {}
-            ),
+            **({"date_hint": discovery["date_hint"]} if discovery.get("date_hint") else {}),
         },
     )
 
@@ -3849,6 +4027,13 @@ def _prepare_hub_article(
 
 def _target_ack_key(target: str, item: dict[str, Any]) -> str:
     return f"{target}:{item['content_version_id']}:{item['raw_sha256']}"
+
+
+def _queue_catalog_ready_followup(state, item):
+    key = _file_key(item["url"], item["raw_sha256"])
+    article = state.get("articles", {}).get(key) or {}
+    if article.get("catalog_material_origin"):
+        state.setdefault("catalog_material_pending", {}).setdefault(key, {})
 
 
 def _target_needs_item(state: dict[str, Any], target: str, item: dict[str, Any]) -> bool:
@@ -6090,6 +6275,20 @@ def _process_articles(
                 "status": "new" if is_new else "existing",
                 "verified_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             }
+            origin = state.get("active_catalog_material_run")
+            if (
+                origin
+                and origin["site_id"] == site_id
+                and version_id
+                and not article.get("catalog_material_origin")
+            ):
+                article["catalog_material_origin"] = {
+                    **origin,
+                    "new_version": version_id if is_new else None,
+                }
+                state.setdefault("catalog_material_pending", {})[
+                    _file_key(article["url"], article["raw_sha256"])
+                ] = {}
             article["stage"] = "hub_ingested"
             _record_daily_hub_result(state, site_id, article, is_new, version)
             version_counted = True
@@ -6201,10 +6400,12 @@ def _process_articles(
         return summary
     for target in ("china", "overseas"):
         needs = [item for item in prepared if _target_needs_item(state, target, item)]
-        ready_pending = any(
-            bool(state["target_acks"].get(_target_ack_key(target, item), {}).get("ready_pending"))
+        waiting_ready = {
+            _target_ack_key(target, item)
             for item in prepared
-        )
+            if state["target_acks"].get(_target_ack_key(target, item), {}).get("ready_pending")
+        }
+        ready_pending = bool(waiting_ready)
         if not needs and not ready_pending:
             if not prepared and summary["article_errors"]:
                 # A raw-only capture cannot confirm target membership or Ready.
@@ -6360,10 +6561,11 @@ def _process_articles(
                         "ready_pending": True,
                     },
                 )
-        _atomic_json(_state_path_for_data(state), state)
         for item in prepared:
             state_key = _target_ack_key(target, item)
             ack = state["target_acks"].get(state_key) or {}
+            if state_key in waiting_ready and ack.get("ready_pending") is False:
+                _queue_catalog_ready_followup(state, item)
             if ack.get("status") == "acknowledged" and ack.get(
                 "metadata_fingerprint"
             ) == _target_metadata_fingerprint(item):
@@ -6377,6 +6579,7 @@ def _process_articles(
             elif ack.get("status") == "acknowledged" and ack.get("ready_pending"):
                 if state_key not in summary["target"][target]["invalidated_ready_ids"]:
                     summary["target"][target]["invalidated_ready_ids"].append(state_key)
+        _atomic_json(_state_path_for_data(state), state)
     for article in selected_articles:
         if article.get("ai_candidate"):
             flags = [
@@ -6481,6 +6684,9 @@ def _write_receipt(
     evidence: list[str],
     reason: str | None,
     telemetry: dict[str, Any] | None = None,
+    catalog_run: dict[str, Any] | None = None,
+    *,
+    recovered_catalog: bool = False,
 ) -> dict[str, Any]:
     flow = _load_flow_module()
     destination = receipts_dir / date_text / f"{site_id}.json"
@@ -6489,7 +6695,15 @@ def _write_receipt(
         old = flow.normalize_receipt(
             json.loads(destination.read_text(encoding="utf-8")), destination
         )
-    merged = dict(old.get("stages", {}) if old else {})
+        if catalog_run and any(
+            row["run_id"] == catalog_run["run_id"] for row in old.get("catalog_runs", [])
+        ):
+            return old
+    previous_receipt = old or {}
+    legacy_monitor = previous_receipt.get("legacy_monitor")
+    if stages and "monitor" not in stages and "monitor" in previous_receipt.get("stages", {}):
+        legacy_monitor, previous_receipt = previous_receipt, {}
+    merged = dict(previous_receipt.get("stages", {}))
     for stage, value in stages.items():
         if stage in flow.COUNT_STAGES:
             previous = merged.get(stage, {})
@@ -6520,8 +6734,8 @@ def _write_receipt(
         merged[stage] = value
     merged_telemetry = (
         dict(telemetry or {})
-        if old is None
-        else _merge_attempt_telemetry(old.get("telemetry"), telemetry)
+        if not previous_receipt
+        else _merge_attempt_telemetry(previous_receipt.get("telemetry"), telemetry)
     )
     statuses = [row.get("status", "unknown") for row in merged.values()]
     failed = [
@@ -6570,7 +6784,7 @@ def _write_receipt(
                 else "one or more stages reported failure or partial completion"
             ),
         )
-    all_evidence = list(dict.fromkeys((old or {}).get("evidence", []) + evidence))
+    all_evidence = list(dict.fromkeys(previous_receipt.get("evidence", []) + evidence))
     record = {
         "schema_version": 2,
         "receipt_id": f"{date_text}/{site_id}",
@@ -6584,6 +6798,18 @@ def _write_receipt(
     }
     if merged_telemetry:
         record["telemetry"] = merged_telemetry
+    if legacy_monitor:
+        record["legacy_monitor"] = legacy_monitor
+    if catalog_run is not None:
+        active_rules = _site_catalog_rules(site_id, flow=flow)
+        recorded = catalog_run.get("catalog_rules")
+        if recorded is not None and recorded != active_rules and not recovered_catalog:
+            raise RuntimeErrorSafe("new catalog receipt does not use the active site rules")
+        if recorded is None and not recovered_catalog:
+            catalog_run = {**catalog_run, "catalog_rules": active_rules}
+        record["catalog_runs"] = [*(old or {}).get("catalog_runs", []), catalog_run]
+    elif old and "catalog_runs" in old:
+        record["catalog_runs"] = old["catalog_runs"]
     normalized = flow.normalize_receipt(record, destination)
     _atomic_json(destination, normalized)
     return normalized
@@ -6725,6 +6951,1341 @@ def _new_crawler(data_root: Path) -> _BudgetCrawler:
     )
 
 
+def _catalog_caa_fetch(site: Site, crawler: _BudgetCrawler, url: str):
+    if crawler.caa_cookie is None:
+        _body, headers, _ = crawler._request(site.seeds[0], timeout=12, delay_seconds=site.delay)
+        cookie = (headers.get("set-cookie") or "").split(";", 1)[0]
+        crawler.caa_cookie = cookie if "=" in cookie else ""
+    query = dict(parse_qsl(urlsplit(url).query))
+    page = int(query.get("page", "1"))
+    headers = {
+        "Referer": site.seeds[0],
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+    if crawler.caa_cookie:
+        headers["Cookie"] = crawler.caa_cookie
+    raw, response_headers, final = crawler._request_post(
+        url,
+        urlencode({"pageNo": page, "pageSize": 50}).encode("ascii"),
+        headers,
+        timeout=12,
+        delay_seconds=site.delay,
+    )
+    return raw, response_headers, final
+
+
+def _catalog_caa_entries(
+    site: Site, url: str, body: bytes
+) -> tuple[list[dict[str, Any]], list[str]]:
+    payload = json.loads(body)
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("rows"), list)
+        or "records" not in payload
+    ):
+        raise ValueError("CAA did not return its public catalog and page total")
+    query = dict(parse_qsl(urlsplit(url).query))
+    page = int(query.get("page", "1"))
+    total = int(payload["records"])
+    work: list[dict[str, Any]] = []
+    _enqueue_caa_results(
+        site,
+        {
+            "url": url,
+            "kind": "json_post",
+            "page": page,
+            "page_size": 50,
+            "news_type": query["newsType"],
+        },
+        body,
+        url,
+        work,
+        set(),
+    )
+    if page * 50 < total and not any(row.get("kind") == "json_post" for row in work):
+        raise ValueError("CAA pagination exceeds the current enumerator boundary")
+    return [
+        {
+            "url": row["url"],
+            "title": row["title"],
+            "parent_url": url,
+            "version_hint": "",
+            "kind": "file" if row.get("kind") == "document" else "page",
+        }
+        for row in work
+        if row["kind"] in {"page", "document"}
+    ], [row["url"] for row in work if row["kind"] == "json_post"]
+
+
+def _catalog_parse_observation(site: Site, scope: Scope, page, raw):
+    url = page["url"]
+    if scope.format == "file":
+        if _detect_kind(raw, page["content_type"], url) not in {
+            "pdf",
+            "pptx",
+            "docx",
+            "xlsx",
+            "office_ole",
+        }:
+            raise ValueError("archived attachment did not return a recognized original")
+        return [
+            {
+                "url": _canonical_url(scope.url),
+                "title": scope.title or Path(urlsplit(url).path).name,
+                "kind": "file",
+                "version_hint": page["sha256"],
+                "parent_url": url,
+                **({"attribution_url": scope.source_url} if scope.source_url else {}),
+                "cached_original": page["artifact_path"],
+            }
+        ], []
+    if scope.format == "caa":
+        return _catalog_caa_entries(site, url, raw)
+    headers = {"x-wp-totalpages": page["wp_total_pages"]} if page.get("wp_total_pages") else {}
+    entries, successors = parse_catalog_page(scope, url, raw, headers, _canonical_url)
+    if scope.format == "swiss":
+        entries.extend(
+            {
+                "url": candidate,
+                "title": item["title"],
+                "kind": "file",
+                "version_hint": "",
+                "parent_url": url,
+            }
+            for item in _parse_swiss_embedded_documents(raw.decode("utf-8", errors="replace"))
+            if _swiss_document_is_relevant(item)
+            and (candidate := _canonical_http_link(url, item["url"]))
+            and _allowed_host(candidate, site)
+        )
+    if url == SOA_AI_ENTRY_LINKS[1]["url"]:
+        parser = _SoaAiReportsParser()
+        parser.feed(raw.decode("utf-8", errors="replace"))
+        hints = {
+            linked: period
+            for href, _, period in parser.report_links
+            if (linked := _canonical_http_link(url, href)) and period
+        }
+        for entry in entries:
+            if entry["url"] in hints:
+                entry["date_hint"] = hints[entry["url"]]
+    entries = [
+        row
+        for row in entries
+        if _allowed_host(row["url"], site)
+        and (
+            site.site_id == "aict"
+            or url == SOA_AI_ENTRY_LINKS[1]["url"]
+            or _site_candidate_allowed(site, row["url"], row["title"])
+        )
+    ]
+    if not entries and not successors and scope.format != "sitemap":
+        raise ValueError("no verified catalog entries or pagination in this response")
+    return entries, successors
+
+
+def _replay_catalog(site_id: str, state: dict[str, Any], run_id: str | None) -> dict[str, Any]:
+    site = SITES[site_id]
+    archive = state["sites"].get(site_id, {}).get("catalog", {})
+    report = []
+    for scope in SITE_SKILLS[site_id][1]:
+        key = scope_key(scope)
+        history = archive.get("scopes", {}).get(key, {})
+        active = archive.get("pending", {}).get(key)
+        shared_stop = archive.get("shared_catalog_stops", {}).get(key)
+        snapshot = history.get("snapshots", {}).get(run_id or history.get("baseline"))
+        scope_report = {"scope_id": key, "scope_url": scope.url}
+        report.append(scope_report)
+        if not snapshot or ((active or shared_stop) and not run_id):
+            pending = active or {}
+            stop = shared_stop or pending
+            page = stop.get("last_response")
+            if page:
+                _verified_article_raw_bytes(
+                    {"artifact_path": page["artifact_path"], "raw_sha256": page["sha256"]}
+                )
+            scope_report.update(
+                status="pending",
+                resume_url=stop.get("resume_url") or (pending.get("queue") or [scope.url])[0],
+                evidence=page,
+                raw_verified=True if page else None,
+                previous_snapshot_id=history.get("baseline"),
+            )
+            if scope.page_query_key:
+                old_key = scope_key(replace(scope, page_query_key=None))
+                old = archive.get("scopes", {}).get(old_key, {})
+                legacy = old.get("snapshots", {}).get(run_id or old.get("baseline"))
+                if legacy:
+                    archived_page = legacy["pages"][0]
+                    _verified_article_raw_bytes(
+                        {
+                            "artifact_path": archived_page["artifact_path"],
+                            "raw_sha256": archived_page["sha256"],
+                        }
+                    )
+                    scope_report["superseded_snapshot"] = {
+                        "scope_id": old_key,
+                        "run_id": legacy["run_id"],
+                        "sha256": archived_page["sha256"],
+                        "artifact_path": archived_page["artifact_path"],
+                        "reason": "earlier scope did not verify the publisher's numbered pages",
+                    }
+            continue
+        for page in snapshot["pages"]:
+            raw = _verified_article_raw_bytes(
+                {"artifact_path": page["artifact_path"], "raw_sha256": page["sha256"]}
+            )
+            observed, next_pages = _catalog_parse_observation(site, scope, page, raw)
+            expected = [
+                {
+                    key: value
+                    for key, value in catalog_observed_source(row, [page]).items()
+                    if key not in {"source_site", "parent_sha256"}
+                }
+                for row in page["entries"]
+            ]
+            if observed != expected or next_pages != page["next_pages"]:
+                raise RuntimeErrorSafe(
+                    f"catalog evidence replay disagreed with snapshot at {page['url']}"
+                )
+        stable = compare_entries(
+            snapshot["entries"],
+            list(reversed(snapshot["entries"])),
+            page_query_key=scope.page_query_key,
+        )
+        if stable:
+            raise RuntimeErrorSafe("identical scoped catalog produced changes on replay")
+        scope_report.update(
+            status="verified",
+            snapshot_id=snapshot["run_id"],
+            pages=len(snapshot["pages"]),
+            entries=len(snapshot["entries"]),
+            changes=stable,
+        )
+    return {
+        "schema_version": 1,
+        "site_id": site_id,
+        "http_requests": 0,
+        "scopes": report,
+        "translation_reviews": list(archive.get("translation_reviews", {}).values()),
+    }
+
+
+def _site_catalog_rules(site_id, *, flow=None):
+    scopes = [
+        {
+            "scope_id": scope_key(scope),
+            "url": scope.url,
+            "owners": (
+                sorted(
+                    owner for owner, (_, registered) in SITE_SKILLS.items() if scope in registered
+                )
+                if scope.shared
+                else [site_id]
+            ),
+        }
+        for scope in SITE_SKILLS[site_id][1]
+    ]
+    version = (flow or _load_flow_module()).catalog_rule_version(site_id, scopes)
+    return {"version": version, "scopes": scopes}
+
+
+def _observe_catalog_scopes(
+    site: Site,
+    date_text: str,
+    state: dict[str, Any],
+    crawler: _BudgetCrawler,
+    data_root: Path,
+    *,
+    shared: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    site_state = state["sites"].setdefault(site.site_id, {})
+    inventory = site_state.setdefault("catalog", {})
+    pending = inventory.setdefault("pending", {})
+    if shared is None:
+        shared = {}
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    run_id = hashlib.sha256(f"{site.site_id}|{date_text}|{time.time_ns()}".encode()).hexdigest()
+    execution_id = shared.setdefault("execution_id", run_id)
+    observations = []
+    round_changes = []
+    scopes = SITE_SKILLS[site.site_id][1]
+    rules = _site_catalog_rules(site.site_id)
+    start = next(
+        (
+            index
+            for index, scope in enumerate(scopes)
+            if scope_key(scope) == inventory.get("budget_next_scope")
+        ),
+        0,
+    )
+    scopes = scopes[start:] + scopes[:start]
+    next_scope = None
+
+    def outcome() -> dict[str, Any]:
+        remaining = [
+            {
+                "scope_id": scope_key(scope),
+                "url": scope.url,
+                "status": "pending",
+                "resume_url": scope.url,
+                "error": "observation interrupted before reaching scope",
+            }
+            for scope in scopes[len(observations) :]
+        ]
+        statuses = [*observations, *remaining]
+        return {
+            "run_id": run_id,
+            "catalog_execution_id": execution_id,
+            "site_id": site.site_id,
+            "date_local": date_text,
+            "observed_at": now,
+            "catalog_rules": rules,
+            "status": (
+                "complete" if all(row["status"] == "complete" for row in statuses) else "pending"
+            ),
+            "scopes": statuses,
+            "changes": list(round_changes),
+        }
+
+    def checkpoint_receipt() -> None:
+        run = _catalog_run_summary(inventory, outcome(), crawler)
+        inventory.setdefault("receipt_outbox", {})[run_id] = {
+            "run": {**run, "observation_only": True, "processing_interrupted": True}
+        }
+        if _ACTIVE_STATE_PATH is not None:
+            _atomic_json(_ACTIVE_STATE_PATH, state)
+
+    for index, scope in enumerate(scopes):
+        page_number = partial(pagination_number, page_query_key=scope.page_query_key)
+        requests_before = getattr(crawler, "site_attempts", 0)
+        key = scope_key(scope)
+        reused = shared.get(key) if scope.shared else None
+        if reused and reused["site_id"] == site.site_id:
+            reused = None
+        if reused and reused.get("stop"):
+            result = {
+                **reused["stop"],
+                "last_complete": (inventory.get("scopes", {}).get(key) or {}).get("baseline"),
+            }
+            inventory.setdefault("shared_catalog_stops", {})[key] = result
+            observations.append(result)
+            checkpoint_receipt()
+            continue
+        inventory.setdefault("shared_catalog_stops", {}).pop(key, None)
+        checkpoint = pending.setdefault(
+            key,
+            {
+                "id": run_id,
+                "started_at": now,
+                "plan_date": date_text,
+                "queue": [scope.url],
+                "pages": {},
+                "errors": [],
+            },
+        )
+        stop = None
+        if reused:
+            pages = reused["pages"]
+            rows = [{**row, "source_site": site.site_id} for row in reused["entries"]]
+        else:
+            queue = checkpoint["queue"]
+            recorded = checkpoint["pages"]
+            verify = checkpoint.setdefault("verify_pages", [])
+            closing = checkpoint.setdefault("closing_pages", [])
+            observed_day = now[:10]
+            if recorded and (
+                checkpoint.get("plan_date") != date_text
+                or checkpoint.get("last_observed_day", checkpoint["started_at"][:10])
+                != observed_day
+            ):
+                if not checkpoint.get("stability_check"):
+                    checkpoint["stability_check"] = True
+                    checkpoint["verify_head"] = scope.url in recorded
+                    checkpoint["revalidated_from"] = {
+                        "run_id": checkpoint["id"],
+                        "resume_url": (queue or [scope.url])[0],
+                        "pages": list(recorded.values()),
+                    }
+                if not checkpoint.get("checking_saved_pages"):
+                    verify[:] = sorted(
+                        [
+                            url
+                            for url in recorded
+                            if url not in verify
+                            and (url != scope.url or not checkpoint["verify_head"])
+                        ]
+                        + verify,
+                        key=page_number,
+                    )
+                elif not checkpoint.get("checking_boundaries"):
+                    tail = max(recorded, key=page_number)
+                    closing[:] = list(dict.fromkeys((tail, scope.url)))
+                    checkpoint["checking_boundaries"] = True
+            checkpoint.update(plan_date=date_text, last_observed_day=observed_day)
+
+            while queue or verify or checkpoint.get("verify_head") or closing:
+                if checkpoint.get("verify_head"):
+                    url = scope.url
+                elif queue:
+                    url = queue[0]
+                    if scope.format == "html" and recorded:
+                        gap = preceding_pagination_url(
+                            url,
+                            {page_number(page_url) for page_url in recorded},
+                            scope.page_query_key,
+                        )
+                        if gap:
+                            url = _canonical_url(gap)
+                            if url in queue:
+                                queue.remove(url)
+                            queue.insert(0, url)
+                elif verify:
+                    checkpoint["checking_saved_pages"] = True
+                    url = verify[0]
+                else:
+                    url = closing[0]
+                crawler.catalog_request_kind = (
+                    "attachment" if scope.format == "file" else "directory"
+                )
+                try:
+                    raw, headers, final = (
+                        _catalog_caa_fetch(site, crawler, url)
+                        if scope.format == "caa"
+                        else crawler._request(url, timeout=12, delay_seconds=site.delay)
+                    )
+                    if len(raw) > MAX_ARTICLE_BYTES:
+                        raise RuntimeErrorSafe("catalog response exceeds the bounded original size")
+                    digest = hashlib.sha256(raw).hexdigest()
+                    artifact = _persist_cas(data_root, raw, digest)
+                    observed = dt.datetime.now(dt.timezone.utc).isoformat()
+                    final = _canonical_url(final)
+                    page = {
+                        "requested_url": url,
+                        "url": final,
+                        "observed_at": observed,
+                        "sha256": digest,
+                        "artifact_path": str(artifact),
+                        "content_type": headers.get("content-type", ""),
+                        "etag": headers.get("etag"),
+                        "last_modified": headers.get("last-modified"),
+                        "wp_total_pages": headers.get("x-wp-totalpages"),
+                    }
+                    checkpoint["last_response"] = page
+                    requested = urlsplit(_canonical_url(url))
+                    resolved = urlsplit(final)
+                    if (
+                        requested.path.removesuffix("index.html").rstrip("/")
+                        != resolved.path.removesuffix("index.html").rstrip("/")
+                        or requested.query != resolved.query
+                    ):
+                        raise ValueError("catalog response redirected outside its registered page")
+                    entries, successors = _catalog_parse_observation(site, scope, page, raw)
+                    previous = recorded.get(url)
+                    if previous:
+                        previous_entries = [
+                            {
+                                name: value
+                                for name, value in catalog_observed_source(row, [previous]).items()
+                                if name not in {"parent_sha256", "source_site"}
+                            }
+                            for row in previous["entries"]
+                        ]
+                        if previous_entries != entries or previous["next_pages"] != successors:
+                            # Changes during a multi-day scan invalidate its unfinished coverage.
+                            checkpoint["revalidated_from"]["mismatch"] = {
+                                "url": url,
+                                "before_sha256": previous["sha256"],
+                                "after_sha256": digest,
+                                "observed_at": observed,
+                            }
+                            recorded.clear()
+                            verify.clear()
+                            closing.clear()
+                            queue[:] = [scope.url]
+                            checkpoint.update(
+                                verify_head=False,
+                                stability_check=False,
+                                checking_saved_pages=False,
+                                checking_boundaries=False,
+                            )
+                            if url != scope.url:
+                                if _ACTIVE_STATE_PATH is not None:
+                                    _atomic_json(_ACTIVE_STATE_PATH, state)
+                                continue
+                            previous = None
+                    if any(
+                        final == item["url"] for other, item in recorded.items() if other != url
+                    ):
+                        raise ValueError(
+                            "a later catalog page redirected to an already observed page"
+                        )
+                    if scope.format == "html" and any(
+                        item["sha256"] == digest and page_number(other) != page_number(url)
+                        for other, item in recorded.items()
+                        if other != url
+                    ):
+                        raise ValueError(
+                            "numbered catalog page repeated an earlier page's original"
+                        )
+                    for row in entries:
+                        row["parent_sha256"] = digest
+                        row["source_site"] = site.site_id
+                    recorded[url] = {**page, "entries": entries, "next_pages": successors}
+                    if previous:
+                        if url in verify:
+                            verify.remove(url)
+                        if url == scope.url:
+                            checkpoint["verify_head"] = False
+                        if not queue and not verify and closing and url == closing[0]:
+                            closing.pop(0)
+                    else:
+                        queue.remove(url)
+                        queue.extend(
+                            successor
+                            for successor in successors
+                            if successor not in recorded
+                            and successor not in queue
+                            and _allowed_host(successor, site)
+                        )
+                        if scope.format == "html":
+                            queue.sort(key=page_number)
+                    if _ACTIVE_STATE_PATH is not None:
+                        _atomic_json(_ACTIVE_STATE_PATH, state)
+                except Exception as exc:
+                    stop = f"{type(exc).__name__}: {exc}"
+                    checkpoint["errors"].append({"url": url, "at": now, "error": stop})
+                    break
+            pages = list(checkpoint["pages"].values())
+            rows = [entry for page in pages for entry in page["entries"]]
+            if not rows and not stop:
+                checkpoint["queue"] = [scope.url]
+                checkpoint["pages"] = {}
+                url = scope.url
+                stop = "catalog had no verified material entries; baseline remains unestablished"
+        if stop:
+            if next_scope is None and stop.startswith("RequestBudgetExceeded:"):
+                next_index = index + int(getattr(crawler, "site_attempts", 0) > requests_before)
+                next_scope = scope_key(scopes[next_index % len(scopes)])
+                inventory["budget_next_scope"] = next_scope
+            result = {
+                "scope_id": key,
+                "url": scope.url,
+                "status": "pending",
+                "resume_url": url,
+                "last_complete": (inventory.get("scopes", {}).get(key) or {}).get("baseline"),
+                "error": stop,
+                "page_count": len(pages),
+                "last_response": checkpoint.get("last_response"),
+                "observation_owner": site.site_id,
+                "observation_run_id": run_id,
+                "observation_execution_id": execution_id,
+                "observation_at": now,
+            }
+            checkpoint["resume_url"] = url
+            if scope.shared:
+                shared[key] = {"site_id": site.site_id, "stop": result}
+            observations.append(result)
+            checkpoint_receipt()
+            continue
+        if scope.shared and not reused:
+            shared[key] = {
+                "site_id": site.site_id,
+                "run_id": run_id,
+                "observed_at": now,
+                "pages": pages,
+                "entries": rows,
+            }
+        snapshot = finish_scope(inventory, scope, run_id, now, rows, pages)
+        if checkpoint.get("revalidated_from"):
+            snapshot["revalidated_from"] = checkpoint["revalidated_from"]
+        pending.pop(key)
+        round_changes.extend(snapshot["changes"])
+        observations.append(
+            {
+                "scope_id": key,
+                "url": scope.url,
+                "status": "complete",
+                "snapshot_id": run_id,
+                "previous_snapshot_id": snapshot["previous_run_id"],
+                "observation_owner": reused["site_id"] if reused else site.site_id,
+                "observation_run_id": reused["run_id"] if reused else checkpoint["id"],
+                "observation_execution_id": execution_id,
+                "observation_at": reused["observed_at"] if reused else now,
+                "entry_count": len(rows),
+                "page_count": len(pages),
+                **(
+                    {"revalidated_resume_url": checkpoint["revalidated_from"]["resume_url"]}
+                    if "revalidated_from" in checkpoint
+                    else {}
+                ),
+            }
+        )
+        checkpoint_receipt()
+    if next_scope is None:
+        inventory.pop("budget_next_scope", None)
+    return inventory, outcome()
+
+
+def _pending_capture_frontier(capture_state):
+    queue = capture_state.get("queue") or []
+    return [*queue[capture_state.get("cursor", 0) :], *capture_state.get("retry_queue", [])]
+
+
+def _catalog_run_summary(
+    inventory: dict[str, Any],
+    observation: dict[str, Any],
+    crawler: _BudgetCrawler,
+    *,
+    capture_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    candidates = inventory.get("candidates", {})
+    pending = {
+        url: candidate["lane"]
+        for url, candidate in candidates.items()
+        if candidate["state"] == "queued"
+    }
+    for row in _pending_capture_frontier(capture_state or {}):
+        if row["url"] not in candidates:
+            pending.setdefault(
+                row["url"], (row.get("discovery_metadata") or {}).get("catalog_lane")
+            )
+    history = sum(lane == "history" for lane in pending.values())
+    return {
+        **observation,
+        "request_count": getattr(crawler, "site_attempts", 0),
+        "request_limit": getattr(crawler, "site_budget", MAX_SITE_REQUESTS),
+        "request_breakdown": dict(getattr(crawler, "request_counts", {})),
+        "history_remaining": history if observation["status"] == "complete" else None,
+        "known_history_remaining": history,
+        "changed_remaining": sum(lane == "changed" for lane in pending.values()),
+        "translation_reviews": [
+            review
+            for review in inventory.get("translation_reviews", {}).values()
+            if review["status"] == "pending"
+        ],
+    }
+
+
+def _publish_catalog_receipt(
+    receipts_dir, state, inventory, run, stages, evidence, reason, telemetry
+):
+    outbox = inventory.setdefault("receipt_outbox", {})
+    delivery = {
+        "run": run,
+        "stages": stages,
+        "evidence": evidence,
+        "reason": reason,
+        "telemetry": telemetry,
+    }
+    outbox[run["run_id"]] = delivery
+    if _ACTIVE_STATE_PATH is not None:
+        _atomic_json(_ACTIVE_STATE_PATH, state)
+    return _flush_catalog_receipts(receipts_dir, state, inventory)[-1]
+
+
+def _flush_catalog_receipts(receipts_dir, state, inventory):
+    outbox = inventory.get("receipt_outbox", {})
+    receipts = []
+    for run_id, delivery in sorted(outbox.items(), key=lambda row: row[1]["run"]["observed_at"]):
+        run = delivery["run"]
+        resumed = "stages" not in delivery
+        evidence = delivery.get("evidence") or [f"Recovered catalog observation {run_id}"]
+        reason = delivery.get("reason") or (
+            "catalog observation was interrupted before collection/reporting" if resumed else None
+        )
+        stages = delivery.get("stages") or {
+            "catalog": _receipt_stage("partial", error=reason, evidence=evidence)
+        }
+        receipts.append(
+            _write_receipt(
+                receipts_dir,
+                run["date_local"],
+                run["site_id"],
+                stages,
+                evidence,
+                reason,
+                delivery.get("telemetry"),
+                catalog_run=run,
+                recovered_catalog=True,
+            )
+        )
+        outbox.pop(run_id)
+        if _ACTIVE_STATE_PATH is not None:
+            _atomic_json(_ACTIVE_STATE_PATH, state)
+    return receipts
+
+
+def _retain_legacy_catalog_work(
+    site: Site, site_state: dict[str, Any], inventory: dict[str, Any]
+) -> None:
+    if inventory.get("legacy_frontier_retained"):
+        return
+    candidates = inventory.setdefault("candidates", {})
+    for item in _pending_capture_frontier(site_state):
+        kind = item.get("kind")
+        if kind != "document" and not (kind == "page" and item.get("depth", 0) > 0):
+            continue
+        url = item.get("url")
+        parent = item.get("referrer")
+        title = item.get("title") or ""
+        if not (
+            url
+            and parent
+            and _allowed_host(url, site)
+            and _site_candidate_allowed(site, url, title, item.get("discovery_metadata"))
+        ):
+            continue
+        candidate = candidates.setdefault(
+            url,
+            {
+                "lane": "history",
+                "state": "queued",
+                "generation": "legacy",
+                "sources": [],
+            },
+        )
+        origin = {
+            "parent_url": parent,
+            "source_site": site.site_id,
+            "kind": "file" if kind == "document" else "page",
+            "title": title,
+            "source": "legacy_discovery_cursor",
+        }
+        if origin not in candidate["sources"]:
+            candidate["sources"].append(origin)
+    inventory["legacy_frontier_retained"] = True
+
+
+def _save_catalog_progress(
+    inventory: dict[str, Any],
+    capture_state: dict[str, Any],
+) -> None:
+    candidates = inventory.get("candidates", {})
+    for row in capture_state.get("queue", []):
+        candidate = candidates.get(row["url"])
+        metadata = row.get("discovery_metadata") or {}
+        if candidate is None or candidate.get("generation") != metadata.get("catalog_generation"):
+            continue
+        if date_local := metadata.get("catalog_revalidation_date"):
+            if row.get("catalog_result"):
+                candidate["article_key"] = row["catalog_result"]
+            if (
+                row.get("catalog_result")
+                or row.get("catalog_checked")
+                or row.get("last_error")
+                or row.get("outcome") == "rejected_off_host"
+            ):
+                inventory.update(
+                    catalog_revalidation_date=date_local, catalog_revalidation_after=row["url"]
+                )
+            continue
+        if row.get("catalog_result"):
+            candidate.update(state="captured", article_key=row["catalog_result"])
+            candidate.pop("last_error", None)
+            candidate.pop("attempts", None)
+        elif row.get("catalog_checked") or row.get("outcome") == "rejected_off_host":
+            candidate["state"] = "not_collectable"
+        elif row.get("last_error"):
+            candidate["last_error"] = row["last_error"]
+            candidate["attempts"] = row.get("attempts", 1)
+
+
+def _catalog_source_portal_captures(site_id, state, observation, inventory):
+    captures = []
+    for row in observation["scopes"]:
+        if row["status"] != "complete":
+            continue
+        snapshot = inventory["scopes"][row["scope_id"]]["snapshots"][row["snapshot_id"]]
+        for page in snapshot["pages"]:
+            portal = SOURCE_PORTALS_BY_URL.get(page["url"])
+            if (
+                not portal
+                or site_id != portal.extraction_source_id
+                or "html" not in page["content_type"]
+            ):
+                continue
+            raw = _verified_article_raw_bytes(
+                {"artifact_path": page["artifact_path"], "raw_sha256": page["sha256"]}
+            )
+            checked = _source_portal_observation(
+                portal, page["url"], raw, dt.datetime.fromisoformat(page["observed_at"])
+            )
+            checked["artifact_path"] = page["artifact_path"]
+            captures.append(checked)
+    state.setdefault("pending_source_portal_captures", []).extend(captures)
+
+
+def _reuse_catalog_history(
+    site_id: str,
+    state: dict[str, Any],
+    inventory: dict[str, Any],
+    *,
+    current_sources=None,
+) -> list[dict[str, Any]]:
+    if current_sources is None and "scopes" in inventory:
+        current_sources = catalog_current_sources(inventory)
+    reused = []
+    for url, candidate in inventory.get("candidates", {}).items():
+        if candidate["state"] != "queued" or candidate["lane"] != "history":
+            continue
+        sources = candidate["sources"] if current_sources is None else current_sources.get(url, [])
+        original = catalog_cached_original(sources)
+        if original is None:
+            continue
+        digest = original["version_hint"]
+        key = _file_key(url, digest)
+        article = state["articles"].get(key)
+        if not (
+            article
+            and article["stage"] in {"hub_verified", "complete"}
+            and article["url"] == url
+            and article["raw_sha256"] == digest
+        ):
+            continue
+        try:
+            _verified_article_raw_bytes(article)
+        except (OSError, KeyError, RuntimeErrorSafe):
+            continue
+        sites = article.setdefault("discovery_sites", [])
+        if site_id not in sites:
+            sites.append(site_id)
+        candidate.update(state="captured", article_key=key)
+        reused.append(article)
+        if len(reused) == MAX_CHEAP_ARTICLES_PER_SITE_RUN:
+            break
+    return reused
+
+
+def _remember_catalog_version_source(article, origin, site_id):
+    source = {
+        field: origin[field]
+        for field in (
+            "parent_url",
+            "parent_sha256",
+            "attribution_url",
+            "scope_id",
+            "run_id",
+            "version_hint",
+            "title",
+            "kind",
+        )
+        if field in origin
+    }
+    source.update(url=article["url"], source_site=origin.get("source_site") or site_id)
+    evidence = article.setdefault("catalog_version_sources", [])
+    identity = ("source_site", "scope_id", "parent_url")
+    if not any(all(row.get(field) == source.get(field) for field in identity) for row in evidence):
+        evidence.append(source)
+
+
+def _write_catalog_source_sightings(
+    site_id, inventory, state, config, hub, *, current_sources=None
+):
+    if current_sources is None:
+        current_sources = catalog_current_sources(inventory)
+    saved = inventory.setdefault("confirmed_source_sightings", {})
+    errors = []
+    count = 0
+    for candidate in inventory.get("candidates", {}).values():
+        if candidate["state"] != "captured":
+            continue
+        article = state["articles"].get(candidate.get("article_key"))
+        if not article or not article.get("hub_version"):
+            continue
+        exact_originals = (
+            catalog_observed_source(
+                row,
+                inventory.get("scopes", {})
+                .get(row.get("scope_id"), {})
+                .get("snapshots", {})
+                .get(row.get("run_id"), {})
+                .get("pages", []),
+            )
+            for row in candidate["sources"]
+            if catalog_source_digest(row) == article["raw_sha256"]
+        )
+        current = (
+            row
+            for row in current_sources.get(article["url"], [])
+            if catalog_source_digest(row) == article["raw_sha256"]
+            or (not row.get("cached_original") and not catalog_source_digest(row))
+        )
+        for origin in [*current, *exact_originals]:
+            source_page = origin["parent_url"]
+            key = hashlib.sha256(
+                f"{site_id}|{source_page}|{article['url']}|{article['raw_sha256']}".encode()
+            ).hexdigest()
+            version = str(article["hub_version"]["content_version_id"])
+            if key not in saved:
+                try:
+                    # Attach the current source to the exact version already held in the Hub.
+                    existing = _ingest_live_capture(
+                        {
+                            **article,
+                            "site_id": site_id,
+                            "source_page_url": source_page,
+                            "discovery_metadata": {
+                                field: value
+                                for field, value in (
+                                    article.get("discovery_metadata") or {}
+                                ).items()
+                                if field != "catalog_prior_discovery"
+                            },
+                        },
+                        config,
+                        hub,
+                        _verified_article_raw_bytes(article),
+                        None,
+                    )
+                    if str(existing.get("content_version_id")) != version:
+                        raise RuntimeErrorSafe(
+                            "catalog source attachment changed the verified Hub version"
+                        )
+                    saved[key] = {
+                        "version_id": existing["content_version_id"],
+                        "parent_url": source_page,
+                    }
+                except Exception as exc:
+                    errors.append(
+                        f"{source_page}: catalog source evidence: {type(exc).__name__}: {exc}"
+                    )
+                count += 1
+            if str(saved.get(key, {}).get("version_id")) == version:
+                _remember_catalog_version_source(article, origin, site_id)
+            if count >= MAX_CHEAP_ARTICLES_PER_SITE_RUN:
+                return errors
+    return errors
+
+
+def _catalog_readback_request(event):
+    return {
+        field: event.get(field)
+        for field in (
+            "version_id",
+            "material_id",
+            "raw_sha256",
+            "markdown_sha256",
+            "url",
+            "members",
+            "standalone",
+        )
+    } | {
+        "members": sorted(event.get("members") or []),
+        "standalone": event.get("standalone", False),
+    }
+
+
+def _catalog_target_evidence(events, state, config):
+    from ai_actuarial.api.services.weekly_updates import (
+        _verified_publication_timing,
+        eastern_intake_day,
+    )
+
+    projection_fields = (
+        "material_status",
+        "date_status",
+        "first_seen",
+        "first_seen_local_date",
+        "verified_publication_date",
+        "publication_evidence",
+        "timing",
+    )
+    for target in ("china", "overseas"):
+        configured = config.get("targets", {}).get(target)
+        requests = {}
+        for event in events:
+            ack_id = _target_ack_key(target, {**event, "content_version_id": event["version_id"]})
+            saved = state["target_acks"].get(ack_id) or {}
+            ack = saved.get("ack") or {}
+            event["targets"][target] = {
+                "status": saved.get("status") or ("not_sent" if configured else "unconfigured"),
+                "receipt_id": ack_id if ack else None,
+                "original_first_seen": ack.get("first_seen"),
+                "material_status": "pending",
+                "date_status": "pending",
+                "ready_pending": saved.get("ready_pending"),
+            }
+            if (
+                event["material_id"]
+                and configured
+                and saved.get("status") == "acknowledged"
+                and event.get("relationship_status") != "pending"
+            ):
+                key = event["version_id"], event["material_id"], event["raw_sha256"]
+                requests[key] = _catalog_readback_request(event)
+        if not isinstance(configured, dict) or not configured.get("host"):
+            continue
+        confirmed = {}
+        failures = {}
+        keys = list(requests)
+        for start in range(0, len(keys), 32):
+            batch = keys[start : start + 32]
+            try:
+                reply = _invoke_target_worker(
+                    config,
+                    target,
+                    {
+                        "schema_version": 1,
+                        "operation": "read_catalog_material_receipts",
+                        "target": target,
+                        "versions": [requests[key] for key in batch],
+                    },
+                )
+                if (
+                    not isinstance(reply, dict)
+                    or reply.get("schema_version") != 1
+                    or reply.get("target") != target
+                    or not isinstance(reply.get("confirmed"), list)
+                ):
+                    raise ValueError("invalid target receipt response")
+                observed = {}
+                for row in reply["confirmed"]:
+                    key = row["version_id"], row["material_id"], row["raw_sha256"]
+                    if key not in batch or key in observed:
+                        raise ValueError("unexpected target receipt identity")
+                    intake_day = eastern_intake_day(row["first_seen"])
+                    if intake_day is None:
+                        raise ValueError("target receipt is missing first seen")
+                    publication = (
+                        row["published_time"] if row["date_status"] == "verified" else None
+                    )
+                    timing = (
+                        _verified_publication_timing(
+                            {"first_seen": row["first_seen"], "url": requests[key]["url"]},
+                            publication,
+                        )[0]
+                        if publication
+                        else "other"
+                    )
+                    observed[key] = {
+                        "material_status": "confirmed",
+                        "date_status": row["date_status"],
+                        "first_seen": row["first_seen"],
+                        "first_seen_local_date": intake_day.isoformat(),
+                        "verified_publication_date": publication,
+                        "publication_evidence": row.get("publication_evidence", []),
+                        "timing": timing,
+                    }
+                confirmed.update(observed)
+            except (
+                RuntimeErrorSafe,
+                OSError,
+                subprocess.TimeoutExpired,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                failures.update({key: type(exc.__cause__ or exc).__name__ for key in batch})
+        saved_readbacks = state.setdefault("catalog_target_confirmations", {}).setdefault(
+            target, {}
+        )
+        for event in events:
+            ack = event["targets"][target]
+            key = event["version_id"], event["material_id"], event["raw_sha256"]
+            ack_id = _target_ack_key(target, {**event, "content_version_id": event["version_id"]})
+            identity = {"request": requests.get(key), "role": event.get("relation_role")}
+            prior = saved_readbacks.get(ack_id)
+            if key in failures:
+                ack.update(
+                    readback_status="retry",
+                    readback_error=f"target readback failed ({failures[key]})",
+                )
+                if prior and prior["identity"] == identity:
+                    ack.update(prior["projection"])
+                elif prior is None:
+                    previous = (state.get("catalog_material_pending") or {}).get(
+                        _file_key(event["url"], event["raw_sha256"])
+                    ) or {}
+                    old_ack = (previous.get("targets") or {}).get(target) or {}
+                    if (
+                        _catalog_readback_request(previous) == identity["request"]
+                        and previous.get("relation_role") == identity["role"]
+                        and old_ack.get("receipt_id") == ack_id
+                        and old_ack.get("status") == "acknowledged"
+                        and old_ack.get("material_status") == "confirmed"
+                    ):
+                        projection = {
+                            field: old_ack[field] for field in projection_fields if field in old_ack
+                        }
+                        ack.update(projection)
+                        saved_readbacks[ack_id] = {"identity": identity, "projection": projection}
+            elif key in requests or prior is not None:
+                projection = confirmed.get(key, {})
+                ack.update(projection)
+                saved_readbacks[ack_id] = {"identity": identity, "projection": projection}
+
+
+def _catalog_material_events(
+    state: dict[str, Any],
+    inventory: dict[str, Any],
+    captured: dict[str, Any],
+    processed: dict[str, Any],
+    config: dict[str, Any],
+    hub: DatabaseConfig,
+    *,
+    preview: bool,
+    current_run_id: str | None = None,
+) -> list[dict[str, Any]]:
+    from ai_actuarial.publication_date_hub import catalog_original_publications
+
+    if preview:
+        return []
+    database = processed.get("database") or {}
+    new_versions = {str(version) for version in database.get("new_version_ids", [])}
+    touched_versions = new_versions | {
+        str(version) for version in database.get("duplicate_version_ids", [])
+    }
+    results = {_file_key(row["url"], row["raw_sha256"]): row for row in captured["downloads"]}
+    for key, row in state["articles"].items():
+        if str((row.get("hub_version") or {}).get("content_version_id")) in touched_versions:
+            results[key] = row
+    versions = {
+        str(row["hub_version"]["content_version_id"])
+        for row in results.values()
+        if (row.get("hub_version") or {}).get("content_version_id")
+    }
+    links = catalog_material_members({int(version) for version in versions}, hub)
+    all_versions = versions | {
+        version for item in links.values() for version in item.get("body_versions", [])
+    }
+    verified_dates = catalog_original_publications({int(version) for version in all_versions}, hub)
+    evidence_by_key = {
+        row["article_key"]: row
+        for row in inventory.get("candidates", {}).values()
+        if row.get("article_key")
+    }
+    cohort = {}
+    unconfirmed_versions = set()
+    pending_events = state.get("catalog_material_pending") or {}
+    for key, row in state["articles"].items():
+        origin = row.get("catalog_material_origin") or {}
+        if origin.get("new_version"):
+            cohort.setdefault(origin["run_id"], set()).add(origin["new_version"])
+        proven = row.get("catalog_material_confirmed")
+        pending = pending_events.get(key)
+        if proven is False or (
+            proven is None
+            and pending is not None
+            and (not pending.get("material_id") or pending.get("relationship_status") == "pending")
+        ):
+            version_id = (row.get("hub_version") or {}).get("content_version_id")
+            if version_id:
+                unconfirmed_versions.add(str(version_id))
+    events = []
+    for key, row in results.items():
+        hub_version = row.get("hub_version") or {}
+        version = (
+            str(hub_version["content_version_id"])
+            if hub_version.get("content_version_id")
+            else None
+        )
+        markdown_sha = row.get("markdown_sha256") or hub_version.get("markdown_sha256")
+        if version and not markdown_sha and hub:
+            exact = content_hub_read_version(row["url"], row["raw_sha256"], hub) or {}
+            if str(exact.get("content_version_id")) == version and exact.get(
+                "markdown_text_variant_id"
+            ):
+                markdown_sha = exact.get("markdown_sha256")
+        relation = (links.get(version) or {}) if markdown_sha else {}
+        awaiting_body = relation.get("role") == "introduction" and not relation.get("body_versions")
+        member = relation if relation.get("material_id") and not awaiting_body else {}
+        file_type = row.get("detected_kind")
+        standalone = False
+        if (
+            relation
+            and not member
+            and relation.get("relationship_pending") is False
+            and not awaiting_body
+            and (
+                file_type == "pdf"
+                or (file_type == "html" and relation.get("has_attachment_evidence") is False)
+            )
+        ):
+            exact = (
+                hub_version
+                if hub_version.get("blob_available")
+                else (content_hub_read_version(row["url"], row["raw_sha256"], hub) or {})
+            )
+            if (
+                exact.get("blob_available")
+                and str(exact.get("content_version_id")) == version
+                and exact.get("raw_sha256") == row["raw_sha256"]
+                and exact.get("markdown_sha256") == markdown_sha
+            ):
+                digest = row["raw_sha256"]
+                artifact = row.get("artifact_path")
+                if not artifact and config.get("data_root"):
+                    artifact = Path(config["data_root"]) / "cas" / "sha256" / digest[:2] / digest
+                try:
+                    raw = (
+                        _verified_article_raw_bytes({**row, "artifact_path": artifact})
+                        if artifact
+                        else b""
+                    )
+                except (OSError, RuntimeErrorSafe):
+                    raw = b""
+                if raw and (
+                    (file_type == "pdf" and raw.startswith(b"%PDF-"))
+                    or (
+                        file_type == "html"
+                        and isinstance(exact.get("markdown"), str)
+                        and catalog_standalone_html_body(
+                            raw, row["url"], exact["markdown"], normalize_url=_canonical_url
+                        )
+                    )
+                ):
+                    standalone = True
+                    member = {
+                        **relation,
+                        "material_id": version,
+                        "members": [version],
+                        "body_versions": [version],
+                        "role": "body",
+                    }
+        origin = row.get("catalog_material_origin")
+        new = version in new_versions or (origin and origin.get("new_version") == version)
+        body_versions = member.get("body_versions") or []
+        if version:
+            if member and not relation.get("relationship_pending"):
+                row["catalog_material_confirmed"] = True
+            else:
+                row.setdefault("catalog_material_confirmed", False)
+        if not version:
+            kind = "download_only"
+        elif not markdown_sha:
+            kind = "original_only"
+        elif not member:
+            kind = "identity_pending"
+        elif not new:
+            kind = "reused"
+        elif member.get("same_url_revision"):
+            kind = "revision"
+        elif any(
+            int(body) < int(version)
+            for body in (
+                set(body_versions)
+                - new_versions
+                - cohort.get((origin or {}).get("run_id"), set())
+                - unconfirmed_versions
+            )
+        ):
+            kind = "supplement"
+        elif member.get("role") == "introduction":
+            kind = "reused"
+        else:
+            kind = "intake"
+        evidence_version = body_versions[0] if len(body_versions) == 1 else version
+        publication = verified_dates.get(evidence_version) or {}
+        metadata = row.get("discovery_metadata") or {}
+        catalog_row = evidence_by_key.get(key, {})
+        lane = catalog_row.get("lane") or metadata.get("catalog_lane")
+        if lane and origin and current_run_id == origin["run_id"]:
+            origin.setdefault("lane", lane)
+        sources = list(row.get("catalog_version_sources", []))
+        if prior_discovery := metadata.get("catalog_prior_discovery"):
+            sources.insert(
+                0,
+                {
+                    **prior_discovery,
+                    "url": row["url"],
+                    "source_site": prior_discovery.get("source_site") or row.get("site_id"),
+                    "evidence_kind": "prior_discovery",
+                },
+            )
+        reused_in_round = (
+            kind in {"intake", "revision", "supplement"}
+            and current_run_id
+            and origin
+            and current_run_id != origin["run_id"]
+        )
+        events.append(
+            {
+                "event": "reused" if reused_in_round else kind,
+                "origin_event": kind,
+                "material_id": member.get("material_id"),
+                "members": member.get("members", []),
+                "standalone": standalone,
+                "relationship_status": (
+                    "pending"
+                    if relation.get("relationship_pending") or awaiting_body
+                    else ("standalone" if standalone else "related" if member else "unconfirmed")
+                ),
+                "relation_role": member.get("role"),
+                "origin": origin,
+                "original_publication": {
+                    "evidence_version_id": evidence_version,
+                    "status": publication.get("status", "pending"),
+                    "value": publication.get("value"),
+                    "precision": publication.get("precision"),
+                },
+                "version_id": version,
+                "url": row["url"],
+                "raw_sha256": row["raw_sha256"],
+                "markdown_sha256": markdown_sha,
+                "file_type": row.get("detected_kind"),
+                "lane": (origin or {}).get("lane") or lane,
+                "sources": sources,
+                "targets": {},
+            }
+        )
+    _catalog_target_evidence(events, state, config)
+    return events
+
+
+def _publish_catalog_followups(state, config, hub):
+    pending = state.get("catalog_material_pending") or {}
+    if not pending:
+        return
+    keys = sorted(pending)
+    start = bisect_right(keys, state.get("catalog_material_pending_after", ""))
+    selected = (keys[start:] + keys[:start])[:16]
+    articles = {key: state["articles"][key] for key in selected if key in state["articles"]}
+    events = _catalog_material_events(
+        state, {}, {"downloads": list(articles.values())}, {}, config, hub, preview=False
+    )
+    directory = Path(config.get("receipts_root") or (Path(config["state_root"]) / "receipts"))
+    flow = _load_flow_module()
+    path = directory / flow.CATALOG_FOLLOWUPS_FILE
+    latest = flow.read_catalog_followups(directory)
+    changed = False
+    for key, event in zip(articles, events, strict=True):
+        previous = pending.pop(key)
+        if event["material_id"] and event["material_id"] == previous.get("material_id"):
+            event["event"] = previous["event"]
+            event["origin_event"] = previous["event"]
+        if any(
+            event[field] != previous.get(field)
+            for field in ("event", "material_id", "original_publication", "targets")
+        ) or (event.get("sources") or []) != (previous.get("sources") or []):
+            prior = latest.get(key, previous)
+            now = dt.datetime.now(dt.timezone.utc).isoformat()
+            prior_facts = flow._catalog_confirmation_facts(prior)
+            prior_times = prior.get("confirmation_times", {})
+            event["confirmation_times"] = {
+                name: now if prior_facts.get(name) != fact else prior_times[name]
+                for name, fact in flow._catalog_confirmation_facts(event).items()
+                if prior_facts.get(name) != fact or name in prior_times
+            }
+            event["followup_at"] = now
+            latest[key] = event
+            changed = True
+        if not event["material_id"] or any(
+            ack["status"] != "unconfigured"
+            and (
+                ack["material_status"] != "confirmed"
+                or ack["date_status"] != "verified"
+                or ack.get("ready_pending") is True
+                or ack.get("readback_status") == "retry"
+            )
+            for ack in event["targets"].values()
+        ):
+            pending[key] = event
+    if changed:
+        _atomic_json(path, {"schema_version": 1, "events": latest})
+    state["catalog_material_pending_after"] = selected[-1]
+    _atomic_json(_state_path_for_data(state), state)
+
+
 def _migrate_pending_cia_news_exact_replay(selected_url: str, replay_state: dict[str, Any]) -> None:
     """Switch only pending saved CIA news exact-replay rows to HTML capture."""
     queue = replay_state.get("queue")
@@ -6757,19 +8318,24 @@ def _run_site(
     date_text: str,
     config: dict[str, Any],
     state: dict[str, Any],
-    hub: DatabaseConfig,
+    hub: DatabaseConfig | None,
     *,
     preview: bool = False,
     exact_url: str | None = None,
     article_limit: int = MAX_ENRICHMENTS_PER_SITE_RUN,
     request_limit: int = MAX_SITE_REQUESTS,
     source_page_url: str | None = None,
+    observe_only: bool = False,
+    shared_catalog: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if site_id not in SITES:
         raise RuntimeErrorSafe(f"unknown monitored site: {site_id}")
     site = SITES[site_id]
     site_started = time.perf_counter()
-    if site.action == "hold":
+    flow = _load_flow_module()
+    day = dt.date.fromisoformat(date_text)
+    action = flow._action(site_id, day)
+    if action == "hold":
         raise RuntimeErrorSafe("held source cannot be executed")
     request_maximum = (
         MAX_SWISS_SITE_REQUESTS
@@ -6784,7 +8350,7 @@ def _run_site(
         config.get("receipts_root") or (Path(config["state_root"]) / "receipts")
     ).resolve()
     evidence: list[str] = []
-    if site.action == "monitor_only":
+    if action == "monitor_only":
         monitor = run_monitor(
             site_id, config, state, _new_crawler(Path(config["data_root"]).resolve())
         )
@@ -6826,6 +8392,14 @@ def _run_site(
     capture_state = site_state
     selected_url = None
     initial_frontier = None
+    catalog_observation = None
+    inventory: dict[str, Any] = {}
+    reused_history: list[dict[str, Any]] = []
+    data_root = Path(config["data_root"]).resolve()
+    if observe_only and (day < flow.CATALOG_START or exact_url or preview):
+        raise RuntimeErrorSafe(
+            "catalog-only observation requires a current date and normal site scope"
+        )
     if exact_url:
         selected_url = _canonical_url(exact_url)
         if not _allowed_host(selected_url, site) or not _site_candidate_allowed(
@@ -6857,21 +8431,92 @@ def _run_site(
             _migrate_pending_cia_news_exact_replay(selected_url, capture_state)
     else:
         exact_site = site
-    crawler = _new_crawler(Path(config["data_root"]).resolve())
+    crawler = _new_crawler(data_root)
+    if not exact_url and day >= flow.CATALOG_START:
+        capture_state = site_state.setdefault("catalog_frontier", {})
+        existing_inventory = site_state.setdefault("catalog", {})
+        if not preview:
+            _flush_catalog_receipts(receipts_dir, state, existing_inventory)
+        _save_catalog_progress(existing_inventory, capture_state)
+        crawler.begin_site(request_limit)
+        crawler.catalog_site = site
+        inventory, catalog_observation = _observe_catalog_scopes(
+            site, date_text, state, crawler, data_root, shared=shared_catalog
+        )
+        pending_scopes = [
+            row for row in catalog_observation["scopes"] if row["status"] == "pending"
+        ]
+        catalog_error = "; ".join(row["error"] for row in pending_scopes) or None
+        catalog_stage = _receipt_stage(
+            "partial" if pending_scopes else "succeeded",
+            error=catalog_error,
+            evidence=[f"Catalog round {catalog_observation['run_id']}"],
+        )
+        if observe_only:
+            summary = _catalog_run_summary(
+                inventory, catalog_observation, crawler, capture_state=capture_state
+            )
+            return _publish_catalog_receipt(
+                receipts_dir,
+                state,
+                inventory,
+                {**summary, "observation_only": True},
+                {"catalog": catalog_stage},
+                catalog_stage["evidence"],
+                catalog_error,
+                {
+                    "elapsed_seconds": time.perf_counter() - site_started,
+                    "source": {"request_count": crawler.site_attempts},
+                },
+            )
+        if not preview:
+            _catalog_source_portal_captures(site_id, state, catalog_observation, inventory)
+        _retain_legacy_catalog_work(site, site_state, inventory)
+        current_sources = catalog_current_sources(inventory, catalog_observation["scopes"])
+        reused_history = _reuse_catalog_history(
+            site_id, state, inventory, current_sources=current_sources
+        )
+        pending_links = [
+            row
+            for row in _pending_capture_frontier(capture_state)
+            if row["url"] not in inventory.get("candidates", {})
+        ]
+        initial_frontier = catalog_candidates(inventory, current_sources)
+        insertion = next(
+            (
+                index
+                for index, item in enumerate(initial_frontier)
+                if item["discovery_metadata"]["catalog_lane"] == "history"
+            ),
+            len(initial_frontier),
+        )
+        resumes = list({row["url"]: row for row in pending_links}.values())
+        if revalidation := catalog_revalidation(inventory, current_sources, date_text):
+            resumes.append(revalidation)
+        initial_frontier[insertion:insertion] = resumes
+        capture_state.update(
+            queue=initial_frontier, visited=[], cursor=0, retry_queue=[], completed_frontier=False
+        )
     captured = _capture(
         exact_site,
         state,
         crawler,
-        Path(config["data_root"]).resolve(),
+        data_root,
         capture_state,
         initial_frontier=initial_frontier,
         request_limit=request_limit,
         record_portals=not preview,
         refresh_portal_roots=not selected_url
+        and catalog_observation is None
         and site_id != "soa-ai-bulletin-focused"
         and bool(config.get("targets"))
         and any(site.site_id in portal.site_ids for portal in SOURCE_PORTALS),
+        preserve_budget=catalog_observation is not None,
     )
+    if catalog_observation is not None:
+        _save_catalog_progress(inventory, capture_state)
+        if _ACTIVE_STATE_PATH is not None:
+            _atomic_json(_ACTIVE_STATE_PATH, state)
     process_url = selected_url
     if selected_url and captured["downloads"]:
         # A validated redirect can change the article identity used for exact replay.
@@ -6923,6 +8568,14 @@ def _run_site(
             else:
                 article.pop("source_provenance_pending")
                 _atomic_json(_state_path_for_data(state), state)
+    state.pop("active_catalog_material_run", None)
+    if catalog_observation is not None and not preview:
+        state["active_catalog_material_run"] = {
+            "run_id": catalog_observation["run_id"],
+            "observed_at": catalog_observation["observed_at"],
+            "site_id": site_id,
+            "date_local": date_text,
+        }
     processed = _process_articles(
         site_id,
         state,
@@ -6932,6 +8585,13 @@ def _run_site(
         article_limit=article_limit,
         include_url=process_url,
     )
+    state.pop("active_catalog_material_run", None)
+    if catalog_observation is not None and not preview:
+        captured["errors"].extend(
+            _write_catalog_source_sightings(
+                site_id, inventory, state, config, hub, current_sources=current_sources
+            )
+        )
     state.pop("active_source_portal_daily_run", None)
     if not preview:
         try:
@@ -7047,10 +8707,15 @@ def _run_site(
     elif captured["budget_exhausted"]:
         source_error = "site reached its bounded HTTP request budget; discovery cursor was retained"
         source_status = "partial"
-    elif captured["request_count"] == 0:
+    elif not catalog_observation and captured["request_count"] == 0:
         source_error = "source made no verified HTTP requests"
         source_status = "failed"
-    elif not downloaded and not processed["candidate_count"] and not processed["article_errors"]:
+    elif (
+        not catalog_observation
+        and not downloaded
+        and not processed["candidate_count"]
+        and not processed["article_errors"]
+    ):
         source_error = (
             "bounded source discovery produced no verified article or document candidates"
         )
@@ -7097,6 +8762,35 @@ def _run_site(
         "china_ack": _ack_stage(processed["target"]["china"]),
         "overseas_ack": _ack_stage(processed["target"]["overseas"]),
     }
+    catalog_run = None
+    if catalog_observation is not None:
+        stages["catalog"] = catalog_stage
+        catalog_run = _catalog_run_summary(
+            inventory, catalog_observation, crawler, capture_state=capture_state
+        )
+        catalog_run["observation_only"] = False
+        try:
+            catalog_run["material_events"] = _catalog_material_events(
+                state,
+                inventory,
+                {**captured, "downloads": [*captured["downloads"], *reused_history]},
+                processed,
+                config,
+                hub,
+                preview=preview,
+                current_run_id=catalog_run["run_id"],
+            )
+            for event in catalog_run["material_events"]:
+                if event["origin"]:
+                    key = _file_key(event["url"], event["raw_sha256"])
+                    if event["origin"]["run_id"] == catalog_run["run_id"]:
+                        state.setdefault("catalog_material_pending", {})[key] = event
+        except Exception as exc:
+            error = f"material ledger pending readback: {type(exc).__name__}: {exc}"
+            catalog_run["material_events_error"] = error
+            stages["catalog"] = _receipt_stage(
+                "partial", error=error, evidence=catalog_stage["evidence"]
+            )
     telemetry = {
         "elapsed_seconds": time.perf_counter() - site_started,
         "source": captured.get("telemetry") or {"request_count": captured["request_count"]},
@@ -7133,7 +8827,7 @@ def _run_site(
         telemetry["ai_first_candidate_ids"] = processed["ai_first_candidate_ids"]
     if preview:
         evidence.append(
-            "preview only: no Hub, model, target or receipt writes were performed; local CAS and restart state may be updated"
+            "Preview may cache verified source files. Runtime checkpoints use temporary state."
         )
         # Preserve the plan for callers without claiming a production receipt.
         return {
@@ -7146,9 +8840,27 @@ def _run_site(
             "request_limit": budget_pause["cap"],
             "pending_article_count": processed.get("pending_article_count", 0),
             "telemetry": telemetry,
+            **({"catalog_runs": [catalog_run]} if catalog_run else {}),
         }
+    if catalog_run is not None:
+        return _publish_catalog_receipt(
+            receipts_dir,
+            state,
+            inventory,
+            catalog_run,
+            stages,
+            evidence,
+            source_error or catalog_error,
+            telemetry,
+        )
     return _write_receipt(
-        receipts_dir, date_text, site_id, stages, evidence, source_error, telemetry
+        receipts_dir,
+        date_text,
+        site_id,
+        stages,
+        evidence,
+        source_error,
+        telemetry,
     )
 
 
@@ -7358,6 +9070,7 @@ def reconcile_backlog(
         candidates[int(item["content_version_id"])] = item
         fresh_version_ids.discard(int(item["content_version_id"]))
     if not candidates:
+        _publish_catalog_followups(state, config, hub)
         _atomic_json(_state_path_for_data(state), state)
         return {
             "processed": 0,
@@ -7468,6 +9181,7 @@ def reconcile_backlog(
             for item in keys_by_version.values():
                 ack = by_version.get((item["content_version_id"], item["raw_sha256"]))
                 key = _target_ack_key(target, item)
+                prior_pending_ready = (state["target_acks"].get(key) or {}).get("ready_pending")
                 if (
                     ack
                     and ack.get("status") in {"written", "already_current"}
@@ -7510,6 +9224,11 @@ def reconcile_backlog(
                         and prior.get("metadata_fingerprint") == _target_metadata_fingerprint(item)
                     ):
                         prior["ready_pending"] = False
+                if (
+                    prior_pending_ready
+                    and (state["target_acks"].get(key) or {}).get("ready_pending") is False
+                ):
+                    _queue_catalog_ready_followup(state, item)
             if reply.get("ready_status") != "succeeded":
                 ready_errors[target] = str(
                     reply.get("ready_error") or "target Ready remains pending"
@@ -7525,6 +9244,7 @@ def reconcile_backlog(
             for target in ("china", "overseas")
         ):
             state["pending_target_reconciliation"].pop(str(item["content_version_id"]), None)
+    _publish_catalog_followups(state, config, hub)
     if ready_errors:
         _atomic_json(_state_path_for_data(state), state)
         return {
@@ -7570,7 +9290,7 @@ def reconcile_backlog(
 
 
 def _load_receipts(receipts: Path) -> dict[tuple[str, str], dict[str, Any]]:
-    return _load_flow_module().read_receipts(receipts)
+    return _load_flow_module().read_receipts(receipts) if receipts.exists() else {}
 
 
 def preflight(config: dict[str, Any], *, remote: bool = False) -> dict[str, Any]:
@@ -7637,14 +9357,51 @@ def preflight(config: dict[str, Any], *, remote: bool = False) -> dict[str, Any]
     report["checks"]["codex_cli_found"] = bool(
         config.get("codex_executable") or shutil.which("codex.exe") or shutil.which("codex")
     )
-    report["checks"]["all_32_registry_actions_match_offline_contract"] = set(SITES) == set(
-        _load_flow_module().SITES
+    flow = _load_flow_module()
+    report["checks"]["all_32_registry_actions_match_offline_contract"] = tuple(
+        SITES
+    ) == flow.SITES == tuple(SITE_SKILLS) and all(
+        site.action
+        == flow._action(site_id, max(dt.datetime.now(TIME_ZONE).date(), flow.CATALOG_START))
+        for site_id, site in SITES.items()
     )
+    report["checks"]["all_32_site_skills_have_source_cards"] = set(SITE_SKILLS) == {
+        site_id for portal in SOURCE_PORTALS for site_id in portal.site_ids
+    }
+    report["site_skills"] = {
+        site_id: {
+            "language": language,
+            "catalog_rule_version": _site_catalog_rules(site_id, flow=flow)["version"],
+            "scopes": [
+                {
+                    "scope_id": scope_key(scope),
+                    "url": scope.url,
+                    "format": scope.format,
+                    "entry_rule": scope.entries,
+                    "attachment_rule": scope.attachments,
+                    "shared": scope.shared,
+                }
+                for scope in scopes
+            ],
+            "request_limit": MAX_SITE_REQUESTS,
+            "maximum_request_limit": (
+                MAX_SWISS_SITE_REQUESTS
+                if site_id == "swiss-association-of-actuaries"
+                else MAX_SITE_REQUESTS
+            ),
+        }
+        for site_id, (language, scopes) in SITE_SKILLS.items()
+    }
     return report
 
 
 def _daily_run(
-    date_text: str, config: dict[str, Any], *, preview: bool = False, limit_reconcile: int = 5
+    date_text: str,
+    config: dict[str, Any],
+    *,
+    preview: bool = False,
+    limit_reconcile: int = 5,
+    observe_only: bool = False,
 ) -> dict[str, Any]:
     run_started = time.perf_counter()
     date_value = dt.date.fromisoformat(date_text)
@@ -7655,12 +9412,18 @@ def _daily_run(
     plan = _load_flow_module().make_plan(date_value, receipts)
     state_path = _state_path(config)
     global _ACTIVE_STATE_PATH
-    _ACTIVE_STATE_PATH = state_path
+    if not preview:
+        _ACTIVE_STATE_PATH = state_path
     with _exclusive_lock(Path(config["state_root"]).resolve() / "runtime.lock"):
         state = _load_state(state_path)
-        hub = _connection_url(Path(config["hub_connection_file"]).expanduser())
+        hub = (
+            None
+            if preview or observe_only
+            else _connection_url(Path(config["hub_connection_file"]).expanduser())
+        )
         results = []
         run_count = 0
+        shared_catalog = {}
         for plan_item in plan["items"]:
             site = plan_item["site_id"]
             if plan_item["action"] == "hold":
@@ -7672,7 +9435,17 @@ def _daily_run(
             else:
                 site_started = time.perf_counter()
                 try:
-                    results.append(_run_site(site, date_text, config, state, hub))
+                    results.append(
+                        _run_site(
+                            site,
+                            date_text,
+                            config,
+                            state,
+                            hub,
+                            shared_catalog=shared_catalog,
+                            **({"observe_only": True} if observe_only else {}),
+                        )
+                    )
                 except Exception as exc:
                     results.append(
                         {
@@ -7681,10 +9454,10 @@ def _daily_run(
                             "elapsed_seconds": time.perf_counter() - site_started,
                         }
                     )
+                _atomic_json(state_path, state)
             run_count += 1
-            _atomic_json(state_path, state)
         backlog = None
-        if not preview and limit_reconcile > 0:
+        if not (preview or observe_only) and limit_reconcile > 0:
             try:
                 backlog = reconcile_backlog(config, state, hub, limit=limit_reconcile)
             except Exception as exc:
@@ -7707,6 +9480,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="Bounded local collection, Content Hub enrichment and native two-target publication."
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    replay = sub.add_parser(
+        "replay-catalog", help="validate locally archived original bytes and catalog pagination"
+    )
+    replay.add_argument("--site", required=True, choices=tuple(SITES))
+    replay.add_argument("--config", type=Path, required=True)
+    replay.add_argument(
+        "--run-id", help="validate a saved complete observation instead of the latest scoped run"
+    )
+    replay.add_argument("--json", action="store_true")
     pre = sub.add_parser(
         "preflight", help="read-only local, Hub and optional target contract checks"
     )
@@ -7790,6 +9572,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--config", type=Path, default=Path("reports/local-automation-state/config.local.json")
         )
         item.add_argument("--preview", action="store_true")
+        if command == "run-daily":
+            item.add_argument(
+                "--observe-only",
+                action="store_true",
+                help="run the planned catalog observations and write local receipts without processing materials",
+            )
         item.add_argument("--reconcile-limit", type=int, default=5)
         item.add_argument(
             "--json",
@@ -7800,6 +9588,11 @@ def build_parser() -> argparse.ArgumentParser:
         "run-site", help="run one bounded site discovery and its Hub/AI/target stages"
     )
     site.add_argument("--site", required=True, choices=tuple(SITES))
+    site.add_argument(
+        "--observe-only",
+        action="store_true",
+        help="observe publisher catalogs and write local receipts without Hub or target processing",
+    )
     site.add_argument("--date", default=dt.datetime.now(TIME_ZONE).date().isoformat())
     site.add_argument(
         "--config", type=Path, default=Path("reports/local-automation-state/config.local.json")
@@ -7807,7 +9600,7 @@ def build_parser() -> argparse.ArgumentParser:
     site.add_argument(
         "--preview",
         action="store_true",
-        help="fetch and plan without writing Hub, model, target or receipt data",
+        help="fetch and plan without updating official state, receipts, Hub or targets",
     )
     site.add_argument(
         "--exact-url", help="capture one validated official-site URL, useful for low-volume replay"
@@ -7919,7 +9712,10 @@ def main(argv: list[str] | None = None) -> int:
     global _ACTIVE_STATE_PATH
     args = build_parser().parse_args(argv)
     try:
-        if args.command == "preflight":
+        if args.command == "replay-catalog":
+            config = _load_config(args.config.resolve())
+            output = _replay_catalog(args.site, _load_state(_state_path(config)), args.run_id)
+        elif args.command == "preflight":
             config = _load_config(args.config.resolve())
             output = preflight(config, remote=args.remote)
         elif args.command == "apply-hub-schema":
@@ -8014,7 +9810,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "run-daily":
             config = _load_config(args.config.resolve())
             output = _daily_run(
-                args.date, config, preview=args.preview, limit_reconcile=args.reconcile_limit
+                args.date,
+                config,
+                preview=args.preview,
+                limit_reconcile=args.reconcile_limit,
+                observe_only=args.observe_only,
             )
         elif args.command == "article-interpretations":
             output = _run_article_interpretations_command(args)
@@ -8065,24 +9865,42 @@ def main(argv: list[str] | None = None) -> int:
                     f"--request-limit for {args.site} must be between 1 and {maximum_requests}"
                 )
             config = _load_config(args.config.resolve())
-            _ACTIVE_STATE_PATH = _state_path(config)
-            with _exclusive_lock(Path(config["state_root"]).resolve() / "runtime.lock"):
-                state = _load_state(_ACTIVE_STATE_PATH)
-                hub = _connection_url(Path(config["hub_connection_file"]).expanduser())
-                output = _run_site(
-                    args.site,
-                    args.date,
-                    config,
-                    state,
-                    hub,
-                    preview=args.preview,
-                    exact_url=args.exact_url,
-                    article_limit=args.article_limit,
-                    request_limit=args.request_limit,
-                    source_page_url=args.source_page_url,
+            state_path = _state_path(config)
+            with (
+                _exclusive_lock(Path(config["state_root"]).resolve() / "runtime.lock"),
+                contextlib.ExitStack() as scratch,
+            ):
+                state = _load_state(state_path)
+                hub = (
+                    None
+                    if args.observe_only
+                    else _connection_url(Path(config["hub_connection_file"]).expanduser())
                 )
-                if not args.preview:
-                    _atomic_json(_ACTIVE_STATE_PATH, state)
+                _ACTIVE_STATE_PATH = state_path
+                if args.preview:
+                    # Capture checkpoints must target scratch, including the catalog outbox.
+                    preview_dir = scratch.enter_context(
+                        tempfile.TemporaryDirectory(prefix="actuarial-collection-preview-")
+                    )
+                    _ACTIVE_STATE_PATH = Path(preview_dir) / state_path.name
+                try:
+                    output = _run_site(
+                        args.site,
+                        args.date,
+                        config,
+                        state,
+                        hub,
+                        preview=args.preview,
+                        exact_url=args.exact_url,
+                        article_limit=args.article_limit,
+                        request_limit=args.request_limit,
+                        source_page_url=args.source_page_url,
+                        **({"observe_only": True} if args.observe_only else {}),
+                    )
+                    if not args.preview:
+                        _atomic_json(state_path, state)
+                finally:
+                    _ACTIVE_STATE_PATH = state_path
         elif args.command == "cleanup-targets":
             config = _load_config(args.config.resolve())
             manifest = json.loads(args.manifest.resolve().read_text(encoding="utf-8"))
@@ -8127,6 +9945,8 @@ def main(argv: list[str] | None = None) -> int:
                     limit=args.limit,
                 )
         print(json.dumps(output, ensure_ascii=False, sort_keys=True, indent=2))
+        if args.command == "replay-catalog":
+            return 3 if any(row["status"] == "pending" for row in output["scopes"]) else 0
         if args.command == "preflight":
             required = [
                 key

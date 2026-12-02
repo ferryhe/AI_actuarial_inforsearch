@@ -3355,6 +3355,7 @@ class Storage:
         introduction_urls = set()
         if material_view:
             from ai_actuarial.report_material_site import (
+                BOUND_MATERIAL_VERSION_HISTORY,
                 INTRODUCTION_MARKDOWN,
                 MATERIAL_KEY,
                 MATERIAL_SORT_TIME,
@@ -3436,12 +3437,7 @@ class Storage:
                     WHERE {VISIBLE}
                     UNION ALL
                     SELECT 'hub:' || m.material_id::text, v.first_seen
-                    FROM report_material_versions v
-                    JOIN report_material_members m ON m.version_id = v.version_id
-                        AND m.url = v.url AND m.sha256 = v.sha256
-                    JOIN report_material_binding_evidence evidence ON evidence.version_id = v.version_id
-                        AND evidence.url = v.url AND evidence.sha256 = v.sha256
-                        AND evidence.status = 'bound'
+                    {BOUND_MATERIAL_VERSION_HISTORY}
                 ), earliest AS (
                     SELECT DISTINCT ON (material_key) material_key, first_seen
                     FROM intake_history

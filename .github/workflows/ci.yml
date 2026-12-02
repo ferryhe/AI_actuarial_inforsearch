@@ -258,6 +258,7 @@ jobs:
         run: >-
           python -m pytest
           tests/test_content_hub.py
+          tests/test_collection_catalog.py
           tests/test_local_collection_runtime.py
           tests/test_local_collection_target_worker.py
           -q

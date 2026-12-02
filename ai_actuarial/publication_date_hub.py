@@ -99,6 +99,24 @@ def original_date_record(cursor, version_id):
     return _latest(cursor, version_id)
 
 
+def catalog_original_publications(version_ids, database_url, *, schema=hub.HUB_SCHEMA):
+    if not version_ids:
+        return {}
+    with closing(hub._connect(database_url)) as connection, connection.cursor() as cursor:
+        hub._require_current_schema(cursor, hub._validate_schema(schema))
+        cursor.execute(
+            "SELECT DISTINCT ON (version_id) version_id, payload FROM original_date_events "
+            "WHERE version_id = ANY(%s) ORDER BY version_id, revision DESC",
+            (list(version_ids),),
+        )
+        publications = {}
+        for version, event in cursor.fetchall():
+            extraction = event["extraction"]
+            own = [fact for fact in extraction["evidence"] if fact["scope"] == "original"]
+            publications[str(version)] = date_decision(own, extraction["reason"])["publication"]
+        return publications
+
+
 def date_projection_page(after, *, database_url=None, schema=hub.HUB_SCHEMA, limit=100):
     with closing(hub._connect(database_url)) as connection, connection.cursor() as cursor:
         hub._require_current_schema(cursor, hub._validate_schema(schema))

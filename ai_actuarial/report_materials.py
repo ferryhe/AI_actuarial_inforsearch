@@ -7,6 +7,7 @@ import io
 import json
 import re
 import unicodedata
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -21,6 +22,11 @@ from .source_portals import canonical_collection_host
 _DOCUMENT = re.compile(r"\.(?:pdf|docx?|pptx?|xlsx?|rtf|txt)(?:$|[/?&#])|dl_file\.php", re.I)
 _PDF = re.compile(r"\bpdf\b", re.I)
 _PDF_FILENAME = re.compile(r"[^/\\]+\.pdf", re.I)
+_DIALOGUE_MONTH = re.compile(
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+    r" [0-9]{4}",
+    re.I,
+)
 _CONTACT_NOTE = re.compile(
     r"(?:publisher |publication |editorial )?contact(?: person| details| information)?"
     r"(?: (?:updated|changed)[.!]?|:\s*[\w .@’'()+,-]{1,120})",
@@ -139,6 +145,25 @@ def _pdf_declaration(node):
     return mime == "application/pdf" or bool(pdf_filename), pdf_filename
 
 
+def _australian_report_pdf(url):
+    target = urlsplit(url)
+    return bool(
+        target.scheme == "https"
+        and target.netloc == "content.actuaries.asn.au"
+        and re.fullmatch(r"/resources/resource-[a-z0-9]+-[0-9]+-[0-9]+/?", target.path)
+    )
+
+
+def _australian_report_cta(page_url, label):
+    page = urlsplit(page_url)
+    return bool(
+        label.casefold() in {"read the paper", "read paper", "read the report", "view the report"}
+        and page.scheme == "https"
+        and page.netloc in {"actuaries.asn.au", "www.actuaries.asn.au"}
+        and re.fullmatch(r"/research-analysis/thought-leadership/[a-z0-9-]+/?", page.path)
+    )
+
+
 def _attachment_language(node, label):
     language = _language_code(node.get("hreflang"))
     if not language and re.search(
@@ -214,9 +239,20 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
         label = _text(el.text_content() or el.get("title"))[:500]
         mime = el.get("type", "")
         pdf_declared, pdf_filename = _pdf_declaration(el)
+        publisher_cta = (
+            el.tag == "a"
+            and valid_page
+            and _australian_report_cta(page_url, label)
+            and any(
+                "hero-standard-ctas" in (parent.get("class") or "").split()
+                for parent in el.iterancestors("div")
+            )
+        )
+        publisher_primary = publisher_cta and _australian_report_pdf(target)
         if (
             pdf_downloads_only
             and not pdf_declared
+            and not publisher_primary
             and (el.tag == "a" or not urlsplit(target).path.lower().endswith(".pdf"))
         ):
             continue
@@ -232,12 +268,35 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
                 "language": anchor_language or language,
                 "anchor_language": anchor_language,
                 "declared_document": bool(
-                    pdf_declared or _DOCUMENT.search(target) or _PDF.search(f"{label} {mime}")
+                    publisher_cta
+                    or pdf_declared
+                    or _DOCUMENT.search(target)
+                    or _PDF.search(f"{label} {mime}")
                 ),
+                **({"publisher_primary": True} if publisher_primary else {}),
                 **({"download_filename": pdf_filename} if pdf_filename else {}),
             }
         )
     return title, language, valid_page, links
+
+
+def catalog_standalone_html_body(raw, page_url, markdown, *, normalize_url=None):
+    title, _, valid, links = parse_report_links(raw, page_url, normalize_url=normalize_url)
+    if not valid or any(link["declared_document"] for link in links):
+        return False
+    text = _title(markdown)
+    if not _title(title) or _title(title) not in text:
+        return False
+    doc = _report_document(raw)
+    # Match source prose so a headline or short download introduction cannot confirm a body.
+    paragraphs = {
+        paragraph
+        for node in doc.xpath("//p")
+        if not _inside_navigation(node, full_page=True)
+        and len(paragraph := _title(node.text_content())) >= 40
+        and paragraph in text
+    }
+    return len(paragraphs) >= 2
 
 
 def _version(cursor, source):
@@ -279,26 +338,53 @@ def _read_report_pdf(raw):
     return reader, language
 
 
-def _pdf_title_proof(reader, expected):
+def _australian_dialogue_cover(metadata_title, expected, lines):
+    return bool(
+        expected
+        and metadata_title == expected
+        and len(lines) >= 3
+        and lines[0].casefold() == "dialogue paper"
+        and _DIALOGUE_MONTH.fullmatch(lines[1])
+        and any("".join(map(_title, lines[2:end])) == expected for end in range(3, 7))
+    )
+
+
+def _pdf_title_proof(reader, expected, *, cover_title=None):
     try:
         title = _title((reader.metadata.title or "") if reader.metadata else "")
-        lines = [_title(line) for line in reader.pages[0].extract_text().splitlines()]
+        lines = [
+            _text(line) for line in reader.pages[0].extract_text().splitlines() if _title(line)
+        ]
     except (PyPdfError, OSError, ValueError, IndexError, TypeError):
         return False
     if not expected or (title and title != expected):
         return False
-    cover_lines = [line for line in lines if line]
+    if cover_title is not None and _australian_dialogue_cover(title, expected, lines):
+        return True
+    cover_lines = list(map(_title, lines))
     if not cover_lines:
-        return title == expected
+        return cover_title is None and title == expected
     # A title may span a few cover lines. A later mention in ordinary prose is not title evidence.
     cover = ""
-    for line in cover_lines[:4]:
+    for end, line in enumerate(cover_lines[:4], start=1):
         cover += line
         if cover == expected:
             return True
+        if cover == cover_title and title == expected:
+            # On the publisher's split cover, the subtitle follows the report type and month.
+            subtitle = expected[len(cover) :]
+            return any(
+                "".join(cover_lines[start : start + width]) == subtitle
+                for start in range(end, min(end + 8, len(cover_lines)))
+                for width in range(1, 5)
+            )
         if not expected.startswith(cover):
             break
     return False
+
+
+def _primary_anchor(link, title):
+    return link.get("publisher_primary") or _title(link["anchor"]) == _title(title)
 
 
 def _role(link, page_title, page_language, valid_page, pdf):
@@ -318,8 +404,14 @@ def _role(link, page_title, page_language, valid_page, pdf):
         valid_page
         and pdf is not None
         and len(expected) >= 12
-        and _title(link["anchor"]) == expected
-        and _pdf_title_proof(pdf, expected)
+        and _primary_anchor(link, page_title)
+        and _pdf_title_proof(
+            pdf,
+            expected,
+            cover_title=(
+                _title(page_title.split(":", 1)[0]) if link.get("publisher_primary") else None
+            ),
+        )
     ):
         return "primary"
     return "unclassified"
@@ -429,7 +521,7 @@ def _earlier_unpaired_introduction(
         old_targets = {
             normalize(link["target_url"])
             for link in links
-            if _title(link["anchor"]) == _title(title)
+            if _primary_anchor(link, title)
             and _role(link, title, language, True, None) == "unclassified"
         }
         if old_targets != possible_urls or _introduction_core(old, page["url"]) != core:
@@ -689,7 +781,7 @@ def observe_report_page(
                 if valid_page
                 and len(expected_title) >= 12
                 and item["role"] in {"primary", "unclassified"}
-                and _title(item["anchor"]) == expected_title
+                and _primary_anchor(item, title)
             ]
             possible_urls = {item["target_url"] for item in possible}
             if normalize_url:
@@ -850,6 +942,71 @@ def read_report_artifact(root, version_id, raw_sha256, *, database_url=None, sch
         "links": links,
         **({"date_evidence": dates} if dates else {}),
     }
+
+
+def catalog_material_members(version_ids, database_url, *, schema=hub.HUB_SCHEMA):
+    if not version_ids:
+        return {}
+    with closing(hub._connect(database_url)) as connection, connection.cursor() as cursor:
+        hub._require_current_schema(cursor, hub._validate_schema(schema))
+        cursor.execute(
+            "SELECT current_version.content_version_id, member.material_id, member.role, "
+            "sibling.version_id, sibling.role, "
+            "EXISTS (SELECT 1 FROM content_versions previous "
+            "WHERE previous.url_identity_sha256 = current_version.url_identity_sha256 "
+            "AND previous.content_version_id < current_version.content_version_id "
+            "AND previous.raw_sha256 <> current_version.raw_sha256), "
+            "EXISTS (SELECT 1 FROM report_attachment_evidence evidence "
+            "WHERE (evidence.target_version_id = current_version.content_version_id OR "
+            "(evidence.target_version_id IS NULL AND "
+            "evidence.payload->'target_url' = current_version.url_value_json::jsonb)) "
+            "AND (evidence.payload->>'reason' IN ('conflicting_primary_version', "
+            "'awaiting_candidate_evidence', 'awaiting_hub_version', 'version_unproven', "
+            "'source_recheck_required', 'checksum_mismatch', 'language_conflict') "
+            "OR (evidence.payload->>'publisher_primary' = 'true' "
+            "AND evidence.payload->>'reason' = 'role_unproven')) "
+            "AND NOT EXISTS (SELECT 1 FROM report_attachment_evidence confirmed "
+            "WHERE confirmed.page_version_id = evidence.page_version_id "
+            "AND confirmed.anchor_position = evidence.anchor_position "
+            "AND confirmed.target_version_id = current_version.content_version_id "
+            "AND confirmed.payload->>'status' = 'confirmed')), "
+            "EXISTS (SELECT 1 FROM report_attachment_evidence outbound "
+            "WHERE outbound.page_version_id = current_version.content_version_id) "
+            "FROM content_versions current_version "
+            "LEFT JOIN report_material_members member "
+            "ON current_version.content_version_id = member.version_id "
+            "LEFT JOIN report_material_members sibling ON sibling.material_id = member.material_id "
+            "WHERE current_version.content_version_id = ANY(%s) "
+            "ORDER BY current_version.content_version_id, sibling.version_id",
+            (list(version_ids),),
+        )
+        members = {}
+        for (
+            version,
+            material,
+            role,
+            sibling,
+            sibling_role,
+            revision,
+            pending,
+            outbound,
+        ) in cursor.fetchall():
+            row = members.setdefault(
+                str(version),
+                {
+                    "material_id": str(material) if material is not None else None,
+                    "role": role,
+                    "members": [],
+                    "same_url_revision": revision,
+                    "relationship_pending": pending,
+                    "has_attachment_evidence": outbound,
+                },
+            )
+            if sibling is not None:
+                row["members"].append(str(sibling))
+            if sibling_role == "body":
+                row.setdefault("body_versions", []).append(str(sibling))
+        return members
 
 
 def material_projection_page(after, *, database_url=None, schema=hub.HUB_SCHEMA, limit=100):

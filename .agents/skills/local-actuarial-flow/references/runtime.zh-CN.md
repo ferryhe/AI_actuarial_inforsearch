@@ -40,7 +40,7 @@ python -m ai_actuarial.local_collection_runtime run-site --site iaa --date 2026-
 python -m ai_actuarial.local_collection_runtime run-site --site cas --date 2026-10-25 --exact-url https://forum.casact.org/article/74931-nonlife-insurance-risk-classification-using-categorical-embedding.pdf --article-limit 1 --preview --json
 ```
 
-预览会执行有界来源 GET 并可保存本地状态/CAS，但不写 Hub、运行模型、改目标数据库或写每日最终回执。非预览单站运行才执行 Hub、metadata、两端 Storage/native KB/Ready 和 v2 回执写入。默认每站每轮最多 30 个 HTTP 请求且请求间隔至少 0.5 秒（瑞士站的 60 请求例外见下文）；运行状态、列表游标、失败重试、原文件 CAS 与模型幂等目录均在本地 `state_root`/`data_root`。
+单站预览会读取已有正式状态，执行有界来源 GET，并可以缓存经哈希核验的原件。预览中的基线更新、游标和回执待发项只使用临时状态。正式单站运行才推进状态、写入回执并执行 Hub、模型和两端 Storage/native KB/Ready。默认每站每轮最多 30 个 HTTP 请求且请求间隔至少 0.5 秒（瑞士站的 60 请求例外见下文）。正式运行状态与原件 CAS 使用本地 `state_root`/`data_root`。
 
 `run-site --exact-url` 只捕获经过本站规则验证的指定 URL，并保留既有同站重定向处理；CIA 的 `/news/` HTML 文章经现有正文提取流程入库，不跟进其链接。其他精确 URL 保留既有文件下载路径。精确重放不会注入普通站点发现种子，也不会改变普通发现游标。
 
@@ -71,11 +71,15 @@ python .agents/skills/local-actuarial-flow/scripts/local_flow.py report --date 2
 
 每日计划为六项 baseline、最多两个不同失败重试；hold 保留位置但不执行。每次目标写入按 URL/Hub version/content fingerprint 单独确认；中国 AI 与 all 两个现有 KB 使用各自已配置 profile，海外只更新 AI KB。失败的文章 acknowledgement、chunk/embed/binding 与 Ready 阶段可单独续跑，目标之间不互相代替。只有有序 `categories[0].key == "AI"` 的 Hub 版本能进入 AI serving bucket；第二至第四类及其证据继续原样保存在 Hub enrichment 中。实时、缓存、历史 backlog、pending 重试和 target worker 都复核同一首类规则。目标容量使用原生 80% gate。旧全量替换脚本、清空/重建旧目录和向量复制不属于本运行入口。
 
+`run-daily --preview` 从已有回执生成计划，状态和回执都保留原样。若需查看某一站的栏目差分，使用 `run-site --preview`。
+
 06:00 的每站真实采集在处理 Hub 后生成对应卡片的双语日动态，不额外访问来源或调用模型，常规 30 次访问预算不变。若取得相同范围的完整目录快照，优先展示其可信的增删/改名比较；其余页面、接口和文件读取形成限定范围的采集摘要，分别说明首次纳入每日观察的网址、响应内容变化、Hub 首次入库和历史积压，不推断原站发布日期、全站无变化或移除。只有成功读取并校验的内容可作为观察，失败或零成功读取不生成虚假动态。
 
-当前 30 张卡覆盖 32 个监控项；SOA focused 归 AI 卡，普通 SOA 研究须有明确 AI URL/来源页归属才进入 AI 卡。IABA/EAA 仍仅结构监测，Istituto 仍 hold；三者有入口卡但不合成采集动态。每日证据绑定运行/监控项/卡片/美东日期及原件 SHA，不可变重放；同卡同日按证据去重聚合，后到的目录重试不能覆盖日摘要。中国与海外分别保存成功确认并只重试未确认目标，失败或缺配置的更新保留 pending。卡片同步成功不等于文章入库或 Ready。
+当前 30 张卡覆盖 32 个监控项。SOA focused 归 AI 卡，普通 SOA 研究须有明确 AI URL 或来源页归属才进入 AI 卡。旧档案中的 IABA/EAA 结构监测和 Istituto hold 是历史状态。现行三个 ID 分别轮转，Istituto 演示页记录为待核。每日证据绑定运行、监控项、卡片、美东日期和原件 SHA。按同卡同日去重聚合，后到的目录重试保留独立证据。中国与海外分别确认，只重试未确认目标，失败或缺配置的更新保留 pending。文章入库和 Ready 以各自回执为准。
 
 页面/接口证据另存有界 `request_scope` 哈希，复用 frontier 的栏目、父项、内容类型和分页身份；只有同 URL、同请求范围才能比较响应 SHA。不同 POST 分页即使响应相同也分别计页面观察，但网址首次观察仍按 URL 去重。旧页面证据缺少请求范围时仅保留计数和网址历史，不补造范围或作为内容变化基线；其不可变证据与 SHA 保持原样。
+
+目录暂不可用时，仍可按已留存的待办采集正文。回执、单双语报告及周报保留早期发现的父页、原件哈希、栏目和运行号。当前版本来源按本轮核验或精确原件证据单列。
 
 `run-daily` JSON 带整轮 `elapsed_seconds`，每站回执另存站点耗时和采集漏斗。要让离线报告区分“已运行但回执缺失”，将当次 stdout 以 UTF-8 JSON 保存，并用同日期参数传给 helper：
 
@@ -213,6 +217,49 @@ python -m ai_actuarial.local_weekly_publication preview --config reports/local-a
 python -m ai_actuarial.local_weekly_publication sync --config reports/local-automation-state/config.local.json --period-start 2026-10-26T00:00:00+00:00 --period-end 2026-11-02T00:00:00+00:00 --wait-seconds 600 --json
 ```
 
-同一周期全部 ACK 后重复调用返回 `unchanged`，不再连接目标或写入。预览不写目标；同步失败返回非零状态并保留可重试状态。此 CLI 本身不创建或管理 Scheduler，定时入口沿用本地自动化 owner。
+两站都确认同一周期的快照和栏目账本后，内容相同的重跑返回 `unchanged`。有补到的栏目回执或目标确认时，现有同步更新两站快照的 `collection_catalog_week_v1`，保留历史成员、推荐卡片和导读。预览只读取，失败返回非零状态并保留待重试内容。定时入口沿用本地自动化 owner。
+
+如重试旧冻结包期间已有新栏目回执，先完成旧包的两站确认，再冻结新账本。本次返回 `pending` 和已确认的旧账本，下次同步新账本。成功及无更新结果展示相应确认包的账本。
 
 `run-daily` 不是 Scheduler。日报 09:00 触发和任务开关继续沿用现有 automation owner；本地运行 CLI 不迁移或新建调度。首次真实写入和 automation 启用须由独立 review/验收流程批准。
+## 栏目观察、回放与续跑
+
+现有 06:00 轮换在采集资料前按本站栏目规则观察，随后处理栏目变化、归属可能明确的附件及历史队列。每项入口、语言、条目识别、外部附件范围和分页边界见 [运行时规则](../../../../ai_actuarial/collection_site_skills.py)。Ordine 新闻观察最近的三个目录页，技术文件和出版物各有独立范围。历史下载游标和目录分页分别保存。
+
+以下命令使用隔离配置。观察模式保存本站原件和本地回执。正式采集用同一入口去掉 `--observe-only`，沿用已配置的 Hub 和目标端。
+
+```powershell
+python -m ai_actuarial.local_collection_runtime run-daily --observe-only --date 2026-12-02 --config <isolated-config.json> --json
+python -m ai_actuarial.local_collection_runtime run-site --site italy --observe-only --date 2026-12-02 --config <isolated-config.json> --json
+python -m ai_actuarial.local_collection_runtime replay-catalog --site italy --config <isolated-config.json> --json
+```
+
+`date_local` 是轮换计划日期。`observed_at` 是真实观察时间。跨日继续时保留已读页和停点，在原预算内续读，并按页复核保存的条目与分页。当复核跨日，再确认首尾边界。发现变化时从新边界开始盘点，旧的完整基线仍可回读。编号分页有缺口时先补读中间页，读不到则保留停点。离线回放校验 CAS 原件的 SHA-256、栏目条目及分页。指定 `--run-id` 可校验一轮已完成的历史快照。待核栏目列出停点，返回码 3。原站 HTTP、robots、跳转、附件和错误尝试共享本站预算。
+
+同一次 `run-daily` 调用中，有明确重叠规则的栏目由先到的站点读取一次。各站分别保存成功或待核结果，并记录实际责任站、观察时间和执行号。独立重跑会重新访问栏目。回执携带规则版本、预期范围和共享归属，历史回执可按归档规则读取。
+
+切换日已有 IABA 或 EAA 旧监测回执时，现行资料回执在同一天独立记录，旧尝试可从 `legacy_monitor` 读回。日报按实际回执分别计入两种覆盖。纯预算停点仍进入常规轮转，实际目录或资料账错误仍进入失败重试。目录实读了直接附件时，只有既有原件与当前 URL 和 SHA-256 一致才可复用。
+
+历史发现与父页原件保留在栏目快照。登记某个版本的来源时，使用当前完整栏目仍指向该网址的父页或有精确原件哈希的发现记录。缺页的范围继续待核，不据此判定旧链接撤下。
+
+`catalog_runs` 通过运行号关联前后快照、网址、同址标签、目录父页、版本线索、历史剩余和资料事件。快照和待写回执一并落盘。中断后按原运行号补写差分。AAA Resource Center 使用本站的 `gp` 页号，旧版首页原件仍可回放，新范围从首页续建完整基线。未核实的同址译文提示保留在 `translation_reviews`，可从 `replay-catalog` 读回。独立网址上的译本照常进入原件、身份和日期核验。目录完整的历史余量只覆盖该栏目的已知库存，其他历史范围未知。
+
+09:00 日报的 `catalog_week` 提供七日汇总、逐资料回执和待核项。原件 ACK、正文转换、Hub 资料归属、各站资料与日期验证分别记录。核实独立 PDF 或网页正文后沿用其 #518 单件身份。介绍页、待验附件和关联冲突继续待核。国内和海外各用本地首次收录时间及原发证据。目标读回临时失败时，日报和周报保留该站同一版本的确切确认并标记待重试，后续如有冲突则以最新证据为准。日报 Markdown 和周报按资料分组，保留原件和各站确认。周报的「来源栏目回执」可查看栏目、变化链接、运行号和停点。延迟确认及 Ready 补账写入回执目录的 `catalog-material-followups.json`。跨期确认按原运行号回读，并在本期以迟到确认展示。各目标本期首见仍独立统计。
+
+栏目完成和资料账对账分别报告。资料账临时读回失败时，日报与周报按原运行号显示待对账和已收到的补账项数。明确核对为零事件时显示已核对；未读回资料账的观察轮次保留未知。
+
+遵循当前栏目规则的正式采集如报告成功，回执必须含明确的 `material_events` 数组。目标按同一成员的版本号、URL 和 SHA-256 核对原件与正文，资料首见仍从本站可证的资料成员计算。
+
+先保存介绍页时，等主原件通过核验后才统计首次资料，并保留介绍页的原运行。已有已核实正文后新增介绍页按补件记录。跨期补账分别记录资料身份、原发和两目标各自确认的时间。日报和周报按本期取得的新证据显示迟到确认，暂时重试显示待对账，目标首见仍按本站的实际时间计。
+
+现有栏目资料回执逐原件显示栏目变化或历史队列，同时在每个目标的确认行显示近期原发、历史原发或时效待核。目标本期首次收录按已精确确认的资料和本站首见独立去重。即使本轮只补介绍页，首次收录完整资料的目标仍计入本期；Hub 继续按本轮实际事件区分新增和补件。
+
+澳大利亚 Thought Leadership 只从官网介绍页的主按钮识别官方内容子域的无后缀论文入口。附件使用同一站的 robots 和 HTTP 额度，按字节核验 PDF 并匹配封面及题名。缺件和错误响应保留待核。原发日期按原件证据读回；主副标题分列的公开报告要核对完整 PDF 元数据题名和封面两段后才采用原有封面日期口径。
+
+澳洲官网 `Dialogue Paper` 封面若先列种类和独立出版月，再连续印出完整题名，需与 PDF 元数据及官网主入口题名相符才采用封面月份。栏目观察完整后，未采集的动态附件仍按原车道和 URL 去重计入余量。资料回执和周报来源保留实际版本的父页哈希和版本线索，早期发现继续查各自栏目快照。
+
+## SOA 正式对照
+
+`web-listening==3.3.0` 固定至 wheel SHA-256 `63a78084f854b0d9f23c0fc56ef3a104e1c248bfbf1e4e179f92d733751d76fa`。Linux 正式试跑依次使用 [精确范围](soa-catalog-monitor-scope.yaml) 和 [采集配置](soa-catalog-acquisition-profile.yaml)。安装后的实际命令以 3.3.0 自带的帮助为准。编译计划固定站点、技能版本、技能包 SHA、recipe、脚本 SHA 和 executor。Bootstrap 和增量运行共用状态库，清单以 `export-manifest --run-id 2` 导出。应同时核对父页、`page_link`、`file_link` 和 `item_state`。同址标签用本轮原 HTML 核对。
+
+归档范围为官方 AI 研究报告目录的 `/resources/research-reports/` 链接。两份旧归档各含 61 个网址和 64 个网址与标签组合。2026-12-01 紧邻的正式两轮各为 62 和 68。旧归档到第 1 轮多出一个网址和三个旧址标签，正式第 1→2 轮差分为零。正式导出的 217 项包含目录导航。请求账本能核对两次目录访问，robots 另有计量限制。本站现行轮转遵守单次总 HTTP 上限并在报告中给出请求分项。

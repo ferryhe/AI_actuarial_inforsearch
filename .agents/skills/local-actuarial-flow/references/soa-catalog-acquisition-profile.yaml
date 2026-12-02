@@ -1,0 +1,39 @@
+schema_version: acquisition-profile.v1
+profile_id: soa-ai-report-directory-20261201
+site_key: soa
+generated_at: '2026-12-01T00:00:00Z'
+strategy: catalog-http
+default_adapter: web_http
+fallback_order: []
+quality_gates:
+  min_words: 1
+  min_links: 0
+  min_document_links: 0
+  require_status_ok: true
+  blocked_markers:
+    - access denied
+    - captcha
+    - cloudflare
+    - enable javascript
+    - forbidden
+safety:
+  allowed_domains:
+    - www.soa.org
+  allow_stealth_browser: false
+  require_authorized_access: false
+adapters:
+  - adapter: web_http
+    enabled: true
+    reason: Exact SOA AI reports directory pilot over governed HTTP only.
+    config: {}
+    safety: {}
+recipe_mappings:
+  - adapter: web_http
+    recipe_id: catalog-http
+resource_limits:
+  timeout_seconds: 15.0
+  stdout_bytes: 4194304
+  stderr_bytes: 65536
+adapter_resource_limits: {}
+notes:
+  - One SOA origin, exact directory seed, no browser fallback, no file downloads.

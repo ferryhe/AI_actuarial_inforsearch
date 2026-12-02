@@ -390,36 +390,36 @@ SOURCE_PORTALS = (
         "https://www.blackactuaries.org/",
         ("iaba",),
         ("https://www.blackactuaries.org/",),
-        "官方入口（结构监测）",
-        "Official Site (Structure Monitoring)",
+        "官方入口与年会资料",
+        "Official Site and Annual Meeting Materials",
         "国际黑人精算师协会（IABA）",
         "International Association of Black Actuaries (IABA)",
-        "IABA 官方网站。目前仅监测网站结构，不执行资料采集。",
-        "IABA's official website. Currently monitored for site structure only; materials are not collected.",
+        "IABA 官网与可核实归属的公开年会资料。",
+        "IABA's official site and attributable public annual meeting materials.",
     ),
     SourcePortal(
         "eaa-official-site",
         "https://actuarial-academy.com/",
         ("eaa",),
         ("https://actuarial-academy.com/",),
-        "官方入口（结构监测）",
-        "Official Site (Structure Monitoring)",
+        "教育、培训与会议",
+        "Education, Training and Conferences",
         "欧洲精算学院（EAA）",
         "European Actuarial Academy (EAA)",
-        "EAA 官方网站。目前仅监测网站结构，不执行资料采集。",
-        "EAA's official website. Currently monitored for site structure only; materials are not collected.",
+        "EAA 公开课程、讲稿、议程及会议材料。",
+        "Public EAA courses, presentations, programs and conference materials.",
     ),
     SourcePortal(
         "istituto-historical-site",
         "http://www.italian-actuaries.org/",
         ("istituto-italiano-degli-attuari",),
         ("http://www.italian-actuaries.org/",),
-        "历史入口（暂停）",
-        "Historical Site (On Hold)",
+        "历史入口（待核实）",
+        "Historical Site (Pending Verification)",
         "意大利精算师研究所",
         "Istituto Italiano degli Attuari",
-        "历史官方入口，目前暂停采集。页面为不完整网站演示，不能作为可采资料目录。",
-        "Historical official entry; collection is on hold. The page is an incomplete website demo, not a verified materials directory.",
+        "历史官方入口。轮换检查页面恢复情况，资料目录仍待核实。",
+        "The historical official entry is checked on rotation for a restored materials directory.",
     ),
     SourcePortal(
         "colombia-official-site",
@@ -448,8 +448,6 @@ SOURCE_PORTAL_URLS = (*SOURCE_PORTALS_BY_URL, SOA_AI_OLD_TOPIC_URL)
 
 def source_portal_for_observation(site_id: str, url: str, source_page_url: str = "") -> str | None:
     """Assign each observed item once; SOA AI needs an explicit topic provenance."""
-    if site_id in {"iaba", "eaa", "istituto-italiano-degli-attuari"}:
-        return None
     if site_id == "soa":
         ai_roots = (
             SOURCE_PORTALS_BY_KEY["soa-artificial-intelligence"].url,

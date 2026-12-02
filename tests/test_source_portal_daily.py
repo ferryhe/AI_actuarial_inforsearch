@@ -1087,7 +1087,7 @@ def test_runtime_file_only_partial_attempt_records_hub_before_digest_and_retries
         return {"failures": []}
 
     monkeypatch.setattr(runtime, "_stream_source_portals", stream)
-    date_text = dt.datetime.now(runtime.TIME_ZONE).date().isoformat()
+    date_text = (runtime._load_flow_module().CATALOG_START - dt.timedelta(days=1)).isoformat()
     receipt = runtime._run_site(
         "cia-ica",
         date_text,
@@ -1157,7 +1157,11 @@ def test_completed_duplicate_existing_result_only_marks_soa_ai_card(tmp_path, mo
     )
     config = {"data_root": str(tmp_path), "state_root": str(tmp_path), "targets": {}}
     runtime._run_site(
-        "soa", dt.datetime.now(runtime.TIME_ZONE).date().isoformat(), config, state, None
+        "soa",
+        (runtime._load_flow_module().CATALOG_START - dt.timedelta(days=1)).isoformat(),
+        config,
+        state,
+        None,
     )
     [run] = state["source_portal_daily_runs"].values()
     assert [(item["url"], item["status"]) for item in run["hub_results"]] == [
