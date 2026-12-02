@@ -1,0 +1,31 @@
+site_key: soa
+display_name: SOA AI research reports directory
+catalog: scope
+generated_at: '2026-12-01T00:00:00Z'
+selection_review_status: confirmed
+selection_mode: exact_directory_pilot
+business_goal: Observe the exact SOA artificial intelligence research reports directory and its linked report URLs.
+seed_url: https://www.soa.org/research/topics/artificial-intelligence-res-report-list/
+homepage_url: https://www.soa.org/research/topics/artificial-intelligence-res-report-list/
+fetch_mode: http
+fetch_config_json: {}
+tree_strategy: selected_scope
+tree_budget_profile: selected_scope_default
+file_scope_mode: selected_pages
+allowed_page_prefixes:
+  - /research/topics/artificial-intelligence-res-report-list/
+allowed_file_prefixes:
+  - /research/topics/artificial-intelligence-res-report-list/
+max_depth: 1
+max_pages: 1
+max_files: 1
+based_on:
+  acquisition_profile_id: soa-ai-report-directory-20261201
+  site_skill_version: 1.0.0
+  site_skill_package_sha256: 109fd773c9c9475562e04bdfb6fa5bb3bb2b2ab8cc411c60a1374aed3766214f
+  site_skill_recipe_id: catalog-http
+  site_skill_script_sha256: 4c9f0298fd1a95204e3a3c2da7c6c37d0548268fa9b6f3eb10b75bfdf7f6dd5a
+  executor_version: 1.0.0
+notes:
+  - Exact report list only. max_pages + max_files is the strict per-run target-send ceiling; one origin robots fetch is separately observed.
+  - File downloads are deliberately disabled for the pilot.

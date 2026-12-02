@@ -12,6 +12,7 @@ import {
 } from "@/lib/weekly-dashboard";
 import { WeeklyHighlightCard } from "@/components/WeeklyHighlightCard";
 import { WeeklyIntakeList } from "@/components/WeeklyIntakeList";
+import { WeeklyCatalogReceipts } from "@/components/WeeklyCatalogReceipts";
 
 export default function Weekly() {
   const { t, lang } = useTranslation();
@@ -155,6 +156,7 @@ export default function Weekly() {
                   onOpenFile={openFile}
                   grouped
                 />
+                <WeeklyCatalogReceipts snapshot={detail.snapshot} lang={lang} t={t} />
                 {detail.snapshot.file_count > 0 ? (
                   <WeeklyIntakeList
                     snapshot={detail.snapshot}

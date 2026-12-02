@@ -2749,6 +2749,7 @@ def _weekly_base_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         not in {
             _WEEKLY_RECOMMENDATION_CARD_FIELD,
             _WEEKLY_RECOMMENDATION_CARD_OWNER_FIELD,
+            "collection_catalog_week_v1",
         }
     }
 
@@ -4684,6 +4685,129 @@ def _run_article_interpretation_stream_operation(payload: dict[str, Any]) -> int
         return 2
 
 
+def read_catalog_material_receipts(payload, *, storage_factory=None):
+    from contextlib import closing
+
+    from ai_actuarial.publication_date_site import site_file_date_projection
+    from ai_actuarial.report_material_site import (
+        BOUND_MATERIAL_VERSION_HISTORY,
+        MEMBER_BINDINGS,
+        VISIBLE,
+        _site_raw_available,
+    )
+    from ai_actuarial.storage import Storage
+
+    target = payload.get("target")
+    versions = payload.get("versions")
+    if (
+        payload.get("schema_version") != 1
+        or target not in {"china", "overseas"}
+        or not isinstance(versions, list)
+        or len(versions) > 32
+    ):
+        raise ValueError("invalid catalog target readback request")
+    confirmed = []
+    with closing((storage_factory or Storage.open_read_only)()) as storage:
+        for record in versions:
+            version_id = record["version_id"]
+            material_id = record["material_id"]
+            url = record["url"]
+            sha256 = record["raw_sha256"]
+            member_ids = record["members"]
+            standalone = record.get("standalone", False)
+            if (
+                not re.fullmatch(r"[1-9][0-9]*", version_id)
+                or not re.fullmatch(r"[1-9][0-9]*", material_id)
+                or not re.fullmatch(r"[0-9a-f]{64}", sha256)
+                or not re.fullmatch(r"https?://[^\s]+", url)
+                or version_id not in member_ids
+                or type(standalone) is not bool
+                or (standalone and (material_id != version_id or member_ids != [version_id]))
+            ):
+                raise ValueError("invalid catalog source or material identity")
+            local = storage.get_file_with_catalog(url)
+            if (
+                not local
+                or local.get("sha256") != sha256
+                or not _site_raw_available(storage, local)
+                or not isinstance(local.get("markdown_content"), str)
+                or _hash(local["markdown_content"].encode("utf-8")) != record["markdown_sha256"]
+            ):
+                continue
+            statement = (
+                "SELECT rv.version_id, rv.first_seen, f.local_path, f.sha256, f.url "
+                f"FROM files f {MEMBER_BINDINGS} WHERE {VISIBLE}"
+            )
+            if standalone:
+                members = storage._conn.execute(
+                    statement + " AND f.url = ? AND f.sha256 = ? AND rv.version_id = ? "
+                    "AND rm.material_id IS NULL",
+                    (url, sha256, int(version_id)),
+                ).fetchall()
+            else:
+                members = storage._conn.execute(
+                    statement + " AND rm.material_id = ?", (int(material_id),)
+                ).fetchall()
+            current = {
+                str(version): (member_url, digest, first_seen)
+                for version, first_seen, path, digest, member_url in members
+                if _site_raw_available(storage, {"local_path": path, "sha256": digest})
+            }
+            if version_id not in current or current[version_id][:2] != (url, sha256):
+                continue
+            first_seen = [value for _, _, value in current.values()]
+            missing_members = set(member_ids).difference(current)
+            if not standalone:
+                historical = storage._conn.execute(
+                    f"SELECT v.version_id, v.url, v.sha256, v.first_seen "
+                    f"{BOUND_MATERIAL_VERSION_HISTORY} WHERE m.material_id = ?",
+                    (int(material_id),),
+                ).fetchall()
+                current_by_url = {member_url: digest for member_url, digest, _ in current.values()}
+                # A bound historical version may be absent when its URL serves a newer member.
+                replaced = {
+                    str(version)
+                    for version, member_url, digest, _ in historical
+                    if member_url in current_by_url and current_by_url[member_url] != digest
+                }
+                if not missing_members.issubset(replaced):
+                    continue
+                first_seen.extend(value for _, _, _, value in historical)
+            stamps = [
+                stamp
+                for value in first_seen
+                if (stamp := storage._parse_iso_to_utc(value)) is not None
+            ]
+            if not stamps:
+                continue
+            publication = (site_file_date_projection(storage, local, material=True) or {}).get(
+                "publication"
+            ) or {}
+            confirmed.append(
+                {
+                    "version_id": version_id,
+                    "material_id": material_id,
+                    "raw_sha256": sha256,
+                    "first_seen": min(stamps).isoformat(),
+                    "date_status": publication.get("status", "pending"),
+                    "published_time": (
+                        publication.get("value")
+                        if publication.get("status") == "verified"
+                        else None
+                    ),
+                    "publication_evidence": [
+                        {
+                            "source_version": fact.get("source_version"),
+                            "describes_version": fact.get("describes_version"),
+                            "precision": fact.get("precision"),
+                        }
+                        for fact in publication.get("evidence", [])
+                    ],
+                }
+            )
+    return {"schema_version": 1, "target": target, "confirmed": confirmed}
+
+
 def main() -> int:
     payload: Any = None
     try:
@@ -4731,6 +4855,11 @@ def main() -> int:
             from ai_actuarial.publication_date_site import apply_date_projection
 
             result = apply_date_projection(payload)
+        elif (
+            isinstance(payload, dict)
+            and payload.get("operation") == "read_catalog_material_receipts"
+        ):
+            result = read_catalog_material_receipts(payload)
         elif isinstance(payload, dict) and payload.get("operation") == "sync_source_portals":
             result = apply_source_portals(payload)
         elif (

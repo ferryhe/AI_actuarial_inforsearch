@@ -35,6 +35,14 @@ MATERIAL_SORT_TIME = f"""
          ) THEN NULL
          ELSE f.first_seen END
 """
+BOUND_MATERIAL_VERSION_HISTORY = """
+    FROM report_material_versions v
+    JOIN report_material_members m ON m.version_id = v.version_id
+        AND m.url = v.url AND m.sha256 = v.sha256
+    JOIN report_material_binding_evidence evidence ON evidence.version_id = v.version_id
+        AND evidence.url = v.url AND evidence.sha256 = v.sha256
+        AND evidence.status = 'bound'
+"""
 VISIBLE = "f.deleted_at IS NULL AND NULLIF(f.local_path, '') IS NOT NULL"
 INTRODUCTION_MARKDOWN = """
     CASE WHEN ? AND rm.role = 'introduction' AND rb.status = 'bound'

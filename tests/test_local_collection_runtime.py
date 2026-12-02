@@ -20,9 +20,17 @@ import ai_actuarial.local_collection_runtime as runtime
 
 def test_registry_and_audited_source_filters_cover_all_32_sites() -> None:
     assert len(runtime.SITES) == 32
-    assert sum(site.action == "collect" for site in runtime.SITES.values()) == 29
-    assert sum(site.action == "monitor_only" for site in runtime.SITES.values()) == 2
-    assert sum(site.action == "hold" for site in runtime.SITES.values()) == 1
+    assert tuple(runtime.SITES) == tuple(runtime.SITE_SKILLS)
+    assert all(site.action == "collect" for site in runtime.SITES.values())
+    flow = runtime._load_flow_module()
+    assert flow._action("iaba", date(2026, 11, 30)) == "monitor_only"
+    assert flow._action("istituto-italiano-degli-attuari", date(2026, 11, 30)) == "hold"
+    assert {
+        item["site_id"]
+        for offset in range(6)
+        for item in flow.make_plan(date(2026, 12, 2 + offset))["items"]
+        if item["action"] == "collect"
+    } == set(runtime.SITES)
     assert runtime.SITES["iaa"].seeds[0] == "https://actuaries.org/publications/papers/"
     aict = runtime.SITES["aict"]
     assert not runtime._allowed_path("https://www.airc.org.tw/re/pdf/old-rule.pdf", aict)

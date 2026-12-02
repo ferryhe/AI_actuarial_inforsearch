@@ -424,6 +424,74 @@ def test_weekly_cli_help_and_json_contract(
     assert json.loads(capsys.readouterr().out) == expected
 
 
+def test_weekly_catalog_added_during_retry_reports_the_frozen_acknowledged_ledger(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from ai_actuarial.api.services.weekly_updates import get_weekly_update_summary_detail
+
+    urls = {
+        site: postgres_url_for_path(tmp_path / site / "index.db") for site in ("china", "overseas")
+    }
+    config_path = _runtime_config(tmp_path)
+    _seed_site(urls["china"], "china")
+    _seed_site(urls["overseas"], "overseas", snapshot_id="older-replica", explanation=False)
+    run_ids = ["earlier"]
+    native = _invoke_for_databases(urls)
+    failed = False
+
+    def invoke(config, site, payload):
+        nonlocal failed
+        if site == "overseas" and payload["operation"] == "apply_weekly_publication" and not failed:
+            failed = True
+            raise OSError("temporary disconnect")
+        return native(config, site, payload)
+
+    monkeypatch.setattr(relay.local_runtime, "_invoke_target_worker", invoke)
+    monkeypatch.setattr(
+        relay,
+        "_catalog_week_for_period",
+        lambda *_: {"rounds": [{"run_id": item} for item in run_ids], "material_events": []},
+    )
+    args = [
+        "sync",
+        "--config",
+        str(config_path),
+        "--period-start",
+        PERIOD_START,
+        "--period-end",
+        PERIOD_END,
+        "--wait-seconds",
+        "0",
+        "--json",
+    ]
+
+    def command():
+        code = relay.main(args)
+        return code, json.loads(capsys.readouterr().out)
+
+    def verify(expected, result):
+        assert [row["run_id"] for row in result["catalog_week"]["rounds"]] == expected
+        for url in urls.values():
+            summary = get_weekly_update_summary_detail(db_path=url, snapshot_id=SNAPSHOT_ID)[
+                "summary"
+            ]
+            assert summary["metadata"][relay._CATALOG_WEEK] == result["catalog_week"]
+
+    code, failed_sync = command()
+    assert code == 2 and failed_sync["status"] == "error"
+    run_ids.append("during-retry")
+    code, retry = command()
+    assert code == 2 and retry["status"] == "pending"
+    assert retry["pending_bundle_sha256"] != retry["bundle_sha256"]
+    verify(["earlier"], retry)
+    code, updated = command()
+    assert code == 0 and updated["status"] == "succeeded"
+    verify(run_ids, updated)
+    code, duplicate = command()
+    assert code == 0 and duplicate["status"] == "unchanged"
+    verify(run_ids, duplicate)
+
+
 def test_export_accepts_existing_zh_order_and_four_guide_links(tmp_path: Path) -> None:
     database_url = postgres_url_for_path(tmp_path / "china" / "index.db")
     _seed_site(database_url, "china", reverse_zh=True)

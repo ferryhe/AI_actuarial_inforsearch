@@ -15,6 +15,7 @@ from ai_actuarial import local_collection_target_worker as target_worker
 
 _TARGETS = ("china", "overseas")
 _POLL_SECONDS = 15
+_CATALOG_WEEK = "collection_catalog_week_v1"
 
 
 def _load_state(path: Path) -> dict[str, Any]:
@@ -122,6 +123,11 @@ def _same_source_revision(left: dict[str, Any], right: dict[str, Any]) -> bool:
 
 def _source_revision_sha256(bundle: dict[str, Any]) -> str:
     normalized = dict(bundle)
+    snapshot = dict(bundle["snapshot"])
+    snapshot["metadata"] = {
+        key: value for key, value in snapshot["metadata"].items() if key != _CATALOG_WEEK
+    }
+    normalized["snapshot"] = snapshot
     explanation = dict(bundle["explanation"])
     coverage = dict(explanation["coverage"])
     coverage.pop("last_failed_attempt", None)
@@ -134,6 +140,70 @@ def _revision_key_values(bundle: dict[str, Any]) -> list[str]:
     snapshot = bundle["snapshot"]
     explanation = bundle["explanation"]
     return [snapshot["period_end"], snapshot["generated_at"], explanation["generated_at"]]
+
+
+def _catalog_week_for_period(config: dict[str, Any], period: tuple[str, str]) -> dict[str, Any]:
+    receipts = Path(config.get("receipts_root") or Path(config["state_root"]) / "receipts")
+    start, end = _parse_period(*period)
+    flow = local_runtime._load_flow_module()
+    return flow._catalog_week(
+        (end - dt.timedelta(days=1)).date(),
+        local_runtime._load_receipts(receipts),
+        utc_period=(start, end),
+        followups=flow.read_catalog_followups(receipts),
+    )
+
+
+def _snapshot_catalog_week(week: dict[str, Any]) -> dict[str, Any]:
+    event_keys = (
+        "event",
+        "report_event",
+        "origin_in_period",
+        "date_local",
+        "material_id",
+        "version_id",
+        "url",
+        "site_id",
+        "run_id",
+        "lane",
+        "relation_role",
+        "relationship_status",
+        "raw_sha256",
+        "markdown_sha256",
+        "original_publication",
+        "targets",
+        "followup_at",
+        "confirmation_times",
+    )
+    source_keys = (
+        "url",
+        "parent_url",
+        "scope_id",
+        "source_site",
+        "run_id",
+        "parent_sha256",
+        "version_hint",
+    )
+    return {
+        **week,
+        "material_events": [
+            {
+                **{key: event.get(key) for key in event_keys},
+                "sources": [
+                    {
+                        **{key: source.get(key) for key in source_keys},
+                        **(
+                            {"evidence_kind": source["evidence_kind"]}
+                            if "evidence_kind" in source
+                            else {}
+                        ),
+                    }
+                    for source in event.get("sources", [])
+                ],
+            }
+            for event in week["material_events"]
+        ],
+    }
 
 
 def _auto_due_period(now: dt.datetime) -> tuple[str, str] | None:
@@ -267,14 +337,37 @@ def run_weekly_publication(
             sleep=sleep,
         )
         if "pending_reason" in exported:
+            catalog_preview = {}
+            if action == "preview":
+                try:
+                    catalog_preview["catalog_week"] = _catalog_week_for_period(config, period)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    catalog_preview["catalog_week_error"] = str(exc)
             return _result(
                 "pending",
                 period_start=period[0],
                 period_end=period[1],
                 reason=exported["pending_reason"],
                 snapshot_id=exported.get("snapshot_id"),
+                **catalog_preview,
             )
         bundle, digest = exported["bundle"], exported["bundle_sha256"]
+        week = _catalog_week_for_period(config, period)
+        if week["rounds"] or week["material_events"]:
+            metadata = {
+                **bundle["snapshot"]["metadata"],
+                _CATALOG_WEEK: _snapshot_catalog_week(week),
+            }
+            bundle = {**bundle, "snapshot": {**bundle["snapshot"], "metadata": metadata}}
+            digest = target_worker.weekly_publication_bundle_sha256(bundle)
+        catalog_revision = bundle["snapshot"]["metadata"].get(_CATALOG_WEEK)
+        catalog_digest = (
+            local_runtime.hashlib.sha256(
+                target_worker._canonical_json(catalog_revision).encode("utf-8")
+            ).hexdigest()
+            if catalog_revision is not None
+            else None
+        )
         completed = state.get("last_completed")
         completed_same_period = (
             pending is None and completed is not None and completed.get("period_end") == period[1]
@@ -282,26 +375,30 @@ def run_weekly_publication(
         if completed_same_period:
             current_revision = _source_revision_sha256(bundle)
             completed_revision = completed.get("source_revision_sha256")
-            if completed_revision == current_revision or (
-                completed_revision is None and completed.get("bundle_sha256") == digest
-            ):
+            same_source = completed_revision == current_revision or (
+                completed_revision is None
+                and completed.get("bundle_sha256") == exported["bundle_sha256"]
+            )
+            if same_source and completed.get("catalog_week_sha256") == catalog_digest:
                 return _result(
                     "unchanged",
                     snapshot_id=completed["snapshot_id"],
+                    period_start=period[0],
+                    period_end=period[1],
                     bundle_sha256=completed["bundle_sha256"],
                     acknowledgements=_TARGETS,
+                    catalog_week=catalog_revision or {},
                 )
             completed_key = completed.get("source_revision_key")
-            if not completed_key:
+            if not same_source and not completed_key:
                 return _result(
                     "conflict",
                     snapshot_id=completed["snapshot_id"],
                     reason="completed source revision changed without a stored revision key",
                 )
-            completed_key_dt = tuple(
+            if not same_source and _revision_key(bundle) <= tuple(
                 dt.datetime.fromisoformat(value.replace("Z", "+00:00")) for value in completed_key
-            )
-            if _revision_key(bundle) <= completed_key_dt:
+            ):
                 return _result(
                     "conflict",
                     snapshot_id=completed["snapshot_id"],
@@ -310,9 +407,12 @@ def run_weekly_publication(
             if action == "sync":
                 _save_pending(state, bundle, digest, state_path)
                 pending = state["pending"]
+        next_publication = None
         if pending is not None:
             old_bundle = pending["bundle"]
             if _same_source_revision(old_bundle, bundle):
+                if catalog_revision != old_bundle["snapshot"]["metadata"].get(_CATALOG_WEEK):
+                    next_publication = (bundle, digest)
                 bundle, digest = old_bundle, pending["bundle_sha256"]
             elif _revision_key(bundle) > _revision_key(old_bundle):
                 if action == "sync":
@@ -336,6 +436,7 @@ def run_weekly_publication(
                 period_end=summary["period_end"],
                 bundle_sha256=digest,
                 recommendation_urls=summary["recommendation_urls"],
+                catalog_week=bundle["snapshot"]["metadata"].get(_CATALOG_WEEK, {}),
                 pending_acknowledgements=tuple(
                     target for target in _TARGETS if pending and target not in pending["acks"]
                 ),
@@ -389,17 +490,39 @@ def run_weekly_publication(
             "bundle_sha256": digest,
             "source_revision_sha256": _source_revision_sha256(bundle),
             "source_revision_key": _revision_key_values(bundle),
+            "catalog_week_sha256": (
+                local_runtime.hashlib.sha256(
+                    target_worker._canonical_json(
+                        bundle["snapshot"]["metadata"][_CATALOG_WEEK]
+                    ).encode("utf-8")
+                ).hexdigest()
+                if _CATALOG_WEEK in bundle["snapshot"]["metadata"]
+                else None
+            ),
             "completed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         }
-        state["pending"] = None
-        local_runtime._atomic_json(state_path, state)
+        if next_publication:
+            next_bundle, next_digest = next_publication
+            _save_pending(state, next_bundle, next_digest, state_path)
+        else:
+            state["pending"] = None
+            local_runtime._atomic_json(state_path, state)
         return _result(
-            "succeeded",
+            "pending" if next_publication else "succeeded",
             snapshot_id=summary["snapshot_id"],
             period_start=summary["period_start"],
             period_end=summary["period_end"],
             bundle_sha256=digest,
             acknowledgements=_TARGETS,
+            catalog_week=bundle["snapshot"]["metadata"].get(_CATALOG_WEEK, {}),
+            **(
+                {
+                    "reason": "both sites confirmed the frozen publication; a newer catalog ledger is pending",
+                    "pending_bundle_sha256": next_publication[1],
+                }
+                if next_publication
+                else {}
+            ),
         )
 
 

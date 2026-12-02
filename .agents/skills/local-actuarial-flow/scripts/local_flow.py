@@ -55,6 +55,7 @@ SITES = (
     "conac-mexico",
 )
 ROTATION_ANCHOR = date(2026, 10, 25)
+CATALOG_START = date(2026, 12, 2)
 BASELINE_SIZE = 6
 MAX_EXTRA_RETRIES = 2
 HELD_SITES = {"istituto-italiano-degli-attuari"}
@@ -65,7 +66,7 @@ READY_STATUSES = STAGE_STATUSES | {"not_required"}
 COUNT_STAGES = ("downloaded", "new_versions", "duplicates", "enriched", "ai_candidates")
 ACK_STAGES = ("china_ack", "overseas_ack")
 ACK_COUNTS = ("acknowledged", "pending", "failed")
-ALL_STAGES = (*COUNT_STAGES, *ACK_STAGES)
+ALL_STAGES = (*COUNT_STAGES, *ACK_STAGES, "catalog")
 
 
 class FlowError(ValueError):
@@ -273,7 +274,7 @@ def _normalize_failure_fields(
 def _normalize_stage(raw: Any, stage: str) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise FlowError(f"stages.{stage} must be an object")
-    if stage == "monitor":
+    if stage in {"monitor", "catalog"}:
         allowed = {"status", "error", "evidence"}
     elif stage in COUNT_STAGES:
         allowed = {"status", "count", "pending_count", "error", "evidence"}
@@ -376,6 +377,49 @@ def _normalize_stage(raw: Any, stage: str) -> dict[str, Any]:
     return result
 
 
+def catalog_rule_version(site_id: str, scopes: list[dict[str, Any]]) -> str:
+    body = json.dumps({"site_id": site_id, "scopes": scopes}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _aware_timestamp(value: Any) -> bool:
+    try:
+        return datetime.fromisoformat(value).tzinfo is not None
+    except (TypeError, ValueError):
+        return False
+
+
+def _catalog_rules_by_scope(run: dict[str, Any], site: str, source: Path) -> dict:
+    rules = run.get("catalog_rules")
+    if rules is None:
+        return {}
+    if not isinstance(rules, dict) or not isinstance(rules.get("scopes"), list):
+        raise FlowError(f"{source}: invalid catalog rule manifest")
+    scopes = rules["scopes"]
+    if not scopes or rules.get("version") != catalog_rule_version(site, scopes):
+        raise FlowError(f"{source}: catalog rule manifest has an incorrect site or version")
+    indexed = {}
+    for scope in scopes:
+        if not isinstance(scope, dict):
+            raise FlowError(f"{source}: invalid registered catalog scope")
+        key, url, owners = scope.get("scope_id"), scope.get("url"), scope.get("owners")
+        if (
+            not isinstance(key, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", key)
+            or key in indexed
+            or not isinstance(url, str)
+            or not re.fullmatch(r"https?://[^\s]+", url)
+            or not isinstance(owners, list)
+            or not owners
+            or any(not isinstance(owner, str) or owner not in SITES for owner in owners)
+            or site not in owners
+            or len(owners) != len(set(owners))
+        ):
+            raise FlowError(f"{source}: invalid registered catalog scope or owners")
+        indexed[key] = scope
+    return indexed
+
+
 def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise FlowError(f"{source}: receipt root must be an object")
@@ -394,6 +438,8 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
         "attempt_count",
         "stages",
         "telemetry",
+        "catalog_runs",
+        "legacy_monitor",
     }
     extra = set(raw) - allowed
     if extra:
@@ -415,7 +461,7 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
     expected_id = f"{day_value}/{site}"
     if receipt_id != expected_id:
         raise FlowError(f"{source}: receipt_id must be the stable date/site key {expected_id!r}")
-    if site in HELD_SITES:
+    if site in HELD_SITES and day < CATALOG_START:
         raise FlowError(f"{source}: held site {site} must not have an execution receipt")
     run_status = raw.get("run_status")
     if not isinstance(run_status, str) or run_status not in RUN_STATUSES:
@@ -432,16 +478,17 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
     stages = raw.get("stages", {})
     if not isinstance(stages, dict):
         raise FlowError(f"{source}: stages must be an object")
-    expected_stages = {"monitor"} if site in MONITOR_ONLY_SITES else set(ALL_STAGES)
+    historical_monitor = site in MONITOR_ONLY_SITES and ("monitor" in stages or day < CATALOG_START)
+    expected_stages = {"monitor"} if historical_monitor else set(ALL_STAGES)
     extra_stages = set(stages) - expected_stages
     if extra_stages:
-        if site in MONITOR_ONLY_SITES:
+        if historical_monitor:
             raise FlowError(
                 f"{source}: monitor_only site {site} cannot include collection, enrichment, AI, or publish stages: {sorted(extra_stages)}"
             )
         raise FlowError(f"{source}: unsupported stages for {site}: {sorted(extra_stages)}")
     normalized = {stage: _normalize_stage(stages[stage], stage) for stage in stages}
-    if site in MONITOR_ONLY_SITES and "monitor" not in normalized:
+    if historical_monitor and "monitor" not in normalized:
         raise FlowError(f"{source}: monitor_only receipt must include the structural monitor stage")
     receipt = {
         "schema_version": 2,
@@ -454,15 +501,179 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
         "attempt_count": attempt_count,
         "stages": normalized,
     }
+    if "catalog_runs" in raw:
+        runs = raw["catalog_runs"]
+        if not isinstance(runs, list) or not runs or "catalog" not in normalized:
+            raise FlowError(f"{source}: catalog runs require the catalog stage")
+        run_ids = set()
+        for run in runs:
+            if not isinstance(run, dict) or not re.fullmatch(
+                r"[0-9a-f]{64}", str(run.get("run_id", ""))
+            ):
+                raise FlowError(f"{source}: catalog run identity is invalid")
+            if (
+                run["run_id"] in run_ids
+                or run.get("site_id") != site
+                or run.get("date_local") != day_value
+            ):
+                raise FlowError(f"{source}: catalog run does not match its receipt")
+            run_ids.add(run["run_id"])
+            request_count = _nonnegative_int(run.get("request_count"), "catalog request count")
+            request_limit = _nonnegative_int(run.get("request_limit"), "catalog request limit")
+            if (
+                not 1 <= request_limit <= (60 if site == "swiss-association-of-actuaries" else 30)
+                or request_count > request_limit
+                or run.get("status") not in {"complete", "pending"}
+                or not isinstance(run.get("observation_only"), bool)
+                or not isinstance(run.get("scopes"), list)
+                or not run["scopes"]
+                or not isinstance(run.get("changes"), list)
+            ):
+                raise FlowError(f"{source}: catalog run shape or budget is invalid")
+            if run["observation_only"] and run.get("material_events"):
+                raise FlowError(f"{source}: catalog-only run includes material events")
+            if "material_events" in run and not isinstance(run["material_events"], list):
+                raise FlowError(f"{source}: catalog material events must be a list")
+            if "material_events_error" in run and (
+                not isinstance(run["material_events_error"], str)
+                or not run["material_events_error"].strip()
+            ):
+                raise FlowError(
+                    f"{source}: catalog material ledger error must be a non-empty string"
+                )
+            if run.get("catalog_rules") is not None and not _aware_timestamp(
+                run.get("observed_at")
+            ):
+                raise FlowError(f"{source}: catalog observation time is invalid")
+            scope_ids = set()
+            complete = True
+            declared = _catalog_rules_by_scope(run, site, source)
+            for scope in run["scopes"]:
+                if (
+                    not isinstance(scope, dict)
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(scope.get("scope_id", "")))
+                    or scope["scope_id"] in scope_ids
+                    or not re.fullmatch(r"https?://[^\s]+", str(scope.get("url", "")))
+                ):
+                    raise FlowError(f"{source}: catalog scope identity is invalid")
+                scope_ids.add(scope["scope_id"])
+                if declared:
+                    expected = declared.get(scope["scope_id"])
+                    owner = scope.get("observation_owner") or site
+                    if (
+                        not expected
+                        or scope["url"] != expected["url"]
+                        or owner not in expected["owners"]
+                    ):
+                        raise FlowError(
+                            f"{source}: catalog scope or owner is outside the recorded site rules"
+                        )
+                    if owner != site and (
+                        scope.get("observation_run_id") == run["run_id"]
+                        or not re.fullmatch(
+                            r"[0-9a-f]{64}", str(scope.get("observation_run_id", ""))
+                        )
+                        or not re.fullmatch(
+                            r"[0-9a-f]{64}", str(run.get("catalog_execution_id", ""))
+                        )
+                        or scope.get("observation_execution_id") != run["catalog_execution_id"]
+                        or not _aware_timestamp(scope.get("observation_at"))
+                    ):
+                        raise FlowError(
+                            f"{source}: shared catalog scope requires its owner's observation"
+                        )
+                if scope.get("status") == "complete":
+                    if (
+                        scope.get("snapshot_id") != run["run_id"]
+                        or not re.fullmatch(
+                            r"[0-9a-f]{64}", str(scope.get("observation_run_id", ""))
+                        )
+                        or scope.get("observation_owner") not in SITES
+                        or _nonnegative_int(scope.get("page_count"), "catalog pages") < 1
+                        or _nonnegative_int(scope.get("entry_count"), "catalog entries") < 1
+                    ):
+                        raise FlowError(
+                            f"{source}: complete catalog requires a bound snapshot and coverage"
+                        )
+                elif scope.get("status") == "pending":
+                    if (
+                        scope.get("snapshot_id") is not None
+                        or not re.fullmatch(r"https?://[^\s]+", str(scope.get("resume_url", "")))
+                        or not isinstance(scope.get("error"), str)
+                        or not scope["error"].strip()
+                    ):
+                        raise FlowError(f"{source}: pending catalog requires a stop URL and reason")
+                    complete = False
+                else:
+                    raise FlowError(f"{source}: catalog scope status is invalid")
+            if declared and scope_ids != declared.keys():
+                raise FlowError(f"{source}: catalog receipt is missing registered scopes")
+            if complete != (run["status"] == "complete"):
+                raise FlowError(f"{source}: catalog run contradicts its scope outcomes")
+            breakdown = run.get("request_breakdown")
+            if not isinstance(breakdown, dict) or request_count != sum(
+                _nonnegative_int(value, "catalog breakdown") for value in breakdown.values()
+            ):
+                raise FlowError(
+                    f"{source}: catalog budget breakdown does not match its request total"
+                )
+        if normalized["catalog"]["status"] == "succeeded":
+            latest = runs[-1]
+            if latest["status"] != "complete" or latest.get("material_events_error"):
+                raise FlowError(f"{source}: pending evidence cannot confirm the catalog stage")
+            if (
+                latest.get("catalog_rules") is not None
+                and not latest["observation_only"]
+                and "material_events" not in latest
+            ):
+                raise FlowError(
+                    f"{source}: successful collection requires a catalog material ledger"
+                )
+        receipt["catalog_runs"] = runs
+    elif "catalog" in normalized:
+        raise FlowError(f"{source}: catalog stage requires scoped run evidence")
+    if "legacy_monitor" in raw:
+        historical = raw["legacy_monitor"]
+        if (
+            site not in MONITOR_ONLY_SITES
+            or historical_monitor
+            or not normalized
+            or not isinstance(historical, dict)
+            or "legacy_monitor" in historical
+            or historical.get("receipt_id") != receipt_id
+        ):
+            raise FlowError(f"{source}: invalid retained monitor receipt")
+        retained = normalize_receipt(historical, source)
+        if set(retained["stages"]) != {"monitor"} or retained["attempt_count"] >= attempt_count:
+            raise FlowError(f"{source}: invalid retained monitor stages or attempt count")
+        receipt["legacy_monitor"] = retained
     if "telemetry" in raw:
         receipt["telemetry"] = _normalize_telemetry(raw["telemetry"], source)
     return receipt
+
+
+CATALOG_FOLLOWUPS_FILE = "catalog-material-followups.json"
+
+
+def read_catalog_followups(receipts_path: Path) -> dict[str, dict[str, Any]]:
+    path = receipts_path / CATALOG_FOLLOWUPS_FILE
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if raw.get("schema_version") != 1 or not isinstance(raw.get("events"), dict):
+            raise ValueError("expected schema_version 1 and an event mapping")
+        return raw["events"]
+    except (OSError, ValueError, AttributeError) as exc:
+        raise FlowError(f"cannot read catalog followups {path}: {exc}") from exc
 
 
 def read_receipts(receipts_path: Path) -> dict[tuple[str, str], dict[str, Any]]:
     paths = sorted(receipts_path.rglob("*.json")) if receipts_path.is_dir() else [receipts_path]
     receipts: dict[tuple[str, str], dict[str, Any]] = {}
     for path in paths:
+        if path == receipts_path / CATALOG_FOLLOWUPS_FILE:
+            continue
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -487,7 +698,9 @@ def _date_receipts(
     }
 
 
-def _action(site: str) -> str:
+def _action(site: str, day: date | None = None) -> str:
+    if day is not None and day >= CATALOG_START:
+        return "collect"
     if site in HELD_SITES:
         return "hold"
     if site in MONITOR_ONLY_SITES:
@@ -504,13 +717,9 @@ def _stage_failures(receipt: dict[str, Any]) -> list[dict[str, Any]]:
     failures: list[dict[str, Any]] = []
     stages = receipt["stages"]
     for name, stage in stages.items():
-        budget_only = (
-            name == "downloaded"
-            and stage["status"] == "partial"
-            and stage.get("error") is None
-            and stage.get("request_budget", {}).get("paused") is True
-        )
-        if stage["status"] in {"failed", "partial"} and not budget_only:
+        if stage["status"] in {"failed", "partial"} and not _stage_budget_pause(
+            receipt, name, stage
+        ):
             failures.append(
                 {
                     "stage": name,
@@ -541,20 +750,39 @@ def _stage_failures(receipt: dict[str, Any]) -> list[dict[str, Any]]:
     return failures
 
 
+def _catalog_budget_only(receipt: dict[str, Any]) -> bool:
+    runs = receipt.get("catalog_runs") or []
+    pending = (
+        [scope for scope in runs[-1]["scopes"] if scope.get("status") == "pending"] if runs else []
+    )
+    return (
+        bool(pending)
+        and all(str(scope.get("error")).startswith("RequestBudgetExceeded:") for scope in pending)
+        and not runs[-1].get("material_events_error")
+    )
+
+
+def _stage_budget_pause(receipt, name, stage):
+    if stage["status"] != "partial":
+        return False
+    if name == "catalog":
+        return _catalog_budget_only(receipt)
+    return (
+        name == "downloaded"
+        and stage.get("error") is None
+        and stage.get("request_budget", {}).get("paused") is True
+    )
+
+
 def _budget_pause_only(receipt: dict[str, Any]) -> bool:
     stages = receipt.get("stages") or {}
-    downloaded = stages.get("downloaded") or {}
-    budget = downloaded.get("request_budget") or {}
-    ai = (receipt.get("stages") or {}).get("ai_candidates") or {}
-    if not (
-        receipt.get("run_status") == "partial"
-        and downloaded.get("status") == "partial"
-        and downloaded.get("error") is None
-        and budget.get("paused") is True
+    ai = stages.get("ai_candidates") or {}
+    if receipt.get("run_status") != "partial" or not any(
+        _stage_budget_pause(receipt, name, stage) for name, stage in stages.items()
     ):
         return False
     for name, stage in stages.items():
-        if name == "downloaded":
+        if _stage_budget_pause(receipt, name, stage):
             continue
         if stage.get("status") not in {"succeeded", "unknown"}:
             return False
@@ -575,10 +803,21 @@ def _effective_status(receipt: dict[str, Any]) -> tuple[str, str | None]:
         )
     if receipt["run_status"] == "partial" or failures:
         return "partial", receipt.get("reason") or failures[0]["error"]
-    if receipt["site_id"] in MONITOR_ONLY_SITES:
+    if "monitor" in receipt["stages"]:
         monitor = receipt["stages"].get("monitor")
         if not monitor or monitor["status"] in {"pending", "unknown"}:
             return "partial", "structural monitor result is pending or unknown"
+    elif receipt.get("catalog_runs") and receipt["catalog_runs"][-1]["observation_only"]:
+        return "partial", "catalog was observed; collection stages were not run"
+    elif receipt.get("catalog_runs") and receipt["stages"]["catalog"]["status"] != "succeeded":
+        return "partial", "catalog observation or reporting remains pending"
+    elif receipt.get("catalog_runs") and not receipt["catalog_runs"][-1].get("catalog_rules"):
+        return "partial", "catalog rules were not recorded for the historical observation"
+    elif (
+        not receipt.get("catalog_runs")
+        and date.fromisoformat(receipt["date_local"]) >= CATALOG_START
+    ):
+        return "partial", "current catalog observation is unverified"
     else:
         for name in COUNT_STAGES:
             stage = receipt["stages"].get(name)
@@ -625,7 +864,7 @@ def _retry_candidate_sites(receipts: dict[tuple[str, str], dict[str, Any]], day:
     failed_sites = {case["site_id"] for case in active.values()}
     for site in failed_sites:
         receipt = latest.get(site)
-        if site in HELD_SITES or receipt is None:
+        if _action(site, day) == "hold" or receipt is None:
             continue
         ranked.append((receipt["date_local"], SITES.index(site)))
     sites = [SITES[index] for _, index in sorted(ranked)]
@@ -648,9 +887,9 @@ def make_plan(
     retries = retry_candidates[:MAX_EXTRA_RETRIES]
     items = []
     for site in baseline:
-        items.append({"site_id": site, "action": _action(site), "slot": "baseline"})
+        items.append({"site_id": site, "action": _action(site, day), "slot": "baseline"})
     for site in retries:
-        items.append({"site_id": site, "action": _action(site), "slot": "extra_retry"})
+        items.append({"site_id": site, "action": _action(site, day), "slot": "extra_retry"})
     local_at = datetime.combine(day, time(6, 0), require_time_zone())
     return {
         "schema_version": 2,
@@ -665,8 +904,10 @@ def make_plan(
         "extra_retry_sites": retries,
         "retry_candidates_deferred": retry_candidates[MAX_EXTRA_RETRIES:],
         "items": items,
-        "hold_sites": sorted(HELD_SITES.intersection(items_site for items_site in baseline)),
-        "monitor_only_sites": sorted(MONITOR_ONLY_SITES.intersection(baseline)),
+        "hold_sites": sorted(site for site in baseline if _action(site, day) == "hold"),
+        "monitor_only_sites": sorted(
+            site for site in baseline if _action(site, day) == "monitor_only"
+        ),
         "seven_day_baseline_coverage_claim": "Any consecutive seven local dates cover all 32 site IDs in the deterministic six-position rotation; this is scheduled coverage, not successful collection.",
         "executes_collection": False,
         "writes_hub_or_servers": False,
@@ -733,12 +974,7 @@ def _failure_fold(
                 )
             )
         for stage, value in receipt["stages"].items():
-            if (
-                stage == "downloaded"
-                and value["status"] == "partial"
-                and value.get("error") is None
-                and value.get("request_budget", {}).get("paused") is True
-            ):
+            if _stage_budget_pause(receipt, stage, value):
                 continue
             events.append(
                 (stage, value["status"], {"error": value["error"], "evidence": value["evidence"]})
@@ -900,8 +1136,8 @@ def _site_row(
     site: str, day: date, plan: dict[str, Any], actual: dict[str, dict[str, Any]]
 ) -> dict[str, Any]:
     planned_item = next((item for item in plan["items"] if item["site_id"] == site), None)
-    action = _action(site)
     receipt = actual.get(site)
+    action = "monitor_only" if (receipt and "monitor" in receipt["stages"]) else _action(site, day)
     if action == "hold":
         state, reason = "hold", "Istituto remains a held maintenance candidate"
     elif receipt is None:
@@ -932,6 +1168,11 @@ def _site_row(
     request_budget = (stages.get("downloaded") or {}).get("request_budget")
     if request_budget is not None:
         result["request_budget"] = request_budget
+    if receipt:
+        rounds = receipt.get("catalog_runs", [])
+        result["catalog_status"] = (
+            rounds[-1]["status"] if rounds and rounds[-1].get("catalog_rules") else "unknown"
+        )
     return result
 
 
@@ -991,9 +1232,10 @@ def _counter_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def _window_day(day: date, receipts: dict[tuple[str, str], dict[str, Any]]) -> dict[str, Any]:
     status = make_status(day, receipts)
     rows = status["rows"]
-    attempted = [site for site in SITES if site in _date_receipts(receipts, day)]
-    collection_attempted = [site for site in attempted if _action(site) == "collect"]
-    monitor_attempted = [site for site in attempted if _action(site) == "monitor_only"]
+    actual = _date_receipts(receipts, day)
+    attempted = [site for site in SITES if site in actual]
+    collection_attempted = [site for site in attempted if "monitor" not in actual[site]["stages"]]
+    monitor_attempted = [site for site in attempted if _monitor_receipt(actual[site]) is not None]
     planned = status["plan"]["baseline_sites"] + status["plan"]["extra_retry_sites"]
     return {
         "date_local": day.isoformat(),
@@ -1351,16 +1593,320 @@ def _normalize_runtime_output(raw: Any, day: date, source: Path) -> dict[str, An
     return {"elapsed_seconds": elapsed, "preview": preview, "runs": normalized}
 
 
+def _catalog_confirmation_facts(event):
+    material = event.get("material_id")
+    if not material or event.get("relationship_status") == "pending":
+        return {}
+    facts = {"material": material}
+    publication = event.get("original_publication") or {}
+    if publication.get("status") == "verified" and publication.get("value"):
+        facts["original_publication"] = (material, publication["value"])
+    for target, ack in (event.get("targets") or {}).items():
+        if ack.get("status") != "acknowledged" or ack.get("material_status") != "confirmed":
+            continue
+        receipt = (material, ack.get("receipt_id"))
+        facts[f"{target}.material"] = (*receipt, ack.get("first_seen"))
+        if ack.get("date_status") == "verified" and ack.get("verified_publication_date"):
+            facts[f"{target}.publication"] = (*receipt, ack["verified_publication_date"])
+        if ack.get("ready_pending") is False:
+            facts[f"{target}.ready"] = receipt
+    return facts
+
+
+def _catalog_target_timing(ack):
+    timing = ack.get("timing")
+    if (
+        ack.get("material_status") == "confirmed"
+        and ack.get("date_status") == "verified"
+        and ack.get("verified_publication_date")
+        and timing in {"new", "backfill"}
+    ):
+        return timing
+    return "other"
+
+
+def _catalog_week(
+    day: date,
+    receipts: dict[tuple[str, str], dict[str, Any]],
+    *,
+    utc_period: tuple[datetime, datetime] | None = None,
+    followups: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    start = day - timedelta(days=6)
+
+    def in_period(date_text, timestamp):
+        if utc_period:
+            return _aware_timestamp(timestamp) and (
+                utc_period[0] <= datetime.fromisoformat(timestamp) < utc_period[1]
+            )
+        return isinstance(date_text, str) and start <= date.fromisoformat(date_text) <= day
+
+    def followup_in_period(timestamp):
+        return _aware_timestamp(timestamp) and in_period(
+            datetime.fromisoformat(timestamp).astimezone(require_time_zone()).date().isoformat(),
+            timestamp,
+        )
+
+    def original_key(event, origin):
+        return (origin["run_id"], event["url"], event.get("raw_sha256"))
+
+    legacy_followups = {
+        original_key(event, event["origin"])
+        for event in (followups or {}).values()
+        if event.get("origin") and "confirmation_times" not in event
+    }
+    original_events = {}
+    original_lanes = {}
+    events_by_origin = {}
+
+    def record_event(event, origin, observed, *, followup=False, confirmed=False):
+        key = original_key(event, origin)
+        previous = events_by_origin.get(key) or {}
+        sources = {
+            json.dumps(source, sort_keys=True): source
+            for source in [*previous.get("sources", []), *event.get("sources", [])]
+        }
+        prior_targets = (
+            previous.get("targets", {})
+            if previous.get("version_id") == event.get("version_id")
+            and previous.get("material_id") == event.get("material_id")
+            else {}
+        )
+        origin_in_period = in_period(origin["date_local"], observed)
+        origin_event = event.get("origin_event") or event["event"]
+        report_event = origin_event
+        if not origin_in_period:
+            if confirmed:
+                report_event = "late_confirmation"
+            elif (
+                followup
+                and event.get("material_id")
+                and any(
+                    ack.get("status") not in {None, "unconfigured"}
+                    and (
+                        ack.get("material_status") != "confirmed"
+                        or ack.get("date_status") == "pending"
+                        or ack.get("ready_pending") is True
+                        or ack.get("readback_status") == "retry"
+                    )
+                    for ack in event.get("targets", {}).values()
+                )
+            ):
+                report_event = "confirmation_pending"
+            elif report_event == "intake":
+                report_event = "reused"
+        events_by_origin[key] = {
+            **event,
+            "event": origin_event,
+            "report_event": report_event,
+            "sources": list(sources.values()),
+            "targets": {**prior_targets, **event.get("targets", {})},
+            "run_id": origin["run_id"],
+            "site_id": origin["site_id"],
+            "date_local": origin["date_local"],
+            "origin_in_period": origin_in_period,
+        }
+
+    scopes = []
+    material_ledgers = {}
+    for (date_text, site_id), receipt in sorted(receipts.items()):
+        for run in receipt.get("catalog_runs", []):
+            run_in_period = in_period(date_text, run.get("observed_at"))
+            default = {"run_id": run["run_id"], "date_local": date_text, "site_id": site_id}
+            for event in run.get("material_events", []):
+                origin = event.get("origin") or default
+                key = original_key(event, origin)
+                if run["run_id"] == origin["run_id"]:
+                    if event.get("lane") in {"changed", "history"}:
+                        original_lanes.setdefault(key, event["lane"])
+                    if key in legacy_followups:
+                        original_events[key] = event
+                if run_in_period:
+                    record_event(event, origin, origin.get("observed_at") or run.get("observed_at"))
+            if not run_in_period:
+                continue
+            ledger_error = run.get("material_events_error")
+            if ledger_error:
+                error = re.match(r"material ledger pending readback: (\w+):", ledger_error)
+                ledger = {
+                    "status": "pending",
+                    "error_type": error[1] if error else "ReadbackError",
+                    "event_count": None,
+                }
+            elif "material_events" in run:
+                ledger = {"status": "complete", "event_count": len(run["material_events"])}
+            else:
+                ledger = {"status": "unknown", "event_count": None}
+            ledger["followup_count"] = 0
+            material_ledgers[run["run_id"]] = ledger
+            scopes.append(
+                {
+                    "site_id": site_id,
+                    "site_label": {lang: _site_label(site_id, lang) for lang in ("zh", "en")},
+                    "run_id": run["run_id"],
+                    "catalog_execution_id": run.get("catalog_execution_id"),
+                    "date_local": date_text,
+                    "observed_at": run.get("observed_at"),
+                    "status": run["status"],
+                    "changes": len(run["changes"]),
+                    "change_details": [
+                        {
+                            key: change[key]
+                            for key in (
+                                "change",
+                                "url",
+                                "title",
+                                "kind",
+                                "parent_url",
+                                "parent_sha256",
+                                "source_site",
+                                "version_hint",
+                                "candidate_state",
+                            )
+                            if key in change
+                        }
+                        for change in run["changes"]
+                    ],
+                    "scope_details": [
+                        {
+                            key: scope.get(key)
+                            for key in (
+                                "scope_id",
+                                "url",
+                                "status",
+                                "snapshot_id",
+                                "observation_owner",
+                                "observation_run_id",
+                                "observation_execution_id",
+                                "observation_at",
+                                "resume_url",
+                                "entry_count",
+                                "page_count",
+                            )
+                        }
+                        for scope in run.get("scopes", [])
+                    ],
+                    "history_remaining": run.get("history_remaining"),
+                    "catalog_rule_version": (run.get("catalog_rules") or {}).get("version"),
+                    "translation_reviews_pending": len(run.get("translation_reviews", [])),
+                    "observation_only": run["observation_only"],
+                    "material_ledger": ledger,
+                }
+            )
+    for event in (followups or {}).values():
+        origin = event.get("origin")
+        if not origin:
+            continue
+        date_text, observed = origin["date_local"], origin["observed_at"]
+        origin_in_period = in_period(date_text, observed)
+        retried = followup_in_period(event["followup_at"])
+        target_first_seen = any(
+            ack.get("status") == "acknowledged"
+            and ack.get("material_status") == "confirmed"
+            and in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
+            for ack in event["targets"].values()
+        )
+        if "confirmation_times" in event:
+            confirmed = any(
+                followup_in_period(stamp) for stamp in event["confirmation_times"].values()
+            )
+        else:
+            original = original_events.get(original_key(event, origin))
+            previous_facts = _catalog_confirmation_facts(original or {})
+            confirmed = target_first_seen or (
+                retried
+                and original is not None
+                and not any(
+                    ack.get("readback_status") == "retry" for ack in event["targets"].values()
+                )
+                and any(
+                    previous_facts.get(name) != value
+                    for name, value in _catalog_confirmation_facts(event).items()
+                )
+            )
+        if not (origin_in_period or retried or target_first_seen or confirmed):
+            continue
+        record_event(event, origin, observed, followup=True, confirmed=confirmed)
+        ledger = material_ledgers.get(origin["run_id"])
+        if ledger is not None:
+            ledger["followup_count"] += 1
+
+    events = [
+        {
+            **event,
+            "lane": original_lanes.get(key)
+            or (event.get("origin") or {}).get("lane")
+            or event.get("lane"),
+        }
+        for key, event in events_by_origin.items()
+    ]
+    material_ids = {
+        event["material_id"]
+        for event in events
+        if event["event"] == "intake" and event["origin_in_period"]
+    }
+    target_intake = {}
+    for target in ("china", "overseas"):
+        received = {}
+        for event in events:
+            ack = event.get("targets", {}).get(target) or {}
+            if (
+                ack.get("status") == "acknowledged"
+                and ack.get("material_status") == "confirmed"
+                and in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
+                and event.get("relationship_status") != "pending"
+                and event["material_id"] is not None
+            ):
+                key = event["material_id"]
+                timing = _catalog_target_timing(ack)
+                previous = received.get(key)
+                if previous is None or (previous["timing"] == "other" and timing != "other"):
+                    received[key] = {"timing": timing, "receipt_id": ack["receipt_id"]}
+        target_intake[target] = {
+            "material_ids": received,
+            "timing": dict(Counter(row["timing"] for row in received.values())),
+        }
+    return {
+        "rounds": scopes,
+        "material_events": events,
+        "new_material_ids": sorted(material_ids - {None}),
+        "identity_pending_versions": sorted(
+            {
+                event["version_id"]
+                for event in events
+                if event["event"] in {"identity_pending", "original_only"} and event["version_id"]
+            }
+        ),
+        "supplement_versions": sorted(
+            {
+                event["version_id"]
+                for event in events
+                if event["event"] == "supplement" and event["origin_in_period"]
+            }
+            - {None}
+        ),
+        "targets": target_intake,
+    }
+
+
+def _monitor_receipt(receipt: dict[str, Any]) -> dict[str, Any] | None:
+    return receipt if "monitor" in receipt["stages"] else receipt.get("legacy_monitor")
+
+
 def make_report(
     day: date,
     receipts: dict[tuple[str, str], dict[str, Any]],
     ledger: dict[str, dict[str, Any]] | None = None,
     runtime_output: dict[str, Any] | None = None,
+    *,
+    catalog_followups: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     ledger = ledger or {}
     status = make_status(day, receipts)
     actual = _date_receipts(receipts, day)
-    collection = [actual[site] for site in SITES if site in actual and _action(site) == "collect"]
+    collection = [
+        actual[site] for site in SITES if site in actual and "monitor" not in actual[site]["stages"]
+    ]
     runtime_runs = (runtime_output or {}).get("runs", [])
     runtime_attempt_sites = [row["site_id"] for row in runtime_runs if not row["preview"]]
     matched_runtime_sites = {
@@ -1412,10 +1958,12 @@ def make_report(
             "planned_sites": status["plan"]["baseline_sites"] + status["plan"]["extra_retry_sites"],
             "actual_receipt_sites": [site for site in SITES if site in actual],
             "actual_collection_receipt_sites": [
-                site for site in SITES if site in actual and _action(site) == "collect"
+                site for site in SITES if site in actual and "monitor" not in actual[site]["stages"]
             ],
             "actual_monitor_receipt_sites": [
-                site for site in SITES if site in actual and _action(site) == "monitor_only"
+                site
+                for site in SITES
+                if site in actual and _monitor_receipt(actual[site]) is not None
             ],
             "runtime_attempt_sites": runtime_attempt_sites if runtime_output is not None else None,
             "runtime_attempts_with_receipts": (
@@ -1439,20 +1987,25 @@ def make_report(
             "actual_collection_unique_count_7d": len(collection_actual_unique),
             "seven_day_scheduled_coverage_complete": len(planned_unique) == len(SITES),
             "seven_day_actual_coverage_complete": len(actual_unique)
-            == len(SITES) - len(HELD_SITES),
-            "actual_coverage_excludes_hold_sites": True,
+            == len(SITES) - (len(HELD_SITES) if day < CATALOG_START else 0),
+            "actual_coverage_excludes_hold_sites": day < CATALOG_START,
             "seven_day_actual_collection_coverage_complete": len(collection_actual_unique)
-            == len(SITES) - len(MONITOR_ONLY_SITES) - len(HELD_SITES),
+            == len(SITES) - (len(MONITOR_ONLY_SITES | HELD_SITES) if day < CATALOG_START else 0),
             "missing_receipt_is_not_source_failure": True,
             "budget_exceptions": status["budget_exceptions"],
         },
         "seven_day_window": window,
+        "catalog_week": _catalog_week(day, receipts, followups=catalog_followups),
         "monitoring_only": {
             "planned_sites": [
-                site for site in status["plan"]["baseline_sites"] if site in MONITOR_ONLY_SITES
+                site
+                for site in status["plan"]["baseline_sites"]
+                if _action(site, day) == "monitor_only"
             ],
             "actual_receipt_sites": [
-                site for site in SITES if site in actual and site in MONITOR_ONLY_SITES
+                site
+                for site in SITES
+                if site in actual and _monitor_receipt(actual[site]) is not None
             ],
             "planned_is_not_success": True,
         },
@@ -1473,7 +2026,9 @@ def make_report(
                 "receipt_id": r["receipt_id"],
                 "date_local": r["date_local"],
                 "site_id": r["site_id"],
-                "action": _action(r["site_id"]),
+                "action": (
+                    "monitor_only" if "monitor" in r["stages"] else _action(r["site_id"], day)
+                ),
                 "run_status": r["run_status"],
                 "effective_status": _effective_status(r)[0],
                 "attempt_count": r["attempt_count"],
@@ -1482,6 +2037,8 @@ def make_report(
                 "stages": r["stages"],
                 "failure_point": _failure_point(r),
                 **({"telemetry": r["telemetry"]} if "telemetry" in r else {}),
+                **({"catalog_runs": r["catalog_runs"]} if "catalog_runs" in r else {}),
+                **({"legacy_monitor": r["legacy_monitor"]} if "legacy_monitor" in r else {}),
                 **(
                     {
                         "pending_article_count": (
@@ -1637,7 +2194,11 @@ def _receipt_scope(report: dict[str, Any], language: str = "zh") -> str:
     collection_count = len(report["coverage"]["actual_collection_receipt_sites"])
     runtime = report.get("runtime_evidence")
     if runtime is not None and not runtime["preview"]:
-        collect_runs = [row for row in runtime["runs"] if _action(row["site_id"]) == "collect"]
+        collect_runs = [
+            row
+            for row in runtime["runs"]
+            if _action(row["site_id"], date.fromisoformat(report["date_local"])) == "collect"
+        ]
         run_sites = {row["site_id"] for row in collect_runs}
         matched_sites = set(report["coverage"].get("runtime_attempts_with_receipts") or [])
         matched_count = len(run_sites & matched_sites)
@@ -1785,7 +2346,7 @@ def _short_failure_reason(reason: Any, stage: str, language: str = "zh") -> str:
 
 
 def _monitor_result_text(receipt: dict[str, Any], language: str = "zh") -> str:
-    status = receipt["effective_status"]
+    status, _ = _effective_status(receipt)
     if status == "succeeded":
         return _text(language, "检查成功", "Check succeeded")
     monitor = receipt.get("stages", {}).get("monitor") or {}
@@ -1863,14 +2424,15 @@ def _executive_summary(report: dict[str, Any], language: str = "zh") -> list[str
         run_rows = [
             row
             for row in runtime["runs"]
-            if not row["preview"] and _action(row["site_id"]) == "collect"
+            if not row["preview"]
+            and _action(row["site_id"], date.fromisoformat(report["date_local"])) == "collect"
         ]
     run_sites = {row["site_id"] for row in run_rows}
     missing_sites = run_sites - matched_sites
     planned_not_run = {
         site
         for site in coverage.get("planned_sites_not_attempted") or []
-        if _action(site) == "collect"
+        if _action(site, date.fromisoformat(report["date_local"])) == "collect"
     }
     status_counts = Counter(row["effective_status"] for row in summary_receipts)
     useful = any(
@@ -2451,7 +3013,11 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
             f"Run manifest is a preview; collection and processing totals include {len(receipt_sites)} dated site receipts, and preview cannot establish actual run coverage",
         )
     else:
-        collection_runs = [row for row in runtime["runs"] if _action(row["site_id"]) == "collect"]
+        collection_runs = [
+            row
+            for row in runtime["runs"]
+            if _action(row["site_id"], date.fromisoformat(report["date_local"])) == "collect"
+        ]
         run_sites = {row["site_id"] for row in collection_runs}
         covered_count = len(run_sites & matched_runtime_sites)
         missing_count = len(run_sites - matched_runtime_sites)
@@ -2805,7 +3371,11 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
     if runtime is not None:
         for row in runtime["runs"]:
             site = row["site_id"]
-            if row["preview"] or site in matched_runtime_sites or _action(site) != "collect":
+            if (
+                row["preview"]
+                or site in matched_runtime_sites
+                or _action(site, date.fromisoformat(report["date_local"])) != "collect"
+            ):
                 continue
             reason = (
                 _short_failure_reason(row["error"], "run", language)
@@ -2866,19 +3436,222 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
             f"| {_site_label(site, language)} | {_escape_cell(values[0])} | {_escape_cell(values[1])} | "
             f"{_escape_cell(values[2])} | {_escape_cell(values[3])} |"
         )
+    catalog_rounds = [
+        run for receipt in report["receipts"] for run in receipt.get("catalog_runs", [])
+    ]
+    if catalog_rounds:
+        lines.extend(
+            ["", _text(language, "## 栏目变化和历史停点", "## Catalog changes and history")]
+        )
+        for run in catalog_rounds:
+            site = _site_label(run["site_id"], language)
+            stops = ", ".join(
+                row["resume_url"] for row in run["scopes"] if row["status"] == "pending"
+            )
+            backlog = run.get("history_remaining")
+            remaining = str(backlog) if backlog is not None else _text(language, "未知", "unknown")
+            description = _text(
+                language,
+                f"{len(run['changes'])} 项变化，历史剩余 {remaining}，运行号 `{run['run_id']}`",
+                f"{len(run['changes'])} changes, history remaining {remaining}, run `{run['run_id']}`",
+            )
+            lines.append(f"- {site} · {description}" + (f" · {stops}" if stops else ""))
+            for change in run["changes"]:
+                title = change.get("title") or change["url"]
+                parent = change.get("parent_url")
+                lines.append(f"  - {title} · {change['url']}" + (f" · {parent}" if parent else ""))
+    catalog_week = report["catalog_week"]
+    ledger_rounds = [
+        row
+        for row in catalog_week["rounds"]
+        if row["material_ledger"]["status"] == "pending"
+        or (
+            row["date_local"] == report["date_local"] and row["material_ledger"]["event_count"] == 0
+        )
+    ]
+    if catalog_week["material_events"] or ledger_rounds:
+        lines.extend(
+            ["", _text(language, "## 近七日栏目资料回执", "## Seven-day catalog material receipts")]
+        )
+        for row in ledger_rounds:
+            ledger = row["material_ledger"]
+            status_text = (
+                _text(
+                    language,
+                    "资料账读回失败，待对账",
+                    "Material ledger readback failed. Reconciliation pending.",
+                )
+                if ledger["status"] == "pending"
+                else _text(
+                    language, "已核对，本轮无资料事件", "No material events verified for this run"
+                )
+            )
+            count = ledger["followup_count"]
+            if count:
+                status_text += " · " + _text(
+                    language, f"已收到 {count} 项补账", f"Follow-up entries: {count}"
+                )
+            lines.append(
+                f"- {row['date_local']} · {_site_label(row['site_id'], language)} · {status_text} · `{row['run_id']}`"
+            )
+        labels = {
+            "download_only": ("已取得文件", "File retrieved"),
+            "original_only": ("已保存原件，正文待核", "Original saved, conversion pending"),
+            "identity_pending": ("资料身份待核", "Material identity pending"),
+            "intake": ("新资料", "New material"),
+            "history_intake": ("历史补录", "Historical backfill"),
+            "supplement": ("补件", "Supplement"),
+            "revision": ("原文修订", "Revision"),
+            "reused": ("已有资料", "Existing material"),
+            "late_confirmation": ("迟到确认", "Late confirmation"),
+            "confirmation_pending": ("补账待核", "Reconciliation pending"),
+        }
+        lanes = {
+            "changed": ("栏目变化", "Catalog change"),
+            "history": ("历史队列", "Historical queue"),
+        }
+        timings = {
+            "new": ("近期原发", "Recent publication"),
+            "backfill": ("历史原发", "Historical publication"),
+            "other": ("原发时效待核", "Publication timing pending"),
+        }
+        sites = {"china": ("国内", "China"), "overseas": ("海外", "Overseas")}
+        grouped = {}
+        for event in catalog_week["material_events"]:
+            key = (
+                ("material", event["material_id"])
+                if event.get("material_id")
+                else (
+                    "original",
+                    event["version_id"],
+                    event["url"],
+                    event.get("raw_sha256"),
+                )
+            )
+            grouped.setdefault(key, []).append(event)
+        for key, originals in grouped.items():
+            displays = [
+                (
+                    "history_intake"
+                    if event["report_event"] == "intake" and event.get("lane") == "history"
+                    else event["report_event"]
+                )
+                for event in originals
+            ]
+            kind = next(
+                (
+                    value
+                    for value in (
+                        "intake",
+                        "history_intake",
+                        "supplement",
+                        "revision",
+                        "late_confirmation",
+                        "confirmation_pending",
+                    )
+                    if value in displays
+                ),
+                displays[0],
+            )
+            label = _text(language, *labels[kind])
+            material = _text(language, "资料", "Material")
+            lines.append(
+                f"- {label} · {material} {key[1]}" if key[0] == "material" else f"- {label}"
+            )
+            for event, display in zip(originals, displays, strict=True):
+                role = {
+                    "introduction": _text(language, "介绍页", "Introduction"),
+                    "body": _text(language, "正文原件", "Original report"),
+                }.get(event.get("relation_role"), _text(language, "原件", "Original"))
+                if (
+                    display
+                    in {
+                        "intake",
+                        "history_intake",
+                        "supplement",
+                        "revision",
+                        "late_confirmation",
+                        "confirmation_pending",
+                    }
+                    and display != kind
+                ):
+                    role = _text(language, *labels[display])
+                lane = lanes.get(event.get("lane"))
+                source = " · " + _text(language, *lane) if lane else ""
+                lines.append(f"  - {role}{source} · {event['url']} · `{event['run_id']}`")
+                for proof in event.get("sources", []):
+                    if not proof.get("parent_url"):
+                        continue
+                    label = (
+                        _text(language, "早期发现", "Earlier discovery")
+                        if proof.get("evidence_kind") == "prior_discovery"
+                        else _text(language, "已核实版本来源", "Verified version source")
+                    )
+                    details = [label, proof["parent_url"]]
+                    details.extend(
+                        f"`{proof[field]}`"
+                        for field in ("run_id", "parent_sha256")
+                        if proof.get(field)
+                    )
+                    lines.append("    - " + " · ".join(details))
+                for target, ack in event.get("targets", {}).items():
+                    if ack.get("status") == "unconfigured":
+                        continue
+                    confirmed = ack.get("material_status") == "confirmed"
+                    state = (
+                        _text(language, "已验证资料", "material confirmed")
+                        if confirmed
+                        else _text(language, "待确认", "pending")
+                    )
+                    seen = ack.get("first_seen_local_date")
+                    published = ack.get("verified_publication_date")
+                    ready = (
+                        _text(language, "可搜索待确认", "searchability pending")
+                        if ack.get("ready_pending") is True
+                        else (
+                            _text(language, "可搜索已确认", "searchability confirmed")
+                            if ack.get("ready_pending") is False
+                            else ""
+                        )
+                    )
+                    dates = [
+                        _text(language, f"本站首见 {seen}", f"First seen {seen}") if seen else None,
+                        (
+                            _text(language, f"原发 {published}", f"Published {published}")
+                            if published
+                            else None
+                        ),
+                    ]
+                    retry = (
+                        _text(language, "目标读回待重试", "Target readback pending retry")
+                        if ack.get("readback_status") == "retry"
+                        else None
+                    )
+                    timing = (
+                        _text(language, *timings[_catalog_target_timing(ack)])
+                        if ack.get("status") == "acknowledged"
+                        else None
+                    )
+                    details = [
+                        state,
+                        *filter(None, (*dates, timing, ready, retry, ack.get("receipt_id"))),
+                    ]
+                    target_label = _text(language, *sites.get(target, (target, target)))
+                    lines.append(f"    - {target_label} · " + " · ".join(details))
     appendix = []
     monitor_sites = set(report["monitoring_only"]["planned_sites"])
     monitor_sites.update(report["monitoring_only"]["actual_receipt_sites"])
     monitor_rows = {
         row["site_id"]: row
         for row in (runtime["runs"] if runtime is not None else [])
-        if _action(row["site_id"]) == "monitor_only"
+        if _action(row["site_id"], date.fromisoformat(report["date_local"])) == "monitor_only"
     }
     monitor_sites.update(monitor_rows)
     if monitor_sites:
         monitor_results = []
         for site in sorted(monitor_sites, key=SITES.index):
-            receipt = receipt_by_site.get(site)
+            saved_receipt = receipt_by_site.get(site)
+            receipt = _monitor_receipt(saved_receipt) if saved_receipt else None
             run_row = monitor_rows.get(site)
             planned = site in report["monitoring_only"]["planned_sites"]
             if runtime is not None and runtime["preview"]:
@@ -2979,7 +3752,7 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
         not_run = [
             site
             for site in coverage.get("planned_sites_not_attempted", [])
-            if _action(site) == "collect"
+            if _action(site, date.fromisoformat(report["date_local"])) == "collect"
         ]
         if not_run:
             appendix.append(
@@ -3192,7 +3965,13 @@ def main(argv: list[str] | None = None) -> int:
                 runtime_output = _normalize_runtime_output(
                     raw_runtime_output, day, args.runtime_output
                 )
-            output = make_report(day, receipts, _load_ledger(args.case_ledger), runtime_output)
+            output = make_report(
+                day,
+                receipts,
+                _load_ledger(args.case_ledger),
+                runtime_output,
+                catalog_followups=read_catalog_followups(args.receipts),
+            )
     except FlowError as exc:
         parser.error(str(exc))
     if args.command == "report" and args.format == "markdown" and not args.json:
