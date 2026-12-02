@@ -56,6 +56,7 @@ interface FileData {
   content_type: string;
   bytes: number;
   local_path?: string;
+  has_local_original?: boolean;
   crawl_time?: string;
   last_seen?: string;
   category?: string;
@@ -927,7 +928,7 @@ export default function FileDetail() {
   const canCatalog = canCatalogWrite && !isDeleted && !anyTaskRunning && !editing && !mdEditMode;
   const canExplain = hasMarkdown && !isDeleted && !mdEditMode;
   const canDownload = hasLocalFile && canDownloadFile;
-  const canPreview = hasLocalFile;
+  const canPreview = !isDeleted && (file.has_local_original ?? hasLocalFile);
   const canDelete = canDeleteFile && !isDeleted && !anyTaskRunning;
   const canModifyChunk = canRunTasks && hasMarkdown && !isDeleted && !anyTaskRunning && !editing && !mdEditMode;
   const canSwitchMdEdit = canMarkdownWrite && !editing && !anyTaskRunning;

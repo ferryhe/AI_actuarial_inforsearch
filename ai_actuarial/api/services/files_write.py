@@ -31,8 +31,8 @@ class FileWriteError(Exception):
         self.status_code = status_code
 
 
-_PREVIEW_FILE_TYPES = {
-    ".pdf": ("application/pdf", b"%PDF-"),
+_PDF_MEDIA_TYPE = "application/pdf"
+_PREVIEW_IMAGE_TYPES = {
     ".png": ("image/png", b"\x89PNG\r\n\x1a\n"),
     ".jpg": ("image/jpeg", b"\xff\xd8\xff"),
     ".jpeg": ("image/jpeg", b"\xff\xd8\xff"),
@@ -203,6 +203,16 @@ def get_downloadable_file(*, db_path: str, url: str) -> tuple[Path, str]:
     return _get_local_file(db_path=db_path, url=url)
 
 
+def has_local_original(file_record: Mapping[str, Any]) -> bool:
+    """Report local original availability without revealing its storage path."""
+    try:
+        path, _ = _resolve_local_file_record(file_record)
+        with path.open("rb"):
+            return True
+    except (FileWriteError, OSError):
+        return False
+
+
 def get_previewable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
     """Return a locally stored PDF or image for inline-only browser preview."""
     path, filename = _get_local_file(db_path=db_path, url=url)
@@ -212,15 +222,16 @@ def get_previewable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
 
 def _inline_preview_type(path: Path, filename: str) -> tuple[str, str]:
     suffix = Path(filename).suffix.casefold()
-    # Publisher handlers can store a PDF under the request's basename.
-    pdf_handler = suffix in {"", ".ashx"}
-    file_type = _PREVIEW_FILE_TYPES.get(".pdf" if pdf_handler else suffix)
+    with path.open("rb") as stream:
+        header = stream.read(12)
+    if header.startswith(b"%PDF-"):
+        return (filename if suffix == ".pdf" else f"{filename}.pdf"), _PDF_MEDIA_TYPE
+
+    file_type = _PREVIEW_IMAGE_TYPES.get(suffix)
     if file_type is None:
         raise FileWriteError("File type is not supported for inline preview", status_code=415)
 
     media_type, signature = file_type
-    with path.open("rb") as stream:
-        header = stream.read(12)
     if signature is None:
         valid_content = header[:4] == b"RIFF" and header[8:12] == b"WEBP"
     elif isinstance(signature, tuple):
@@ -229,8 +240,6 @@ def _inline_preview_type(path: Path, filename: str) -> tuple[str, str]:
         valid_content = header.startswith(signature)
     if not valid_content:
         raise FileWriteError("File type is not supported for inline preview", status_code=415)
-    if pdf_handler:
-        filename += ".pdf"
     return filename, media_type
 
 
@@ -588,7 +597,7 @@ def get_rag_file_preview(
         except (FileWriteError, OSError):
             pass  # Keep Markdown, chunks and recorded metadata when an original cannot be previewed.
         else:
-            if media_type == "application/pdf":
+            if media_type == _PDF_MEDIA_TYPE:
                 projected_file_info["content_type"] = media_type
         if not include_sensitive:
             for field in SENSITIVE_FILE_FIELDS:

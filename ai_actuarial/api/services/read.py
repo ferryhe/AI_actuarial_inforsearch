@@ -60,6 +60,7 @@ SENSITIVE_FILE_FIELDS: tuple[str, ...] = (
 FILE_LIST_FIELDS: tuple[str, ...] = PUBLIC_FILE_LIST_FIELDS + SENSITIVE_FILE_FIELDS
 
 PUBLIC_FILE_DETAIL_FIELDS: tuple[str, ...] = PUBLIC_FILE_LIST_FIELDS + (
+    "has_local_original",
     "catalog_status",
     "catalog_version",
     "catalog_processed_at",
@@ -408,8 +409,10 @@ def get_file_detail(
         else:
             file_data = storage.get_file_with_catalog(url)
         if file_data:
+            from ai_actuarial.api.services.files_write import has_local_original
             from ai_actuarial.report_material_site import site_material_links
 
+            file_data["has_local_original"] = has_local_original(file_data)
             links = site_material_links(
                 storage, file_data, allow_material_markdown=allow_material_markdown
             )

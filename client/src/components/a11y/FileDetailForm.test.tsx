@@ -33,6 +33,27 @@ it("uses a visible Markdown editor label", async () => {
   expect(markdown.labels?.[0]).not.toHaveClass("sr-only");
 });
 
+it.each([
+  { available: true, localPath: undefined },
+  { available: false, localPath: undefined },
+  { available: false, localPath: "/tmp/missing-original.pdf" },
+])("uses public original availability for the preview action ($available, $localPath)", async ({ available, localPath }) => {
+  apiGet.mockImplementation(async (url: string) => url.includes("/detail")
+    ? { file: { url: "file-smoke", title: "Smoke file", original_filename: "report.pdf", content_type: "application/pdf", has_local_original: available, local_path: localPath } }
+    : { tasks: [], chunk_sets: [] });
+  render(<FileDetail />);
+  const preview = await screen.findByTestId("button-preview");
+  expect(screen.getByTestId("button-download")).toBeDisabled();
+  if (available) {
+    expect(preview).toBeEnabled();
+    await userEvent.click(preview);
+    expect(window.location.pathname).toBe("/file-preview");
+    expect(new URLSearchParams(window.location.search).get("file_url")).toBe("file-smoke");
+  } else {
+    expect(preview).toBeDisabled();
+  }
+});
+
 it("shows only the current locale's interpretation above Markdown", async () => {
   localStorage.setItem("lang", "zh");
   const originalUrl = "https://www.institutdesactuaires.com/global/gene/link.php?doc_id=17510&fg=1";
