@@ -296,18 +296,10 @@ def weekly_intake(
     if not isinstance(reviewed_dates, dict):
         reviewed_dates = {}
     prior = {}
-    if (
-        use_versioned_dates
-        and not isinstance(frozen, dict)
-        and storage._conn.table_exists("weekly_legacy_member_dates")
-    ):
-        prior = {
-            url: (timing, value)
-            for url, timing, value in storage._conn.execute(
-                "SELECT file_url, timing, published_time FROM weekly_legacy_member_dates WHERE snapshot_id = ?",
-                (snapshot["id"],),
-            ).fetchall()
-        }
+    if use_versioned_dates and not isinstance(frozen, dict):
+        read_legacy_dates = getattr(storage, "get_legacy_weekly_dates", None)
+        if read_legacy_dates is not None:
+            prior = read_legacy_dates(snapshot["id"])
     offset = 0
     while offset < snapshot["file_count"]:
         rows, _ = storage.list_weekly_snapshot_files(

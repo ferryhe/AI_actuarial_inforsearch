@@ -174,7 +174,7 @@ def test_app_correction_serializes_with_import_after_old_source_key_read(storage
 
     def paused_import_execute(statement, parameters=None):
         cursor = original_execute(statement, parameters)
-        if statement == "SELECT sha256, source_key FROM files WHERE url = ?":
+        if statement == "SELECT sha256, source_key, published_time FROM files WHERE url = ?":
             row = cursor.fetchone()
             outcomes["import_old_key"] = row[1]
             old_key_read.set()
@@ -362,7 +362,7 @@ def test_inflight_auto_cache_write_cannot_hide_committed_alias_revision(storage,
 
     def pause(statement, parameters=None):
         cursor = original(statement, parameters)
-        if statement == "SELECT sha256, source_key FROM files WHERE url = ?":
+        if statement == "SELECT sha256, source_key, published_time FROM files WHERE url = ?":
             row = cursor.fetchone()
             assert row[1] == "pending"
             observed.set()

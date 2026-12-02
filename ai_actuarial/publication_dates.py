@@ -40,6 +40,7 @@ _PROPERTIES = {
     "article:published_time": "publication",
     "article:modified_time": "revision",
 }
+_DATE_ELEMENT_ATTRIBUTES = {"time": "datetime", "data": "value"}
 _CITATION_DATES = {"citation_publication_date", "citation_date"}
 _CITATION_URLS = {
     "citation_abstract_html_url",
@@ -63,13 +64,18 @@ _PREVIOUS_WORK = re.compile(
 )
 _ACTIVITY_TYPE = r"(?:conference|convention|activity|event|meeting|webinar|seminar|workshop|symposium|forum|presentation)"
 _ACTIVITY_DATES = re.compile(
-    rf"^(?:(?:annual\s+)?{_ACTIVITY_TYPE}\s+(?:dates?|time|period)|"
-    rf"dates?\s+of\s+(?:the\s+)?{_ACTIVITY_TYPE}|(?:会议|大会|活动)(?:日期|时间))(?=\s*[:：]|\s*$)",
+    rf"^(?:{_ACTIVITY_TYPE}\s*[:：]|(?:(?:annual\s+)?{_ACTIVITY_TYPE}\s+(?:dates?|time|period)|"
+    rf"dates?\s+of\s+(?:the\s+)?{_ACTIVITY_TYPE}|(?:会议|大会|活动)(?:日期|时间))(?=\s*[:：]|\s*$))",
     re.I,
 )
+_ACTIVITY_PROPERTY_CONFLICT = "activity_label_conflicts_with_date_property"
+_MACHINE_SUBJECT_UNCONFIRMED = "machine_date_subject_unconfirmed"
+_UNCONFIRMED_DATE_CLAIMS = {_ACTIVITY_PROPERTY_CONFLICT, _MACHINE_SUBJECT_UNCONFIRMED}
 _ACTIVITY_PRESENTATION = re.compile(
-    rf"^(?:(?:this\s+)?(?:paper|report|study|work)\s+(?:(?:was|is)\s+)?)?"
-    rf"(?:previously\s+)?(?:presented|delivered|given)\s+(?:at|during|to)\b.*\b{_ACTIVITY_TYPE}\b",
+    rf"^(?:(?:this\s+)?(?:paper|report|study|work)\s+(?:(?:was|is|will\s+be)\s+)?)?"
+    rf"(?:(?:forthcoming|upcoming)\s+presentation|"
+    rf"(?:previously\s+|(?:scheduled\s+)?to\s+be\s+)?(?:presented|delivered|given))"
+    rf"\s+(?:at|during|to)\b.*\b{_ACTIVITY_TYPE}\b",
     re.I,
 )
 _REPORT_DOWNLOAD = re.compile(
@@ -135,20 +141,22 @@ def _fact(semantic, value, excerpt, location, scope="original"):
     return None
 
 
-def _labelled(text, location, *, html=False, machine_date=None):
+def _label_semantic(label):
+    if "version" in label:
+        return "document_version"
+    if re.search(r"updated|modified|revis|修订", label):
+        return "revision"
+    return "publication"
+
+
+def _labelled(text, location, *, html=False, adjacent_date=None):
     match = _LABEL.fullmatch(text)
     if not match:
         return None
     label = match["label"].lower()
-    if "version" in label:
-        semantic = "document_version"
-    elif re.search(r"updated|modified|revis|修订", label):
-        semantic = "revision"
-    else:
-        semantic = "publication"
-    return _fact(
-        semantic,
-        machine_date if machine_date is not None else match["date"],
+    return _visible_date_fact(
+        _label_semantic(label),
+        adjacent_date if adjacent_date is not None else match["date"],
         text,
         location,
         "report" if html and "report " in label else "original",
@@ -200,12 +208,95 @@ def markdown_quote_dates_report(quote, value):
     return bool(fact and fact["scope"] == "report" and fact["value"] == value)
 
 
-def _time_facts(semantic, displayed_text, raw_datetime, path, *, normalized_datetime=None):
-    displayed = _fact(semantic, displayed_text, displayed_text, path)
-    machine = _fact(
-        semantic, normalized_datetime or raw_datetime, raw_datetime, path + "/@datetime"
+def _numeric_date(text, month_first):
+    text = _text(text).rstrip(".")
+    if re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", text):
+        return normalize_date(text.replace(".", "-")), False
+    match = re.fullmatch(r"(\d{1,2})([./-])(\d{1,2})\2(\d{4})", text)
+    if not match:
+        return None, False
+    first, separator, second, year = match.groups()
+    pairs = [(first, second)]
+    if not (month_first and separator == "-"):
+        pairs.append((second, first))
+    candidates = {
+        value
+        for month, day in pairs
+        if (value := normalize_date(f"{year}-{int(month):02}-{int(day):02}"))
+    }
+    return (next(iter(candidates)), False) if len(candidates) == 1 else (None, bool(candidates))
+
+
+def _visible_date_fact(semantic, value, excerpt, location, scope="original", *, month_first=False):
+    normalized, ambiguous = _numeric_date(value, month_first)
+    if not ambiguous:
+        return _fact(semantic, normalized or value, excerpt, location, scope)
+    return {
+        "semantic": semantic,
+        "scope": scope,
+        "value": None,
+        "precision": "day",
+        "excerpt": excerpt,
+        "location": location,
+        "review_reason": "visible_date_ambiguous",
+    }
+
+
+def _date_element_facts(
+    property_semantic,
+    displayed_text,
+    raw_value,
+    path,
+    *,
+    machine_attribute,
+    label=None,
+    month_first=False,
+    declared_subject=False,
+):
+    displayed_date, location, scope = displayed_text, path, "original"
+    visible_semantic = property_semantic or "publication"
+    if label:
+        match, displayed_text, location = label
+        name = match["label"].lower()
+        displayed_date, visible_semantic = match["date"], _label_semantic(name)
+        if "report " in name:
+            scope = "report"
+    machine_semantic = property_semantic or visible_semantic
+    machine_scope = "original" if property_semantic else scope
+    displayed = _visible_date_fact(
+        visible_semantic, displayed_date, displayed_text, location, scope, month_first=month_first
     )
-    if displayed and machine and displayed["value"] != machine["value"]:
+    attribute = f"{path}/@{machine_attribute}"
+    label_matches_machine = label and (visible_semantic, scope) == (machine_semantic, machine_scope)
+    machine_date = (
+        _numeric_date(raw_value, True)[0]
+        if month_first and raw_value and "-" in raw_value
+        else None
+    )
+    machine = _fact(
+        machine_semantic,
+        machine_date or raw_value,
+        displayed_text if label_matches_machine else raw_value,
+        location if label_matches_machine else attribute,
+        machine_scope,
+    )
+    if machine:
+        if label_matches_machine:
+            machine.update(value_location=attribute, value_excerpt=raw_value)
+        if scope == "report" and (
+            (property_semantic and not declared_subject)
+            or (not property_semantic and not displayed)
+        ):
+            machine["review_reason"] = _MACHINE_SUBJECT_UNCONFIRMED
+    if (
+        displayed
+        and machine
+        and (
+            scope != machine_scope
+            or visible_semantic != machine_semantic
+            or displayed["value"] != machine["value"]
+        )
+    ):
         return [displayed, machine]
     return [machine or displayed]
 
@@ -283,31 +374,40 @@ def _report_subject(identifiers, page, fallback):
 
 
 def _retain_self_report_claims(evidence, claims, *, possible_body):
-    page = [fact for fact in evidence if fact["scope"] == "original"]
+    page = [
+        fact
+        for fact in evidence
+        if fact["scope"] == "original" and fact.get("review_reason") not in _UNCONFIRMED_DATE_CLAIMS
+    ]
     for subject, facts in claims.items():
         separate_evidence = page + [
-            fact for other, asserted in claims.items() if other != subject for fact in asserted
+            fact
+            for other, asserted in claims.items()
+            if other != subject
+            for fact in asserted
+            if fact.get("review_reason") not in _UNCONFIRMED_DATE_CLAIMS
         ]
-        disagreement = any(
-            fact["semantic"] == seen["semantic"]
-            and not (
-                fact["value"].startswith(seen["value"]) or seen["value"].startswith(fact["value"])
+        for fact in facts:
+            semantic, value = fact["semantic"], fact["value"]
+            disagreement = value is not None and any(
+                semantic == seen["semantic"]
+                and seen["value"] is not None
+                and not (value.startswith(seen["value"]) or seen["value"].startswith(value))
+                for seen in separate_evidence
             )
-            for fact in facts
-            for seen in separate_evidence
-        )
-        page_confirmation = any(
-            fact["semantic"] == seen["semantic"] and fact["value"] == seen["value"]
-            for fact in facts
-            for seen in page
-        )
-        if disagreement or (possible_body and not page_confirmation):
-            evidence.extend(
-                {**fact, "scope": "report", "report_subject": subject, "subject_unconfirmed": True}
-                for fact in facts
+            page_confirmation = (
+                value is not None
+                and fact.get("review_reason") not in _UNCONFIRMED_DATE_CLAIMS
+                and any(semantic == seen["semantic"] and value == seen["value"] for seen in page)
             )
-        else:
-            evidence.extend(facts)
+            if disagreement or (possible_body and not page_confirmation):
+                fact = {
+                    **fact,
+                    "scope": "report",
+                    "report_subject": subject,
+                    "subject_unconfirmed": True,
+                }
+            evidence.append(fact)
 
 
 def _jsonld_types(item, headline, language):
@@ -395,7 +495,7 @@ def _byline_nodes(region, heading):
     seen_heading = False
     headings = ("h1", "h2", "h3", "h4", "h5", "h6")
     for node in region.iterdescendants(
-        *headings, "p", "div", "span", "time", "meta", "header", "small"
+        *headings, "p", "div", "span", *_DATE_ELEMENT_ATTRIBUTES, "meta", "header", "small"
     ):
         if node is heading:
             seen_heading = True
@@ -405,12 +505,74 @@ def _byline_nodes(region, heading):
             yield node
 
 
-def _adjacent_time_label(node, text):
-    previous = node.getprevious()
-    prefix = (node.getparent().text if previous is None else previous.tail) or ""
-    if previous is not None and previous.tag in {"span", "label", "strong", "b", "em"}:
-        prefix = previous.text_content() + prefix
-    return _text(re.split(r"[·•|;]", prefix)[-1] + " " + text)
+def _plain_date_inline(node):
+    return (
+        node.tag in {"span", "label", "strong", "b", "em", "i", "small"}
+        and node.get("role") in {None, "none", "presentation"}
+        and node.get("aria-hidden") != "true"
+        and not {
+            "aria-label",
+            "aria-labelledby",
+            "hidden",
+            "for",
+            "itemprop",
+            "itemscope",
+            "itemtype",
+            "itemid",
+            "property",
+            "typeof",
+            "about",
+            "resource",
+            "datetime",
+        }.intersection(node.attrib)
+    )
+
+
+def _adjacent_date_label(node, text, tree):
+    current = node
+    while (parent := current.getparent()) is not None:
+        previous = current.getprevious()
+        prefix = (parent.text if previous is None else previous.tail) or ""
+        if previous is None and not _text(prefix) and _plain_date_inline(parent):
+            current = parent
+            continue
+        fragment = _text(re.split(r"[·•|;]", prefix)[-1])
+        standalone = None
+        if fragment:
+            location = (
+                f"{tree.getpath(parent)}/text()[1]"
+                if previous is None
+                else f"{tree.getpath(previous)}/following-sibling::text()[1]"
+            )
+            standalone = (location, fragment)
+        if previous is not None and all(_plain_date_inline(child) for child in previous.iter()):
+            previous_text = previous.text_content()
+            if not prefix.strip():
+                standalone = (tree.getpath(previous), _text(previous_text))
+            prefix = previous_text + prefix
+        return parent, _text(re.split(r"[·•|;]", prefix)[-1] + " " + text), standalone
+    return node, text, None
+
+
+def _date_property_attribute(node):
+    if node.tag == "data":
+        return "value" if node.get("value") else None
+    return next((name for name in ("datetime", "content") if node.get(name)), None)
+
+
+def _activity_property_fact(node, semantic, label_node, label, standalone=None):
+    tree = node.getroottree()
+    attribute = _date_property_attribute(node)
+    value = node.get(attribute) if attribute else _text(node.text_content())
+    fact = _fact(semantic, value, label, tree.getpath(label_node))
+    if fact:
+        fact["review_reason"] = _ACTIVITY_PROPERTY_CONFLICT
+        if standalone:
+            label_location, label_text = standalone
+            fact.update(label_excerpt=label_text, label_location=label_location)
+        if attribute:
+            fact.update(value_excerpt=value, value_location=f"{tree.getpath(node)}/@{attribute}")
+    return fact
 
 
 def _microdata_types(scope):
@@ -465,11 +627,14 @@ def _microdata_scope(scope, heading, headline, language, page, base, page_fragme
         separate=not on_heading
         or any("WebPage" in _microdata_types(parent) for parent in scope.iterancestors()),
     )
-    if context:
-        context["report_subject"] = _report_subject(
-            ids, page, context.get("described_url") or scope.getroottree().getpath(scope)
-        )
-    return context
+    if context is None:
+        return None
+    if "Report" not in kinds:
+        return {"declared_date_subject": True} if kinds and subjects else context
+    subject = _report_subject(
+        ids, page, context.get("described_url") or scope.getroottree().getpath(scope)
+    )
+    return {**context, "report_subject": subject} if context else {"self_report_subject": subject}
 
 
 def _meta_field(node):
@@ -593,8 +758,21 @@ def _html_evidence(raw, url, title):
     self_report_claims = {}
 
     def add(fact, context):
-        if fact:
-            evidence.append({**fact, **context})
+        if not fact:
+            return
+        if subject := context.get("self_report_subject"):
+            if fact["scope"] == "original":
+                claims = self_report_claims.setdefault(subject, [])
+                if fact not in claims:
+                    claims.append(fact)
+                return
+            context = {}
+        owned = {
+            **fact,
+            **{key: value for key, value in context.items() if key != "declared_date_subject"},
+        }
+        if owned not in evidence:
+            evidence.append(owned)
 
     identified = page_declared
     for item, path, kinds, ids, subjects, pages, nested in entries:
@@ -619,15 +797,12 @@ def _html_evidence(raw, url, title):
                 context["subject_unconfirmed"] = True
         elif subjects:
             identified = True
+            if "Report" in kinds:
+                context = {"self_report_subject": _report_subject(ids, page_identity, path)}
         for prop in ("datePublished", "dateModified"):
             text = item.get(prop)
             if isinstance(text, str):
-                fact = _fact(_PROPERTIES[prop], text, text, f"{path}.{prop}")
-                if fact and not context and "Report" in kinds:
-                    subject = _report_subject(ids, page_identity, path)
-                    self_report_claims.setdefault(subject, []).append(fact)
-                else:
-                    add(fact, context)
+                add(_fact(_PROPERTIES[prop], text, text, f"{path}.{prop}"), context)
     if not identified:
         return language, [], "original_title_or_url_unconfirmed"
     citation_titles = {_title(name) for name in metadata.get("citation_title", ())}
@@ -657,11 +832,14 @@ def _html_evidence(raw, url, title):
         for node in nodes:
             lineage = (node, *node.iterancestors())
             context = lineage_scope(lineage)
+            prop = node.get("itemprop")
+            if context and context.get("self_report_subject") and prop not in _PROPERTIES:
+                context = {}
             if (
                 context is None
                 or _inside_navigation(node)
                 or any(
-                    parent.tag in {"blockquote", "cite", "figure"}
+                    parent.tag in {"blockquote", "cite", "figure", "q"}
                     or (parent.tag == "article" and parent not in main_articles and not context)
                     or "hidden" in parent.attrib
                     or parent.get("aria-hidden") == "true"
@@ -670,7 +848,6 @@ def _html_evidence(raw, url, title):
             ):
                 continue
             path = tree.getpath(node)
-            prop = node.get("itemprop")
             text = _text(node.text_content())
             byline = next(
                 (
@@ -680,78 +857,87 @@ def _html_evidence(raw, url, title):
                 ),
                 None,
             )
-            if node.tag == "time" and (value := node.get("datetime")):
-                label_node = node
-                label = text
-                if not _LABEL.fullmatch(label):
-                    adjacent = _adjacent_time_label(node, text)
-                    if _LABEL.fullmatch(adjacent):
-                        label_node, label = node.getparent(), adjacent
-                if (
-                    not _LABEL.fullmatch(label)
-                    and byline is not None
-                    and byline is not node
-                    and len(byline.xpath(".//time")) == 1
-                    and not byline.xpath(".//*[@itemscope]")
-                ):
-                    label_node = byline
-                    label = _text(label_node.text_content())
-                if _LABEL.fullmatch(label):
-                    location = tree.getpath(label_node)
-                    displayed = _labelled(label, location, html=True)
-                    machine = _labelled(label, location, html=True, machine_date=value)
-                    if displayed and (not machine or displayed["value"] != machine["value"]):
-                        add(displayed, context)
-                    if machine:
+            property_semantic = _PROPERTIES.get(prop)
+            publication_slot = byline is node and _PUBLICATION_SLOT.search(node.get("class", ""))
+            machine_attribute = _DATE_ELEMENT_ATTRIBUTES.get(node.tag)
+            if machine_attribute or property_semantic or publication_slot:
+                adjacent_node, adjacent, standalone = _adjacent_date_label(node, text, tree)
+                activity_node, activity_label = (
+                    (node, text) if _ACTIVITY_DATES.match(text) else (adjacent_node, adjacent)
+                )
+                activity_prefix = None
+                if standalone and activity_node is adjacent_node:
+                    prefix = standalone[1]
+                    if _ACTIVITY_DATES.fullmatch(prefix) or _ACTIVITY_DATES.fullmatch(
+                        prefix.rstrip(":：").rstrip()
+                    ):
+                        activity_prefix = standalone
+                        activity_label = _text(f"{prefix} {text}")
+                if activity_prefix or _ACTIVITY_DATES.match(activity_label):
+                    if property_semantic:
                         add(
-                            {
-                                **machine,
-                                "value_location": path + "/@datetime",
-                                "value_excerpt": value,
-                            },
+                            _activity_property_fact(
+                                node,
+                                property_semantic,
+                                activity_node,
+                                activity_label,
+                                activity_prefix,
+                            ),
                             context,
                         )
                     continue
-            if prop in _PROPERTIES:
-                if node.tag == "time" and node.get("datetime"):
-                    for fact in _time_facts(_PROPERTIES[prop], text, node.get("datetime"), path):
+            if machine_attribute:
+                marker = (
+                    f'{byline.get("class", "")} {byline.get("id", "")}'
+                    if byline is not None
+                    else ""
+                )
+                cia_slot = "news-article--datetime" in marker.split() and urlsplit(
+                    url
+                ).hostname in {"cia-ica.ca", "www.cia-ica.ca"}
+                label_node = node
+                label = text
+                if not _LABEL.fullmatch(label) and _LABEL.fullmatch(adjacent):
+                    label_node, label = adjacent_node, adjacent
+                matched = _LABEL.fullmatch(label)
+                raw_value = node.get(machine_attribute)
+                if matched or (
+                    raw_value
+                    and (property_semantic or cia_slot or _PUBLICATION_SLOT.search(marker))
+                ):
+                    for fact in _date_element_facts(
+                        property_semantic,
+                        text,
+                        raw_value,
+                        path,
+                        machine_attribute=machine_attribute,
+                        label=(matched, label, tree.getpath(label_node)) if matched else None,
+                        month_first=cia_slot,
+                        declared_subject=bool(
+                            context.get("declared_date_subject")
+                            or context.get("report_subject")
+                            or context.get("self_report_subject")
+                        ),
+                    ):
                         add(fact, context)
                     continue
-                attr = (
-                    "datetime"
-                    if node.get("datetime")
-                    else "content" if node.get("content") else None
-                )
+            if prop in _PROPERTIES:
+                attr = _date_property_attribute(node)
                 value = node.get(attr) if attr else text
                 add(
                     _fact(_PROPERTIES[prop], value, value, f"{path}/@{attr}" if attr else path),
                     context,
                 )
-            elif node.tag == "time" and byline is not None and node.get("datetime"):
-                value = node.get("datetime")
-                marker = f'{byline.get("class", "")} {byline.get("id", "")}'
-                cia_slot = "news-article--datetime" in marker.split() and urlsplit(
-                    url
-                ).hostname in {"cia-ica.ca", "www.cia-ica.ca"}
-                if cia_slot or _PUBLICATION_SLOT.search(marker):
-                    normalized = value
-                    if cia_slot and (match := re.fullmatch(r"(\d{2})-(\d{2})-(\d{4})", value)):
-                        normalized = f"{match[3]}-{match[1]}-{match[2]}"
-                    for fact in _time_facts(
-                        "publication", text, value, path, normalized_datetime=normalized
-                    ):
-                        add(fact, context)
             elif 0 < len(text) <= 160 and (byline is node or node in nearby):
                 # A complete byline is evidence. Dates embedded in article prose or links are not.
-                if node.xpath(".//a|.//blockquote|.//time|.//*[@itemscope]"):
+                if node.xpath(".//a|.//blockquote|.//time|.//data|.//*[@itemscope]"):
                     continue
                 labelled = _labelled(text, path, html=True)
-                if (
-                    labelled is None
-                    and byline is node
-                    and _PUBLICATION_SLOT.search(node.get("class", ""))
-                ):
-                    labelled = _fact("publication", text, text, path)
+                if labelled is None and publication_slot:
+                    if _LABEL.fullmatch(adjacent):
+                        labelled = _labelled(adjacent, tree.getpath(adjacent_node), html=True)
+                    else:
+                        labelled = _visible_date_fact("publication", text, text, path)
                 add(labelled, context)
             elif node.tag == "header" and (match := _ISSUE_MASTHEAD.fullmatch(text)):
                 add(_fact("publication", match[1], text, path), context)
@@ -762,9 +948,10 @@ def _html_evidence(raw, url, title):
 def _pdf_evidence(raw, title):
     reader, language = _read_report_pdf(raw)
     try:
-        if reader is None:
+        page = next(iter(reader.pages), None) if reader is not None else None
+        if page is None:
             return language, [], "pdf_cover_read_failed"
-        lines = (reader.pages[0].extract_text() or "").splitlines()
+        lines = (page.extract_text() or "").splitlines()
     except (PyPdfError, OSError, ValueError, IndexError, TypeError, KeyError):
         return language, [], "pdf_cover_read_failed"
     cover = [(index, _text(line)) for index, line in enumerate(lines, 1) if _title(line)]
@@ -788,6 +975,11 @@ def _pdf_evidence(raw, title):
         return language, [], "pdf_cover_title_unconfirmed"
     evidence = []
     cover_lines = cover[: end + 10]
+    activity_positions = {
+        position
+        for position, (_, text) in enumerate(cover_lines)
+        if _ACTIVITY_DATES.search(text) or _ACTIVITY_PRESENTATION.search(text)
+    }
     claimed_value_line = None
     explicit_label_seen = False
     for position, (index, text) in enumerate(cover_lines):
@@ -796,14 +988,14 @@ def _pdf_evidence(raw, title):
         location = f"page 1, text line {index}"
         fact = _labelled(text, location)
         label = _LABEL.fullmatch(text)
-        if _ACTIVITY_DATES.search(text) or _ACTIVITY_PRESENTATION.search(text):
+        if position in activity_positions:
             explicit_label_seen = True
         if label:
             explicit_label_seen = True
             if not label["date"] and position + 1 < len(cover_lines):
                 value_index, value_text = cover_lines[position + 1]
                 if value_index == index + 1:
-                    fact = _labelled(text, location, machine_date=value_text)
+                    fact = _labelled(text, location, adjacent_date=value_text)
                     if fact:
                         fact["value_excerpt"] = value_text
                         fact["value_location"] = f"page 1, text line {value_index}"
@@ -819,6 +1011,7 @@ def _pdf_evidence(raw, title):
         if (
             fact is None
             and not explicit_label_seen
+            and position + 1 not in activity_positions
             and cover[end - 1][0] < index <= cover[end - 1][0] + 5
         ):
             value = normalize_date(text)
@@ -881,14 +1074,20 @@ def date_decision(evidence, reason=None):
         facts = [fact for fact in evidence if fact["semantic"] == semantic]
         if not facts:
             continue
-        precise = max(facts, key=lambda fact: len(fact["value"]))
-        if any(not precise["value"].startswith(fact["value"]) for fact in facts):
-            dates[semantic] = {
-                "status": "pending",
-                "reason": "conflicting_dates",
-                "evidence": facts,
-            }
-        else:
+        eligible = [
+            fact for fact in facts if fact.get("review_reason") not in _UNCONFIRMED_DATE_CLAIMS
+        ]
+        resolved = [fact for fact in eligible if fact["value"] is not None]
+        precise = max(resolved, key=lambda fact: len(fact["value"]), default=None)
+        review_reason = next(
+            (fact["review_reason"] for fact in eligible if "review_reason" in fact),
+            None if eligible else facts[0]["review_reason"],
+        )
+        if precise and any(not precise["value"].startswith(fact["value"]) for fact in resolved):
+            review_reason = "conflicting_dates"
+        if review_reason:
+            dates[semantic] = {"status": "pending", "reason": review_reason, "evidence": facts}
+        elif precise:
             dates[semantic] = {
                 "status": "verified",
                 "value": precise["value"],
@@ -907,11 +1106,17 @@ def date_decision(evidence, reason=None):
 
 
 def pending_date_decisions(dates):
-    return (
-        (semantic, decision)
-        for semantic, decision in dates.items()
-        if decision["status"] == "pending"
-    )
+    for semantic, decision in dates.items():
+        if decision["status"] == "pending":
+            yield semantic, decision
+        else:
+            disputed = {}
+            for fact in decision["evidence"]:
+                reason = fact.get("review_reason")
+                if reason in _UNCONFIRMED_DATE_CLAIMS:
+                    disputed.setdefault(reason, []).append(fact)
+            for reason, facts in disputed.items():
+                yield semantic, {"status": "pending", "reason": reason, "evidence": facts}
 
 
 def confirmed_report_attachment(link, body):
@@ -999,11 +1204,18 @@ def report_date_bindings(page, links, load_body):
 
 
 def pending_report_date_subjects(page, bindings):
-    pending = {}
+    unbound = {}
+    bound = {}
     for index, fact in enumerate(page["extraction"]["evidence"]):
-        if fact["scope"] == "report" and index not in bindings:
-            pending.setdefault(fact["semantic"], []).append(fact)
-    return [
+        if fact["scope"] != "report":
+            continue
+        semantic = fact["semantic"]
+        if index in bindings:
+            described, _ = bindings[index]
+            bound.setdefault((described["version_id"], semantic), (described, []))[1].append(fact)
+        else:
+            unbound.setdefault(semantic, []).append(fact)
+    pending = [
         {
             **page["source_version"],
             "scope": "report",
@@ -1011,5 +1223,19 @@ def pending_report_date_subjects(page, bindings):
             "reason": "report_subject_unconfirmed",
             "evidence": facts,
         }
-        for semantic, facts in pending.items()
+        for semantic, facts in unbound.items()
     ]
+    for (_, semantic), (described, facts) in bound.items():
+        dates = date_decision(facts)
+        for _, decision in pending_date_decisions({semantic: dates[semantic]}):
+            pending.append(
+                {
+                    **page["source_version"],
+                    "scope": "report",
+                    "semantic": semantic,
+                    "reason": decision["reason"],
+                    "describes_version": described,
+                    "evidence": decision["evidence"],
+                }
+            )
+    return pending

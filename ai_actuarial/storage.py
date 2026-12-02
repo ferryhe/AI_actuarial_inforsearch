@@ -4232,6 +4232,15 @@ class Storage:
             summaries.append(summary)
         return summaries, total
 
+    def get_legacy_weekly_dates(self, snapshot_id: str) -> dict:
+        if not self._conn.table_exists("weekly_legacy_member_dates"):
+            return {}
+        rows = self._conn.execute(
+            "SELECT file_url, timing, published_time FROM weekly_legacy_member_dates WHERE snapshot_id = ?",
+            (snapshot_id,),
+        ).fetchall()
+        return {url: (timing, value) for url, timing, value in rows}
+
     def preserve_legacy_weekly_dates(self, url: str) -> None:
         if not self._schema_only and self._conn.table_exists("weekly_legacy_member_dates"):
             from ai_actuarial.api.services.weekly_updates import preserve_legacy_weekly_dates

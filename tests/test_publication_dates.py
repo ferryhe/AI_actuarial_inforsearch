@@ -29,6 +29,7 @@ from ai_actuarial.publication_date_site import apply_date_projection
 from ai_actuarial.publication_dates import (
     date_decision,
     extract_original_dates,
+    pending_date_decisions,
     report_date_bindings,
 )
 from ai_actuarial.report_material_site import apply_material_projection
@@ -530,6 +531,698 @@ def test_confirmed_time_keeps_independently_located_machine_and_visible_dates(ma
 
 
 @pytest.mark.parametrize(
+    ("marker", "visible", "machine", "semantic", "reason", "expected"),
+    (
+        (
+            "",
+            "Published: 19.11.2026",
+            "2026-11-20",
+            "publication",
+            "conflicting_dates",
+            ("2026-11-19", "2026-11-20"),
+        ),
+        (
+            "",
+            "Published: 03.04.2026",
+            "2026-11-20",
+            "publication",
+            "visible_date_ambiguous",
+            (None, "2026-11-20"),
+        ),
+        (
+            "",
+            "Last updated: 19.11.2026",
+            "2026-11-20",
+            "revision",
+            "conflicting_dates",
+            ("2026-11-19", "2026-11-20"),
+        ),
+        (
+            "",
+            "Published: 19.11.2026.",
+            "2026-11-19",
+            "publication",
+            None,
+            ("2026-11-19",),
+        ),
+        (
+            "",
+            "Published: 19/11/2026",
+            "2026-11-20",
+            "publication",
+            "conflicting_dates",
+            ("2026-11-19", "2026-11-20"),
+        ),
+        (
+            "news-article--datetime",
+            "11-22-2024",
+            "11-21-2024",
+            "publication",
+            "conflicting_dates",
+            ("2024-11-22", "2024-11-21"),
+        ),
+        (
+            "news-article--datetime",
+            "Published: 11-22-2024",
+            "11-21-2024",
+            "publication",
+            "conflicting_dates",
+            ("2024-11-22", "2024-11-21"),
+        ),
+        (
+            "news-article--datetime",
+            "Published: 19/11/2026",
+            "11-20-2026",
+            "publication",
+            "conflicting_dates",
+            ("2026-11-19", "2026-11-20"),
+        ),
+        (
+            "date-published",
+            "Last updated: 19/11/2026",
+            "2026-11-20",
+            "revision",
+            "conflicting_dates",
+            ("2026-11-19", "2026-11-20"),
+        ),
+        (
+            "",
+            "Version date: 03/04/2026",
+            "2026-11-20",
+            "document_version",
+            "visible_date_ambiguous",
+            (None, "2026-11-20"),
+        ),
+        (
+            "",
+            "Published: 19/11/2026",
+            "2026-11-19",
+            "publication",
+            None,
+            ("2026-11-19",),
+        ),
+        (
+            "",
+            "Published",
+            "2026-11-20",
+            "publication",
+            None,
+            ("2026-11-20",),
+        ),
+        (
+            "news-article--datetime",
+            "11-21-2024",
+            "11-21-2024",
+            "publication",
+            None,
+            ("2024-11-21",),
+        ),
+    ),
+)
+def test_numeric_time_compares_visible_and_machine_dates(
+    marker, visible, machine, semantic, reason, expected
+):
+    url = "https://cia-ica.ca/news/numeric-date/" if marker == "news-article--datetime" else URL
+    raw = _html(f'<time class="{marker}" datetime="{machine}">{visible}</time>', url=url)
+    decisions = date_decision(extract_original_dates(raw, url, TITLE)["evidence"])
+    result = decisions[semantic]
+    assert result.get("reason") == reason
+    assert result["status"] == ("pending" if reason else "verified")
+    facts = result["evidence"]
+    assert tuple(fact["value"] for fact in facts) == expected
+    assert all(fact["precision"] == "day" for fact in facts)
+    if reason:
+        assert len(facts) == 2
+        assert facts[0]["excerpt"] == visible
+        assert facts[0]["location"].endswith("/time")
+    assert facts[-1].get("value_excerpt", facts[-1]["excerpt"]) == machine
+    assert facts[-1].get("value_location", facts[-1]["location"]).endswith("/time/@datetime")
+    if semantic != "publication":
+        assert decisions["publication"]["reason"] == "original_publication_date_unconfirmed"
+
+
+@pytest.mark.parametrize(
+    ("itemprop", "label", "expected"),
+    (
+        (
+            "dateModified",
+            "Published: November 2026",
+            {"publication": "2026-11", "revision": "2026-11-20"},
+        ),
+        (
+            "dateModified",
+            "Published: November 20, 2026",
+            {"publication": "2026-11-20", "revision": "2026-11-20"},
+        ),
+        (
+            "dateModified",
+            "Published: November 19, 2026",
+            {"publication": "2026-11-19", "revision": "2026-11-20"},
+        ),
+        ("dateModified", "Published:", {"revision": "2026-11-20"}),
+        (
+            "datePublished",
+            "Last updated: November 19, 2026",
+            {"publication": "2026-11-20", "revision": "2026-11-19"},
+        ),
+        ("", "Published: November 2026", {"publication": "2026-11-20"}),
+        ("", "Last updated: November 20, 2026", {"revision": "2026-11-20"}),
+    ),
+)
+def test_time_label_and_machine_property_keep_independent_semantics(itemprop, label, expected):
+    raw = _html(f'<time itemprop="{itemprop}" datetime="2026-11-20">{label}</time>')
+    facts = extract_original_dates(raw, URL, TITLE)["evidence"]
+    dates = date_decision(facts)
+    assert {
+        semantic: date["value"] for semantic, date in dates.items() if "value" in date
+    } == expected
+    if itemprop:
+        semantic = "publication" if itemprop == "datePublished" else "revision"
+        machine = dates[semantic]["evidence"][-1]
+        assert (machine["excerpt"], machine["location"]) == (
+            "2026-11-20",
+            "/html/body/main/time/@datetime",
+        )
+
+
+@pytest.mark.parametrize(
+    ("medium", "visible", "reason", "value", "location"),
+    (
+        ("html", "19.11.2026", "conflicting_dates", "2026-11-19", "/html/body/main/p"),
+        ("html", "2026.11.19", "conflicting_dates", "2026-11-19", "/html/body/main/p"),
+        ("pdf", "2026.11.19", "conflicting_dates", "2026-11-19", "page 1, text line 2"),
+        ("html", "03/04/2026", "visible_date_ambiguous", None, "/html/body/main/p"),
+        ("pdf", "19.11.2026", "conflicting_dates", "2026-11-19", "page 1, text line 2"),
+        ("pdf", "03/04/2026", "visible_date_ambiguous", None, "page 1, text line 2"),
+        ("pdf_adjacent", "19/11/2026", "conflicting_dates", "2026-11-19", "page 1, text line 3"),
+        ("pdf_adjacent", "03.04.2026", "visible_date_ambiguous", None, "page 1, text line 3"),
+    ),
+)
+def test_trusted_numeric_byline_dates_are_auditable(medium, visible, reason, value, location):
+    if medium == "html":
+        raw = _html(
+            f"<p>Published: {visible}</p>",
+            head='<meta property="article:published_time" content="2026-11-20">',
+        )
+    else:
+        lines = ("Published:", visible) if medium == "pdf_adjacent" else (f"Published: {visible}",)
+        raw = _cover(TITLE, TITLE, *lines, "Published: November 20, 2026")
+    dates = date_decision(
+        extract_original_dates(raw, URL if medium == "html" else PDF, TITLE)["evidence"]
+    )
+    assert dates["publication"]["status"] == "pending"
+    assert dates["publication"]["reason"] == reason
+    visual = next(fact for fact in dates["publication"]["evidence"] if fact["value"] == value)
+    assert visual["precision"] == "day"
+    assert visual.get("value_location", visual["location"]) == location
+    assert visible in visual.get("value_excerpt", visual["excerpt"])
+    assert any(fact["value"] == "2026-11-20" for fact in dates["publication"]["evidence"])
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    (
+        (
+            '<p>Conference date: <time class="date-published" datetime="2027-01-15">January 15, 2027</time></p>',
+            None,
+        ),
+        (
+            '<p><span>Conference date:</span><time class="date-published">January 15, 2027</time></p>',
+            None,
+        ),
+        (
+            '<p><time class="date-published" datetime="2027-01-15">Conference date: January 15, 2027</time></p>',
+            None,
+        ),
+        (
+            '<p>Conference date: <time class="date-published" datetime="2027-01-15">January 15, 2027</time></p><p>Published: November 2026</p>',
+            "2026-11",
+        ),
+        (
+            '<p>Published: <time class="date-published" datetime="2026-11-20">November 20, 2026</time></p>',
+            "2026-11-20",
+        ),
+    ),
+)
+def test_explicit_html_activity_does_not_inherit_css_publication_semantic(body, expected):
+    proof = extract_original_dates(_html(body), URL, TITLE)
+    date = date_decision(proof["evidence"], proof["reason"])["publication"]
+    assert date.get("value") == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "independent"),
+    (
+        (
+            '<p>Conference date: <span class="publication-date">November 25, 2026</span></p>',
+            None,
+        ),
+        (
+            '<p><strong>Conference date:</strong><span class="publication-date">November 25, 2026</span></p>',
+            "2026-11-09",
+        ),
+    ),
+)
+def test_conference_span_does_not_turn_visible_activity_into_publication(body, independent):
+    if independent:
+        body += f"<p>Published: {independent}</p>"
+    facts = extract_original_dates(_html(body), URL, TITLE)["evidence"]
+    assert date_decision(facts)["publication"].get("value") == independent
+
+
+@pytest.mark.parametrize("element,attribute", (("time", "datetime"), ("data", "value")))
+@pytest.mark.parametrize("independent", (None, "2026-11-09"))
+def test_typed_conference_date_remains_auditable_beside_independent_publication(
+    independent, element, attribute
+):
+    body = (
+        "<p>Conference date: "
+        f'<{element} itemprop="datePublished" {attribute}="2026-11-25">'
+        f"November 25, 2026</{element}></p>"
+    )
+    if independent:
+        body += f"<p>Published: {independent}</p>"
+    facts = extract_original_dates(_html(body), URL, TITLE)["evidence"]
+    dates = date_decision(facts)
+    assert dates["publication"].get("value") == independent
+    (pending,) = pending_date_decisions(dates)
+    semantic, decision = pending
+    assert semantic == "publication"
+    assert decision["reason"] == "activity_label_conflicts_with_date_property"
+    (machine,) = decision["evidence"]
+    assert (machine["value"], machine["precision"]) == ("2026-11-25", "day")
+    assert machine["excerpt"] == "Conference date: November 25, 2026"
+    assert machine["location"] == ("/html/body/main/p[1]" if independent else "/html/body/main/p")
+    assert machine["value_excerpt"] == "2026-11-25"
+    assert machine["value_location"].endswith(f"/{element}/@{attribute}")
+
+
+@pytest.mark.parametrize(
+    ("body", "semantic", "expected", "location"),
+    (
+        ("<p>Published: <time>2026-11-19</time></p>", "publication", "2026-11-19", "/p"),
+        (
+            "<p><strong>Published:</strong><time>November 2026</time></p>",
+            "publication",
+            "2026-11",
+            "/p",
+        ),
+        ("<p><time>Published: 2026-11-19</time></p>", "publication", "2026-11-19", "/time"),
+        ("<p>Last updated: <time>2026-11-20</time></p>", "revision", "2026-11-20", "/p"),
+        ("<p>Conference date: <time>2026-11-19</time></p>", "publication", None, None),
+        (
+            "<aside><article><p>Published: <time>2026-11-19</time></p></article></aside>",
+            "publication",
+            None,
+            None,
+        ),
+    ),
+)
+def test_visible_time_uses_verified_adjacent_byline_without_machine_value(
+    body, semantic, expected, location
+):
+    facts = extract_original_dates(_html(body), URL, TITLE)["evidence"]
+    dates = date_decision(facts)
+    assert dates[semantic].get("value") == expected
+    if expected:
+        (fact,) = dates[semantic]["evidence"]
+        assert fact["location"].endswith(location) and "value_location" not in fact
+
+
+@pytest.mark.parametrize("pdf", (False, True))
+def test_visible_year_first_dotted_dates_validate_the_calendar_and_semantics(pdf):
+    labels = ("Published: 2026.02.30", "Published: November 20, 2026", "Last updated: 2026.11.19")
+    raw = (
+        _cover(TITLE, TITLE, *labels)
+        if pdf
+        else _html("".join(f"<p>{label}</p>" for label in labels))
+    )
+    dates = date_decision(extract_original_dates(raw, PDF if pdf else URL, TITLE)["evidence"])
+    assert dates["publication"]["value"] == "2026-11-20"
+    assert dates["revision"]["value"] == "2026-11-19"
+    assert dates["revision"]["evidence"][0]["excerpt"] == labels[2]
+
+
+@pytest.mark.parametrize(
+    ("prefix", "tag", "semantic", "scope"),
+    (
+        ("Last updated: ", "p", "revision", "original"),
+        ("Version date: ", "p", "document_version", "original"),
+        ("Report published: ", "p", "publication", "report"),
+        ("<strong>Last updated:</strong>", "div", "revision", "original"),
+        ("Published: ", "p", "publication", "original"),
+        ("", "p", "publication", "original"),
+    ),
+)
+def test_adjacent_label_takes_precedence_over_publication_css(prefix, tag, semantic, scope):
+    raw = _html(f'<{tag}>{prefix}<span class="publication-date">November 19, 2026</span></{tag}>')
+    (fact,) = extract_original_dates(raw, URL, TITLE)["evidence"]
+    assert (fact["semantic"], fact["scope"], fact["value"]) == (semantic, scope, "2026-11-19")
+    assert fact["location"].endswith(f"/{tag}" if prefix else "/span")
+
+
+@pytest.mark.parametrize("element,attribute", (("time", "datetime"), ("data", "value")))
+@pytest.mark.parametrize(
+    ("owner", "prop", "value", "visible", "semantic", "scope", "blocked"),
+    (
+        (
+            "webpage",
+            "dateModified",
+            "2026-11-20",
+            "November 9, 2026",
+            "revision",
+            "original",
+            False,
+        ),
+        (
+            "webpage",
+            "datePublished",
+            "2026-11-09",
+            "November 9, 2026",
+            "publication",
+            "original",
+            False,
+        ),
+        ("absent", "dateModified", "2026-11-20", "November 9, 2026", "revision", "original", True),
+        ("report", "dateModified", "2026-11-20", "November 9, 2026", "revision", "report", False),
+        ("absent", "", "2026-11-09", "November 9, 2026", "publication", "report", False),
+        ("absent", "", "2026-11-20", "", "publication", "report", True),
+    ),
+)
+def test_report_byline_and_machine_fact_keep_their_declared_subjects(
+    owner, prop, value, visible, semantic, scope, blocked, element, attribute
+):
+    body = f'<p>Report published: <{element} itemprop="{prop}" {attribute}="{value}">{visible}</{element}></p>'
+    link = f'<a href="{PDF}">{TITLE}</a>'
+    if owner == "webpage":
+        main = (
+            f'<main itemscope itemtype="https://schema.org/WebPage" itemid="{PAGE}">'
+            f'<h1 itemprop="name">{TITLE}</h1>{body}{link}</main>'
+        )
+    elif owner == "report":
+        main = (
+            f'<main><h1>{TITLE}</h1><div itemscope itemtype="https://schema.org/Report" itemid="{PAGE}#report">'
+            f'<meta itemprop="name" content="{TITLE}"><link itemprop="url" href="{PDF}">'
+            f"{body}{link}</div></main>"
+        )
+    else:
+        main = f"<main><h1>{TITLE}</h1>{body}{link}</main>"
+    raw = f'<html lang="en"><head><link rel="canonical" href="{PAGE}"></head><body>{main}</body></html>'
+    facts = extract_original_dates(raw.encode(), PAGE, TITLE)["evidence"]
+    (machine,) = [
+        fact
+        for fact in facts
+        if fact.get("value_location", fact["location"]).endswith(f"/@{attribute}")
+    ]
+    assert (machine["semantic"], machine["scope"], machine["value"]) == (semantic, scope, value)
+    if blocked:
+        decision = date_decision([machine])[semantic]
+        assert decision["status"] == "pending"
+        assert machine["review_reason"] == decision["reason"] == "machine_date_subject_unconfirmed"
+    else:
+        assert not machine.get("review_reason")
+    if visible and prop:
+        (report_publication,) = [
+            fact
+            for fact in facts
+            if fact["scope"] == "report" and fact["semantic"] == "publication"
+        ]
+        assert report_publication["value"] == "2026-11-09"
+        assert "value_location" not in report_publication
+        assert report_publication["excerpt"] == f"Report published: {visible}"
+
+
+@pytest.mark.parametrize(
+    ("visible", "expected"),
+    (
+        ("November 19, 2026", ("pending", "conflicting_dates", ("2026-11-19", "2026-11-09"))),
+        ("03/04/2026", ("pending", "visible_date_ambiguous", (None, "2026-11-09"))),
+        ("English edition", ("verified", None, ("2026-11-09",))),
+        ("November 9, 2026", ("verified", None, ("2026-11-09",))),
+    ),
+)
+def test_data_value_and_visible_publication_share_the_date_evidence_path(visible, expected):
+    raw = (
+        f'<html lang="en"><head><link rel="canonical" href="{URL}"></head><body>'
+        f'<article itemscope itemtype="https://schema.org/Article" itemid="{URL}">'
+        f'<h1 itemprop="headline">{TITLE}</h1>'
+        f'<p class="byline">Published: <data itemprop="datePublished" value="2026-11-09" '
+        f'datetime="2026-11-25">{visible}</data></p></article></body></html>'
+    ).encode()
+    result = date_decision(extract_original_dates(raw, URL, TITLE)["evidence"])["publication"]
+    facts = result["evidence"]
+    assert (
+        result["status"],
+        result.get("reason"),
+        tuple(fact["value"] for fact in facts),
+    ) == expected
+    assert {fact["precision"] for fact in facts} == {"day"}
+    assert facts[-1]["value_excerpt"] == "2026-11-09"
+    assert facts[-1]["value_location"].endswith("/data/@value")
+    if len(facts) == 2:
+        assert facts[0]["excerpt"] == f"Published: {visible}"
+        assert facts[0]["location"].endswith("/p")
+
+
+def test_data_property_keeps_its_revision_semantic_separate_from_visible_publication():
+    raw = _html(
+        '<p>Published: <data itemprop="dateModified" value="2026-11-20">November 2026</data></p>'
+    )
+    decisions = date_decision(extract_original_dates(raw, URL, TITLE)["evidence"])
+    assert decisions["publication"]["value"] == "2026-11"
+    assert decisions["revision"]["value"] == "2026-11-20"
+    (machine,) = decisions["revision"]["evidence"]
+    assert (machine["excerpt"], machine["location"]) == (
+        "2026-11-20",
+        "/html/body/main/p/data/@value",
+    )
+
+
+@pytest.mark.parametrize("element,attribute", (("time", "datetime"), ("data", "value")))
+@pytest.mark.parametrize("depth", (0, 1, 3))
+def test_activity_label_stays_with_date_through_layout_wrappers(element, attribute, depth):
+    slot = f'<{element} itemprop="datePublished" {attribute}="2026-11-25">November 25, 2026</{element}>'
+    for _ in range(depth):
+        slot = f'<span class="date">{slot}</span>'
+    raw = _html(f"<p><strong>Conference date:</strong> {slot}</p>")
+    facts = extract_original_dates(raw, URL, TITLE)["evidence"]
+    result = date_decision(facts)["publication"]
+    assert result["status"] == "pending"
+    assert result["reason"] == "activity_label_conflicts_with_date_property"
+    (claim,) = result["evidence"]
+    assert claim["location"] == "/html/body/main/p"
+    assert claim["excerpt"] == "Conference date: November 25, 2026"
+    assert claim["value_excerpt"] == "2026-11-25"
+    assert claim["value_location"].endswith("/span" * depth + f"/{element}/@{attribute}")
+
+
+@pytest.mark.parametrize("wrapped", (False, True))
+def test_visible_publication_and_machine_revision_keep_separate_dates_through_layout(wrapped):
+    slot = '<data itemprop="dateModified" value="2026-11-20">November 9, 2026</data>'
+    if wrapped:
+        slot = f'<span class="date"><em><span>{slot}</span></em></span>'
+    raw = _html(f"<p><span><b>Published:</b></span> {slot}</p>")
+    dates = date_decision(extract_original_dates(raw, URL, TITLE)["evidence"])
+    assert (dates["publication"]["value"], dates["revision"]["value"]) == (
+        "2026-11-09",
+        "2026-11-20",
+    )
+    assert dates["publication"]["evidence"][0]["location"] == "/html/body/main/p"
+    assert dates["revision"]["evidence"][0]["location"].endswith("/data/@value")
+
+
+def test_distinct_dates_in_one_byline_keep_their_own_labels_through_layout():
+    raw = _html(
+        '<p>Conference date: <span><time itemprop="datePublished" datetime="2026-11-25">'
+        'November 25, 2026</time></span> · Published: <span><strong><time datetime="2026-11-09">'
+        "November 9, 2026</time></strong></span></p>"
+    )
+    dates = date_decision(extract_original_dates(raw, URL, TITLE)["evidence"])
+    assert dates["publication"]["value"] == "2026-11-09"
+    (review,) = pending_date_decisions(dates)
+    assert review[1]["evidence"][0]["value"] == "2026-11-25"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "wrapper"),
+    (
+        ("<p>Conference date:</p><p>", "<span>"),
+        ('<div class="byline">Last updated: <p>', "<span>"),
+        (
+            '<p><span itemscope itemtype="https://schema.org/Event"><strong>Conference date:</strong></span>',
+            "<span>",
+        ),
+        ('<p><span role="navigation">Conference date:</span>', "<span>"),
+        ("<p><q>Conference date:</q>", "<span>"),
+    ),
+)
+def test_date_slot_does_not_borrow_a_label_across_semantic_boundaries(prefix, wrapper):
+    raw = _html(
+        f'{prefix}{wrapper}<time itemprop="datePublished" datetime="2026-11-09">'
+        "November 9, 2026</time></span></p>"
+    )
+    dates = date_decision(extract_original_dates(raw, URL, TITLE)["evidence"])
+    assert dates["publication"]["value"] == "2026-11-09"
+    assert "revision" not in dates
+    assert list(pending_date_decisions(dates)) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    (
+        '<p>Published: <q><span><time class="date-published" datetime="2026-11-09">November 9, 2026</time></span></q></p>',
+        '<nav><p>Published: <span><time class="date-published" datetime="2026-11-09">November 9, 2026</time></span></p></nav>',
+    ),
+)
+def test_wrapped_dates_in_quotes_or_navigation_do_not_date_the_page(body):
+    facts = extract_original_dates(_html(body), URL, TITLE)["evidence"]
+    assert date_decision(facts)["publication"]["status"] == "pending"
+
+
+@pytest.mark.parametrize("element,attribute", (("time", "datetime"), ("data", "value")))
+@pytest.mark.parametrize("depth", (0, 1, 3))
+@pytest.mark.parametrize("suffix", ("", ":"))
+def test_standalone_activity_label_has_an_explicit_dom_boundary(element, attribute, depth, suffix):
+    slot = f'<{element} itemprop="datePublished" {attribute}="2026-11-25">November 25, 2026</{element}>'
+    for _ in range(depth):
+        slot = f'<span class="date-value">{slot}</span>'
+    prefix = f"Conference date{suffix}"
+    raw = _html(f'<p class="byline"><strong>{prefix}</strong> {slot}</p>')
+    dates = date_decision(extract_original_dates(raw, URL, TITLE)["evidence"])
+    result = dates["publication"]
+    assert result["status"] == "pending"
+    assert result["reason"] == "activity_label_conflicts_with_date_property"
+    (claim,) = result["evidence"]
+    assert (claim["label_excerpt"], claim["label_location"]) == (prefix, "/html/body/main/p/strong")
+    assert (claim["excerpt"], claim["location"]) == (
+        f"{prefix} November 25, 2026",
+        "/html/body/main/p",
+    )
+    assert claim["value_excerpt"] == "2026-11-25"
+    assert claim["value_location"].endswith("/span" * depth + f"/{element}/@{attribute}")
+
+
+@pytest.mark.parametrize(
+    ("prefix", "semantics", "scope", "status"),
+    (
+        ("<strong>Published</strong>", "publication", "original", "verified"),
+        ("<strong>Last updated</strong>", "revision", "original", "verified"),
+        ("<strong>Report published</strong>", "publication", "report", "verified"),
+        ("", "publication", "original", "verified"),
+        ("<strong>Conference date</strong>", "publication", "original", "pending"),
+    ),
+)
+def test_standalone_visible_semantics_take_precedence_over_date_css(
+    prefix, semantics, scope, status
+):
+    raw = _html(
+        f'<p>{prefix} <span><time class="date-published" datetime="2026-11-09">'
+        "November 9, 2026</time></span></p>"
+    )
+    facts = extract_original_dates(raw, URL, TITLE)["evidence"]
+    dates = date_decision(facts)
+    assert dates[semantics]["status"] == status
+    if status == "verified":
+        (fact,) = dates[semantics]["evidence"]
+        assert (fact["scope"], fact["value"]) == (scope, "2026-11-09")
+    else:
+        assert dates["publication"]["evidence"] == []
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    (
+        "<p><strong>Conference date</strong></p><p>",
+        '<p><span itemprop="description">Conference date</span>',
+        '<p><span role="navigation">Conference date</span>',
+        "<p><q>Conference date</q>",
+        "<p><strong>Conference date should be announced</strong>",
+        "<p><strong>Conference date</strong> · ",
+        "<p><strong>Conference date</strong><time>November 25, 2026</time>",
+    ),
+)
+def test_standalone_activity_label_does_not_cross_independent_content(prefix):
+    raw = _html(
+        f'{prefix}<span><data itemprop="datePublished" value="2026-11-09">November 9, 2026</data></span></p>'
+    )
+    facts = extract_original_dates(raw, URL, TITLE)["evidence"]
+    result = date_decision(facts)["publication"]
+    assert result["value"] == "2026-11-09"
+    assert not any(fact.get("review_reason") for fact in result["evidence"])
+
+
+@pytest.mark.parametrize("carrier", ("time", "data", "span"))
+@pytest.mark.parametrize("wrapped", (False, True))
+@pytest.mark.parametrize("separate_label", (False, True))
+@pytest.mark.parametrize("suffix", ("", ":"))
+@pytest.mark.parametrize(
+    ("label", "semantic", "scope", "property_name"),
+    (
+        ("Conference date", None, "original", "datePublished"),
+        ("Published", "publication", "original", "datePublished"),
+        ("Last updated", "revision", "original", "dateModified"),
+        ("Version date", "document_version", "original", ""),
+        ("Report published", "publication", "report", ""),
+    ),
+)
+def test_trusted_byline_label_and_carrier_keep_explicit_semantics(
+    carrier, wrapped, separate_label, suffix, label, semantic, scope, property_name
+):
+    prefix = f"{label}{suffix}"
+    displayed = "November 25, 2026"
+    if carrier == "span":
+        slot = f'<span class="publication-date">{displayed}</span>'
+    else:
+        attr = "datetime" if carrier == "time" else "value"
+        itemprop = f' itemprop="{property_name}"' if property_name else ""
+        slot = f'<{carrier} class="date-published"{itemprop} {attr}="2026-11-25">{displayed}</{carrier}>'
+    if wrapped:
+        slot = f'<span class="date-value"><em>{slot}</em></span>'
+    prefix_markup = f"<strong>{prefix}</strong>" if separate_label else prefix
+    raw = _html(f'<p class="byline">{prefix_markup} {slot}</p>')
+    facts = extract_original_dates(raw, URL, TITLE)["evidence"]
+    original = date_decision([fact for fact in facts if fact["scope"] == "original"])
+    if semantic:
+        assert {(fact["semantic"], fact["scope"], fact["value"]) for fact in facts} == {
+            (semantic, scope, "2026-11-25")
+        }
+        if scope == "report" or semantic != "publication":
+            assert original["publication"]["status"] == "pending"
+        return
+    assert original["publication"]["status"] == "pending"
+    if carrier == "span":
+        assert facts == []
+        return
+    (claim,) = original["publication"]["evidence"]
+    assert claim["review_reason"] == "activity_label_conflicts_with_date_property"
+    assert (claim["excerpt"], claim["location"]) == (f"{prefix} {displayed}", "/html/body/main/p")
+    assert claim["label_excerpt"] == prefix
+    assert (
+        claim["label_location"]
+        == f"/html/body/main/p/{'strong' if separate_label else 'text()[1]'}"
+    )
+    assert claim["value_excerpt"] == "2026-11-25"
+    assert claim["value_location"].endswith(f"/{carrier}/@{attr}")
+
+
+@pytest.mark.parametrize("carrier,attr", (("time", "datetime"), ("data", "value")))
+def test_independent_publication_survives_direct_activity_text_and_audits_tail(carrier, attr):
+    raw = _html(
+        '<p class="byline">Published: <time datetime="2026-11-09">November 9, 2026</time>'
+        f' · Conference date <span><{carrier} itemprop="datePublished" {attr}="2026-11-25">'
+        f"November 25, 2026</{carrier}></span></p>"
+    )
+    facts = extract_original_dates(raw, URL, TITLE)["evidence"]
+    dates = date_decision(facts)
+    assert dates["publication"]["value"] == "2026-11-09"
+    ((_, review),) = pending_date_decisions(dates)
+    (claim,) = review["evidence"]
+    assert claim["label_excerpt"] == "Conference date"
+    assert claim["label_location"] == "/html/body/main/p/time/following-sibling::text()[1]"
+    assert claim["value_location"].endswith(f"/span/{carrier}/@{attr}")
+
+
+@pytest.mark.parametrize(
     ("body", "verified"),
     (
         ("## References\n\nEarlier UK Benchmark Report\n\nPublished: 2026-11-08", False),
@@ -1026,6 +1719,96 @@ def test_microdata_report_scope_keeps_distinct_subject_and_publication():
         PAGE + "#report",
         PDF,
     )
+
+
+@pytest.mark.parametrize(
+    ("attachment", "page_evidence", "language", "expected"),
+    (
+        (True, None, "en", {("report", "2026-11-09")}),
+        (True, "structured", "en", {("report", "2026-11-09"), ("original", "2026-11-23")}),
+        (True, "visible", "en", {("report", "2026-11-09"), ("original", "2026-11-23")}),
+        (False, None, "en", {("original", "2026-11-09")}),
+        (True, "structured", "fr", {("original", "2026-11-23")}),
+    ),
+)
+def test_self_referencing_microdata_report_does_not_date_its_introduction(
+    attachment, page_evidence, language, expected
+):
+    webpage = ""
+    if page_evidence == "structured":
+        item = {"@type": "WebPage", "name": TITLE, "url": PAGE, "datePublished": "2026-11-23"}
+        webpage = f'<script type="application/ld+json">{json.dumps(item)}</script>'
+    pdf_link = f'<a href="{PDF}" type="application/pdf">{TITLE}</a>' if attachment else ""
+    byline = "<p>Published: 2026-11-23</p>" if page_evidence == "visible" else ""
+    raw = (
+        f'<html lang="en"><head><link rel="canonical" href="{PAGE}">{webpage}</head>'
+        f'<body><main itemscope itemtype="https://schema.org/Report" itemid="{PAGE}">'
+        f'<h1 itemprop="name">{TITLE}</h1><meta itemprop="inLanguage" content="{language}">'
+        f'<meta itemprop="datePublished" content="2026-11-09">{byline}{pdf_link}</main></body></html>'
+    ).encode()
+    facts = extract_original_dates(raw, PAGE, TITLE)["evidence"]
+    assert {(fact["scope"], fact["value"]) for fact in facts} == expected
+    if ("report", "2026-11-09") in expected:
+        (claim,) = [fact for fact in facts if fact["scope"] == "report"]
+        assert claim["subject_unconfirmed"] is True
+        assert claim["location"] == "/html/body/main/meta[2]/@content"
+
+
+@pytest.mark.parametrize("encoding", ("microdata", "jsonld"))
+@pytest.mark.parametrize(
+    ("link_pdf", "page_revision", "report_revision", "expected_scope"),
+    (
+        (True, None, "2026-11-20", "report"),
+        (True, None, "2026-11-09", "report"),
+        (True, "2026-11-20", "2026-11-20", "original"),
+        (True, "2026-11-21", "2026-11-20", "report"),
+        (False, None, "2026-11-20", "original"),
+    ),
+)
+def test_self_report_requires_independent_page_confirmation_per_date(
+    encoding, link_pdf, page_revision, report_revision, expected_scope
+):
+    visible = "<p>Published: 2026-11-09</p>"
+    if page_revision:
+        visible += f"<p>Last updated: {page_revision}</p>"
+    if link_pdf:
+        visible += f'<a href="{PDF}" type="application/pdf">{TITLE}</a>'
+    if encoding == "microdata":
+        raw = (
+            f'<html lang="en"><head><link rel="canonical" href="{PAGE}"></head>'
+            f'<body><main itemscope itemtype="https://schema.org/Report" itemid="{PAGE}">'
+            f'<h1 itemprop="name">{TITLE}</h1>'
+            '<meta itemprop="datePublished" content="2026-11-09">'
+            f'<meta itemprop="dateModified" content="{report_revision}">{visible}</main></body></html>'
+        ).encode()
+    else:
+        report = {
+            "@type": "Report",
+            "name": TITLE,
+            "url": PAGE,
+            "datePublished": "2026-11-09",
+            "dateModified": report_revision,
+        }
+        raw = _html(
+            visible,
+            url=PAGE,
+            head=f'<script type="application/ld+json">{json.dumps(report)}</script>',
+        )
+    facts = extract_original_dates(raw, PAGE, TITLE)["evidence"]
+    (claim,) = [
+        fact
+        for fact in facts
+        if fact["semantic"] == "revision"
+        and fact["location"].endswith(("/@content", ".dateModified"))
+    ]
+    assert claim["scope"] == expected_scope
+    assert claim.get("subject_unconfirmed", False) == (expected_scope == "report")
+    own = date_decision([fact for fact in facts if fact["scope"] == "original"])
+    assert own["publication"]["value"] == "2026-11-09"
+    if not page_revision and expected_scope == "report":
+        assert "revision" not in own
+    else:
+        assert own["revision"]["value"] == (page_revision or report_revision)
 
 
 def test_matching_json_ld_identifies_original_without_canonical_tag():
@@ -2165,6 +2948,11 @@ def test_cover_date_does_not_jump_over_an_intervening_line(interruption):
     ("lines", "expected"),
     (
         (("Annual Actuarial Conference", "Conference dates:", "January 2027"), None),
+        (("Conference: 2027 Annual Meeting of the Society of Actuaries", "January 2027"), None),
+        (
+            ("Conference: 2027 Annual Meeting", "January 2027", "Published: November 2026"),
+            "2026-11",
+        ),
         (("Webinar date", "December 2026"), None),
         (("Dates of the workshop:", "December 2026", "Published: November 2026"), "2026-11"),
         (("December 2026",), "2026-12"),
@@ -2180,6 +2968,36 @@ def test_pdf_cover_keeps_activity_month_out_of_the_original_date(lines, expected
 @pytest.mark.parametrize(
     ("byline", "expected"),
     (
+        (
+            ("Forthcoming presentation at the 2027 Annual Actuarial Conference", "January 2027"),
+            None,
+        ),
+        (("This paper is scheduled to be presented during a workshop", "January 2027"), None),
+        (
+            (
+                "Forthcoming presentation at a conference",
+                "January 2027",
+                "Published: November 2026",
+            ),
+            "2026-11",
+        ),
+        (("January 2027", "To Be Presented at the Annual Pension Conference"), None),
+        (("To Be Presented at the Annual Pension Conference", "January 2027"), None),
+        (("January 2027", "Webinar dates: 2027 pension seminar"), None),
+        (("Workshop dates:", "January 2027"), None),
+        (
+            (
+                "January 2027",
+                "Upcoming presentation during the research forum",
+                "Published: November 2026",
+            ),
+            "2026-11",
+        ),
+        (
+            ("Published: January 2027", "To Be Presented at the Annual Pension Conference"),
+            "2027-01",
+        ),
+        (("January 2027", "Society of Actuaries"), "2027-01"),
         (("Presented at the 2026 Annual Actuarial Conference", "December 2026"), None),
         (("This paper was presented during a research workshop", "December 2026"), None),
         (("Presented at a conference", "December 2026", "Published: November 2026"), "2026-11"),
