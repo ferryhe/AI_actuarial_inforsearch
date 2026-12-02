@@ -5134,37 +5134,74 @@ def _persist_report_observations(state, config, hub, site_id):
     return rechecks
 
 
-def _sync_report_materials(config, hub):
-    if not material_projection_page(0, database_url=hub, limit=1):
+def _sync_versioned_evidence(
+    config, hub, read_page, operation, revision_key, diagnostics, *, worker_options=None
+):
+    if not read_page(0, database_url=hub, limit=1):
         return {}
     results = {}
     for target in ("china", "overseas"):
         if not ((config.get("targets") or {}).get(target) or {}).get("host"):
             results[target] = {"error": "target is not configured"}
             continue
-        payload = {"operation": "sync_report_materials", "schema_version": 1, "target": target}
+        payload = {
+            "operation": operation,
+            "schema_version": 1,
+            "target": target,
+            **(worker_options or {}),
+        }
+        revision = None
         try:
             reply = _invoke_target_worker(config, target, {**payload, "events": []})
-            revision = reply["material_revision"]
-            if type(revision) is not int or revision < 0:
-                raise RuntimeErrorSafe("target returned an invalid material revision")
+            observed = reply[revision_key]
+            if type(observed) is not int or observed < 0:
+                raise RuntimeErrorSafe(f"target returned an invalid {revision_key}")
+            revision = observed
             for _ in range(10):
-                events = material_projection_page(revision, database_url=hub)
+                events = read_page(revision, database_url=hub)
                 if not events:
                     break
                 reply = _invoke_target_worker(config, target, {**payload, "events": events})
-                if reply["material_revision"] != events[-1]["revision"]:
-                    raise RuntimeErrorSafe("target did not confirm all report material revisions")
-                revision = reply["material_revision"]
-            results[target] = {"material_revision": revision}
-            for key in ("conflicts", "pending_bindings"):
+                if reply[revision_key] != events[-1]["revision"]:
+                    raise RuntimeErrorSafe(f"target did not confirm all {operation} revisions")
+                revision = reply[revision_key]
+            results[target] = {revision_key: revision}
+            for key in diagnostics:
                 if reply.get(key):
                     results[target][key] = reply[key]
-            if material_projection_page(revision, database_url=hub, limit=1):
+            if read_page(revision, database_url=hub, limit=1):
                 results[target]["pending"] = True
         except Exception as exc:
-            results[target] = {"error": str(exc)}
+            results[target] = {
+                **({revision_key: revision} if revision is not None else {}),
+                "error": str(exc),
+            }
     return results
+
+
+def _sync_report_materials(config, hub):
+    return _sync_versioned_evidence(
+        config,
+        hub,
+        material_projection_page,
+        "sync_report_materials",
+        "material_revision",
+        ("conflicts", "pending_bindings"),
+    )
+
+
+def _sync_original_dates(config, hub, *, pending_after_version=0):
+    from ai_actuarial.publication_date_hub import date_projection_page
+
+    return _sync_versioned_evidence(
+        config,
+        hub,
+        date_projection_page,
+        "sync_original_dates",
+        "date_revision",
+        ("pending_dates", "pending_dates_next_after_version"),
+        worker_options={"pending_after_version": pending_after_version},
+    )
 
 
 def _stream_source_portals(
@@ -6916,6 +6953,18 @@ def _run_site(
                     )
         except Exception as exc:
             evidence.append(f"Report relationships queued for retry: {type(exc).__name__}: {exc}")
+        try:
+            for target, result in _sync_original_dates(config, hub).items():
+                if result.get("error"):
+                    evidence.append(f"Original dates pending in {target}: {result['error']}")
+                elif result.get("pending"):
+                    evidence.append(f"Original dates pending in {target} after bounded sync.")
+                if result.get("pending_dates"):
+                    evidence.append(
+                        f"Original dates need review in {target}: {len(result['pending_dates'])} cases."
+                    )
+        except Exception as exc:
+            evidence.append(f"Original dates queued for retry: {type(exc).__name__}: {exc}")
     scan_error = None
     if not preview:
         try:
@@ -7705,6 +7754,34 @@ def build_parser() -> argparse.ArgumentParser:
     artifact.add_argument("--output-original", type=Path)
     artifact.add_argument("--output-markdown", type=Path)
     artifact.add_argument("--json", action="store_true")
+    dates = sub.add_parser(
+        "backfill-dates", help="preview or record one bounded page of archived date evidence"
+    )
+    dates.add_argument("--config", type=Path, required=True)
+    dates.add_argument("--after-version", type=int, default=0)
+    dates.add_argument("--version-id", type=int, action="append", default=[])
+    dates.add_argument("--limit", type=int, default=100)
+    dates.add_argument("--apply", action="store_true")
+    dates.add_argument("--json", action="store_true")
+    sync_dates = sub.add_parser(
+        "sync-dates", help="resume each serving site's independent date projection"
+    )
+    sync_dates.add_argument("--config", type=Path, required=True)
+    sync_dates.add_argument(
+        "--pending-after-version",
+        type=int,
+        default=0,
+        help="continue a site's pending date review page",
+    )
+    sync_dates.add_argument("--json", action="store_true")
+    shadow = sub.add_parser(
+        "shadow-weekly-dates", help="compare frozen weekly members in a local site copy"
+    )
+    shadow.add_argument("--snapshot-id", required=True)
+    shadow.add_argument(
+        "--bindings", type=Path, help="JSON array of exact version, URL and SHA-256 bindings"
+    )
+    shadow.add_argument("--json", action="store_true")
     for command in ("plan", "run-daily"):
         item = sub.add_parser(command, help=f"{command} the PR #427 six-site daily schedule")
         item.add_argument("--date", default=dt.datetime.now(TIME_ZONE).date().isoformat())
@@ -7851,10 +7928,48 @@ def main(argv: list[str] | None = None) -> int:
             with _exclusive_lock(Path(config["state_root"]).resolve() / "runtime.lock"):
                 hub = _connection_url(Path(config["hub_connection_file"]).expanduser())
                 output = apply_content_hub_schema(hub)
-        elif args.command in {"backfill-materials", "sync-materials", "read-material-original"}:
+        elif args.command == "shadow-weekly-dates":
+            from ai_actuarial.api.services.weekly_updates import shadow_weekly_dates
+            from ai_actuarial.storage import Storage
+
+            bindings = (
+                json.loads(args.bindings.read_text(encoding="utf-8-sig")) if args.bindings else None
+            )
+            storage = Storage.open_existing()
+            try:
+                output = shadow_weekly_dates(storage, args.snapshot_id, bindings=bindings)
+            finally:
+                storage.close()
+        elif args.command in {
+            "backfill-dates",
+            "sync-dates",
+            "backfill-materials",
+            "sync-materials",
+            "read-material-original",
+        }:
             config = _load_config(args.config.resolve())
             hub = _connection_url(Path(config["hub_connection_file"]).expanduser())
-            if args.command == "backfill-materials":
+            if args.command == "backfill-dates":
+                from ai_actuarial.publication_date_hub import backfill_original_dates
+
+                output = backfill_original_dates(
+                    config["data_root"],
+                    database_url=hub,
+                    after=args.after_version,
+                    limit=args.limit,
+                    version_ids=args.version_id,
+                    apply=args.apply,
+                )
+            elif args.command == "sync-dates":
+                if args.pending_after_version < 0:
+                    raise ValueError("pending-after-version must be nonnegative")
+                output = {
+                    "schema_version": 1,
+                    "targets": _sync_original_dates(
+                        config, hub, pending_after_version=args.pending_after_version
+                    ),
+                }
+            elif args.command == "backfill-materials":
                 proof = (
                     json.loads(args.evidence.read_text(encoding="utf-8-sig"))
                     if args.evidence
@@ -8053,13 +8168,15 @@ def main(argv: list[str] | None = None) -> int:
             backlog = output.get("backlog") or {}
             failed = failed or bool(backlog.get("error") or backlog.get("ready_errors"))
             return 2 if failed else 0
-        if args.command == "sync-materials":
+        if args.command in {"sync-dates", "sync-materials"}:
             if any(row.get("error") for row in output["targets"].values()):
                 return 2
             return (
                 3
                 if any(
-                    row.get("pending") or row.get("conflicts") for row in output["targets"].values()
+                    row.get("pending")
+                    or (args.command == "sync-materials" and row.get("conflicts"))
+                    for row in output["targets"].values()
                 )
                 else 0
             )

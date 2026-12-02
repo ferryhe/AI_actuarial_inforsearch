@@ -1613,6 +1613,7 @@ def test_schema_cli_plans_all_migrations_for_an_empty_postgresql_schema(tmp_path
         "0007_feedback.sql",
         "0008_agent_skill_releases.sql",
         "0009_report_materials.sql",
+        "0010_publication_dates.sql",
     ][:POSTGRES_SCHEMA_VERSION]
     assert database_url not in plan_result.stdout
 

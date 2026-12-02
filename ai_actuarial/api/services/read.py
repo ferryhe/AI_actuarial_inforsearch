@@ -246,7 +246,7 @@ def _source_intake(storage: Storage) -> Iterator[tuple[dict[str, Any], str, str 
         snapshots, total = storage.list_weekly_snapshots(limit=100, offset=offset)
         for snapshot in snapshots:
             if snapshot["period_end"] <= closed_at:
-                yield from weekly_intake(storage, snapshot)
+                yield from weekly_intake(storage, snapshot, use_versioned_dates=False)
         offset += len(snapshots)
         if not snapshots or offset >= total:
             break
@@ -410,9 +410,22 @@ def get_file_detail(
             file_data = storage.get_file_with_catalog(url)
         if file_data:
             from ai_actuarial.api.services.files_write import has_local_original
+            from ai_actuarial.publication_date_site import (
+                public_date_decision,
+                site_file_date_projection,
+            )
             from ai_actuarial.report_material_site import site_material_links
 
             file_data["has_local_original"] = has_local_original(file_data)
+            if storage._conn.table_exists("original_date_events"):
+                dates = site_file_date_projection(storage, file_data)
+                if dates:
+                    file_data["date_evidence"] = (
+                        dates
+                        if include_sensitive
+                        else {key: public_date_decision(value) for key, value in dates.items()}
+                    )
+                    file_data["published_time"] = dates["publication"].get("value")
             links = site_material_links(
                 storage, file_data, allow_material_markdown=allow_material_markdown
             )
@@ -426,6 +439,7 @@ def get_file_detail(
         return file_data
     return {
         **{field: file_data.get(field) for field in PUBLIC_FILE_DETAIL_FIELDS},
+        **({"date_evidence": file_data["date_evidence"]} if "date_evidence" in file_data else {}),
         **(
             {"material_links": file_data["material_links"]} if "material_links" in file_data else {}
         ),
@@ -476,6 +490,21 @@ def list_files(
             material_view=query.view == "materials",
             allow_material_markdown=allow_material_markdown,
         )
+        if query.view == "materials" and storage._conn.table_exists("original_date_events"):
+            from ai_actuarial.publication_date_site import (
+                public_date_decision,
+                site_file_date_projection,
+            )
+
+            for row in files:
+                dates = site_file_date_projection(storage, row, material=True)
+                if dates:
+                    row["date_evidence"] = (
+                        dates
+                        if include_sensitive
+                        else {key: public_date_decision(value) for key, value in dates.items()}
+                    )
+                    row["published_time"] = dates["publication"].get("value")
     finally:
         storage.close()
 
@@ -484,6 +513,8 @@ def list_files(
         for row, original in zip(projected, files):
             row["material_key"] = original["material_key"]
             row["material_first_seen"] = original["material_first_seen"]
+            if "date_evidence" in original:
+                row["date_evidence"] = original["date_evidence"]
     return {
         "files": projected,
         "total": total,

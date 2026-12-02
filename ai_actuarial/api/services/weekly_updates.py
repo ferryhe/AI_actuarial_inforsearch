@@ -173,9 +173,6 @@ def eastern_intake_day(first_seen: str | None) -> date | None:
 
 def publication_timing(row: Mapping[str, Any], reviewed: Any = None) -> tuple[str, str | None]:
     """Compare the verified publication date with the Eastern intake day."""
-    acquired_on = eastern_intake_day(row.get("first_seen"))
-    if acquired_on is None:
-        return "other", None
     value = row.get("published_time")
     enrichment = (row.get("bilingual_metadata") or {}).get("hub_enrichment")
     facts = enrichment.get("date_facts") if isinstance(enrichment, dict) else None
@@ -189,20 +186,23 @@ def publication_timing(row: Mapping[str, Any], reviewed: Any = None) -> tuple[st
         fact, value = reviewed, reviewed.get("value")
     if not isinstance(value, str) or len(value) not in {4, 7, 10}:
         return "other", None
-    precision, suffix = {
-        4: ("year", "-01-01"),
-        7: ("month", "-01"),
-        10: ("day", ""),
-    }[len(value)]
     if not (
         isinstance(fact, dict)
         and fact.get("semantic") == "publication"
-        and fact.get("precision") == precision
+        and fact.get("precision") == {4: "year", 7: "month", 10: "day"}[len(value)]
         and fact.get("value") == value
         and isinstance(fact.get("evidence"), str)
         and fact["evidence"].strip()
     ):
         return "other", None
+    return _verified_publication_timing(row, value)
+
+
+def _verified_publication_timing(row, value):
+    acquired_on = eastern_intake_day(row.get("first_seen"))
+    if acquired_on is None:
+        return "other", None
+    suffix = {4: "-01-01", 7: "-01", 10: ""}[len(value)]
     try:
         day = date.fromisoformat(value + suffix)
     except ValueError:
@@ -212,17 +212,94 @@ def publication_timing(row: Mapping[str, Any], reviewed: Any = None) -> tuple[st
     cutoff = acquired_on - timedelta(days=NEW_PUBLICATION_MAX_AGE_DAYS)
     if value < cutoff.isoformat()[: len(value)]:
         return "backfill", value
-    if precision == "day" and day <= acquired_on and re.fullmatch(r"https?://[^\s]+", row["url"]):
+    if not suffix and day <= acquired_on and re.fullmatch(r"https?://[^\s]+", row["url"]):
         return "new", value
     return "other", value
 
 
+_FROZEN_MEMBER_DATES = "weekly_original_dates_v1"
+
+
+def preserve_legacy_weekly_dates(storage, url):
+    """Keep the old public date decision before a normal write supersedes its input."""
+    legacy = storage._conn.execute(
+        "SELECT m.snapshot_id, m.first_seen, s.metadata_json FROM weekly_snapshot_members m "
+        "JOIN weekly_snapshots s ON s.id = m.snapshot_id "
+        "WHERE m.file_url = ? AND s.status IN ('published', 'superseded') "
+        "AND jsonb_typeof(NULLIF(s.metadata_json, '')::jsonb -> ?) IS DISTINCT FROM 'object' "
+        "AND NOT EXISTS (SELECT 1 FROM weekly_legacy_member_dates d "
+        "WHERE (d.snapshot_id, d.file_url) = (m.snapshot_id, m.file_url))",
+        (url, _FROZEN_MEMBER_DATES),
+    ).fetchall()
+    if not legacy:
+        return
+    current = storage.get_file_with_catalog(url)
+    if not current:
+        return
+    for snapshot_id, first_seen, metadata in legacy:
+        reviewed = storage._decode_bilingual_metadata(metadata).get(
+            "weekly_publication_date_evidence"
+        )
+        reviewed_date = reviewed.get(url) if isinstance(reviewed, dict) else None
+        timing, value = (
+            ("other", None)
+            if current.get("deleted_at")
+            else publication_timing({**current, "first_seen": first_seen}, reviewed_date)
+        )
+        storage._conn.execute(
+            "INSERT INTO weekly_legacy_member_dates (snapshot_id, file_url, timing, published_time, source_sha256) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT (snapshot_id, file_url) DO NOTHING",
+            (snapshot_id, url, timing, value, current["sha256"]),
+        )
+
+
+def _weekly_member_date(storage, row, expected=None, *, snapshot=None, frozen_dates=None):
+    from ai_actuarial.publication_date_site import weekly_member_date
+
+    identity, date, first_seen = weekly_member_date(
+        storage,
+        row,
+        expected,
+        snapshot=snapshot,
+        frozen_dates=frozen_dates,
+    )
+    timing, value = "other", None
+    if date["status"] == "verified":
+        timing, value = _verified_publication_timing(
+            {**row, "first_seen": first_seen}, date["value"]
+        )
+    if value and timing == "other":
+        cutoff = eastern_intake_day(first_seen)
+        if cutoff and len(value) == 10 and value > cutoff.isoformat():
+            date = {
+                "evidence": date["evidence"],
+                "status": "pending",
+                "reason": "publication_after_site_intake",
+            }
+            value = None
+    return {
+        "first_seen": first_seen,
+        "snapshot_first_seen": row["first_seen"],
+        "version": identity,
+        "timing": timing,
+        "published_time": value,
+        "date_evidence": date,
+    }
+
+
 def weekly_intake(
-    storage: Storage, snapshot: Mapping[str, Any]
+    storage: Storage, snapshot: Mapping[str, Any], *, use_versioned_dates=True
 ) -> Iterator[tuple[dict[str, Any], str, str | None]]:
-    reviewed_dates = (snapshot.get("metadata") or {}).get("weekly_publication_date_evidence")
+    metadata = snapshot.get("metadata") or {}
+    frozen = metadata.get(_FROZEN_MEMBER_DATES) if use_versioned_dates else None
+    reviewed_dates = metadata.get("weekly_publication_date_evidence")
     if not isinstance(reviewed_dates, dict):
         reviewed_dates = {}
+    prior = {}
+    if use_versioned_dates and not isinstance(frozen, dict):
+        read_legacy_dates = getattr(storage, "get_legacy_weekly_dates", None)
+        if read_legacy_dates is not None:
+            prior = read_legacy_dates(snapshot["id"])
     offset = 0
     while offset < snapshot["file_count"]:
         rows, _ = storage.list_weekly_snapshot_files(
@@ -235,11 +312,80 @@ def weekly_intake(
             break
         offset += len(rows)
         for row in rows:
-            if not row["file_available"]:
+            if isinstance(frozen, dict):
+                member = frozen.get(row["url"])
+                if (
+                    isinstance(member, dict)
+                    and member.get("snapshot_first_seen") == row["first_seen"]
+                ):
+                    yield row, member["timing"], member["published_time"]
+                else:
+                    yield row, "other", None
+            elif row["url"] in prior:
+                yield row, *prior[row["url"]]
+            elif not row["file_available"]:
                 yield row, "other", None
             else:
                 timing, published_time = publication_timing(row, reviewed_dates.get(row["url"]))
                 yield row, timing, published_time
+
+
+def shadow_weekly_dates(storage, snapshot_id, *, bindings=None):
+    """Compare the prior weekly view and a version-bound replay without updating either."""
+    from ai_actuarial.report_material_site import _digest, _positive
+    from ai_actuarial.report_materials import _url
+
+    expected = {}
+    if bindings is not None:
+        if not isinstance(bindings, list):
+            raise ValueError("weekly bindings must be a JSON array")
+        for item in bindings:
+            if not (
+                isinstance(item, dict)
+                and set(item) - {"snapshot_first_seen"} == {"url", "version_id", "sha256"}
+                and isinstance(item["url"], str)
+                and _url(item["url"])
+                and _positive(item["version_id"])
+                and _digest(item["sha256"])
+                and (
+                    "snapshot_first_seen" not in item
+                    or isinstance(item["snapshot_first_seen"], str)
+                )
+                and item["url"] not in expected
+            ):
+                raise ValueError(
+                    "weekly bindings require one exact version, URL and SHA-256 per original"
+                )
+            expected[item["url"]] = item
+    snapshot = storage.get_weekly_snapshot(snapshot_id=snapshot_id)
+    if snapshot is None:
+        raise ValueError("weekly snapshot not found")
+    before = {"new": 0, "backfill": 0, "other": 0}
+    after = before.copy()
+    members = []
+    frozen = (snapshot.get("metadata") or {}).get(_FROZEN_MEMBER_DATES)
+    for row, old_timing, previous in weekly_intake(storage, snapshot):
+        url = row["url"]
+        binding = expected.pop(url, None)
+        if binding and binding.get("snapshot_first_seen", row["first_seen"]) != row["first_seen"]:
+            raise ValueError("weekly membership receipt has a different snapshot first-seen time")
+        member = _weekly_member_date(storage, row, binding, snapshot=snapshot, frozen_dates=frozen)
+        before[old_timing] += 1
+        after[member["timing"]] += 1
+        members.append(
+            {"url": url, "before": {"timing": old_timing, "published_time": previous}, **member}
+        )
+    if expected:
+        raise ValueError("weekly bindings contain a URL outside the snapshot")
+    return {
+        "schema_version": 1,
+        "mode": "shadow",
+        "snapshot_id": snapshot_id,
+        "file_count": snapshot["file_count"],
+        "before": before,
+        "after": after,
+        "members": members,
+    }
 
 
 def weekly_publications(
@@ -362,6 +508,23 @@ def generate_weekly_update_summary(
                         "relative_period": period.relative_period,
                     },
                 }
+                if active_storage._conn.table_exists("original_date_events"):
+                    from ai_actuarial.publication_date_site import (
+                        public_date_decision,
+                        public_version,
+                        weekly_original_fingerprint,
+                    )
+
+                    frozen_dates = {}
+                    for row in members:
+                        member = _weekly_member_date(active_storage, row)
+                        fingerprint = weekly_original_fingerprint(row.get("sha256"))
+                        if fingerprint:
+                            member["original_fingerprint"] = fingerprint
+                        member["version"] = public_version(member["version"])
+                        member["date_evidence"] = public_date_decision(member["date_evidence"])
+                        frozen_dates[row["url"]] = member
+                    summary["metadata"][_FROZEN_MEMBER_DATES] = frozen_dates
                 stored = active_storage.publish_weekly_snapshot(
                     summary,
                     members=members,
