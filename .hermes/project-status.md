@@ -7664,3 +7664,4 @@ Current branch head 4f030be has uncommitted small catalog/Storage variable defau
 - 复审核实了助手近期发表工具遗漏检索主题的情况。近期发表现在保留主题和具名来源，继续按已核实原发日期排序。中英文主题、两种目录工具及原独立探针的验证见 `worker-fix5.md`。
 - 助手近期发表查询的英文主题回退现在识别句尾的发表来源和时间。已验证来源、原发日期排序和主题命中，记录见 `worker-fix6.md`。
 - 助手的最近入库查询现在按主题过滤原件，并沿用首次入库顺序、来源和七天窗口。聚焦回归记录见 `worker-fix7.md`。
+- 资料页测试按桌面和手机当前的日期列及双语标签更新。验证记录见 `worker-check-repair.md`。

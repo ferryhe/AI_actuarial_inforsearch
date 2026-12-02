@@ -70,7 +70,7 @@ def test_database_weekly_period_labels_are_bilingual():
         assert src.count(f'"{key}"') == 2
 
 
-def test_database_desktop_rows_are_content_first_and_always_show_first_seen():
+def test_database_rows_are_content_first_and_show_the_selected_date():
     src = DATABASE_TSX.read_text(encoding="utf-8")
 
     assert "keywords: unknown" in src
@@ -79,14 +79,15 @@ def test_database_desktop_rows_are_content_first_and_always_show_first_seen():
     assert "data-testid={`text-summary-${i}`}" in src
     assert "line-clamp-3" in src
     assert "[overflow-wrap:anywhere]" in src
-    assert (
-        '"material_first_seen" in file ? (file.material_first_seen ?? "") : file.first_seen' in src
-    )
     assert "data-testid={`text-md-${i}`}" not in src
     assert "data-testid={`text-size-${i}`}" not in src
     assert 't("table.md")' not in src
     assert 't("table.size")' not in src
     assert src.count("lg:hidden") >= 2
+
+    for date_test_id in ("text-date-${i}", "text-date-mobile-${i}"):
+        date_cell = src.partition(f"data-testid={{`{date_test_id}`}}")[2].partition("</span>")[0]
+        assert "{dateContent}" in date_cell
 
 
 def test_database_icon_controls_stop_navigation_and_have_accessible_names():
