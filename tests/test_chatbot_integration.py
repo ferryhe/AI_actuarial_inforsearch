@@ -448,7 +448,7 @@ class TestChatbotIntegration(unittest.TestCase):
 
         # First call fails, second succeeds
         mock_client.chat.completions.create.side_effect = [
-            RateLimitError("Rate limit exceeded", response=Mock(), body=None),
+            RateLimitError("Rate limit exceeded", response=_mock_openai_response(429), body=None),
             mock_response,
         ]
 
