@@ -7607,3 +7607,7 @@ Current branch head 4f030be has uncommitted small catalog/Storage variable defau
 
 - 独立工作树 agent/issue-518。验证记录已存入任务证据目录，等待负责人处理。
 - 门禁复验记录已保存至本任务证据目录。
+
+## 2026-12-01 Issue #518 follow-up checkpoint
+
+- 独立工作树 agent/issue-518。验证记录已存任务证据目录，等待负责人继续处理。

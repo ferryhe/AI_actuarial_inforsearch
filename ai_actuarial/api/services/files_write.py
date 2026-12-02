@@ -187,6 +187,10 @@ def _get_local_file(*, db_path: str, url: str) -> tuple[Path, str]:
         file_record = storage.get_file_by_url(url)
     finally:
         storage.close()
+    return _resolve_local_file_record(file_record)
+
+
+def _resolve_local_file_record(file_record: Mapping[str, Any] | None) -> tuple[Path, str]:
     if not file_record or not file_record.get("local_path") or file_record.get("deleted_at"):
         raise FileWriteError("File not found", status_code=404)
 
@@ -202,8 +206,15 @@ def get_downloadable_file(*, db_path: str, url: str) -> tuple[Path, str]:
 def get_previewable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
     """Return a locally stored PDF or image for inline-only browser preview."""
     path, filename = _get_local_file(db_path=db_path, url=url)
+    filename, media_type = _inline_preview_type(path, filename)
+    return path, filename, media_type
+
+
+def _inline_preview_type(path: Path, filename: str) -> tuple[str, str]:
     suffix = Path(filename).suffix.casefold()
-    file_type = _PREVIEW_FILE_TYPES.get(suffix or ".pdf")
+    # Publisher handlers can store a PDF under the request's basename.
+    pdf_handler = suffix in {"", ".ashx"}
+    file_type = _PREVIEW_FILE_TYPES.get(".pdf" if pdf_handler else suffix)
     if file_type is None:
         raise FileWriteError("File type is not supported for inline preview", status_code=415)
 
@@ -218,9 +229,9 @@ def get_previewable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
         valid_content = header.startswith(signature)
     if not valid_content:
         raise FileWriteError("File type is not supported for inline preview", status_code=415)
-    if not suffix:
+    if pdf_handler:
         filename += ".pdf"
-    return path, filename, media_type
+    return filename, media_type
 
 
 def export_catalog(
@@ -571,6 +582,14 @@ def get_rag_file_preview(
             "sha256": file_info.get("sha256", ""),
             "last_modified": file_info.get("last_modified", ""),
         }
+        try:
+            path, filename = _resolve_local_file_record(file_info)
+            _, media_type = _inline_preview_type(path, filename)
+        except (FileWriteError, OSError):
+            pass  # Keep Markdown, chunks and recorded metadata when an original cannot be previewed.
+        else:
+            if media_type == "application/pdf":
+                projected_file_info["content_type"] = media_type
         if not include_sensitive:
             for field in SENSITIVE_FILE_FIELDS:
                 projected_file_info.pop(field, None)
