@@ -3781,8 +3781,17 @@ def test_assistant_recent_reports_use_requested_date_and_keep_source_and_topic(
 
 
 @pytest.mark.parametrize("named_source", (False, True))
+@pytest.mark.parametrize(
+    "method, term, window",
+    (
+        ("catalog_search", "Longevity risk", False),
+        ("recent", "Longevity risk", False),
+        ("recent", None, False),
+        ("recent", None, True),
+    ),
+)
 def test_assistant_recently_collected_topic_sorts_originals_by_first_seen(
-    site_with_dates, named_source
+    site_with_dates, named_source, method, term, window
 ):
     from types import SimpleNamespace
 
@@ -3800,54 +3809,72 @@ def test_assistant_recently_collected_topic_sorts_originals_by_first_seen(
             target="test",
             apply=True,
         )
-    recent_url, revisited_url = URL + "newly-collected", URL + "older-collected-revisited"
-    for url, day, seen in (
-        (recent_url, "2024-11-21", V2_SEEN),
-        (revisited_url, "2026-11-09", V1_SEEN),
+    recent_url, revisited_url, unrelated_url = (
+        URL + "newly-collected",
+        URL + "older-collected-revisited",
+        URL + "unrelated-newest",
+    )
+    for url, day, seen, summary in (
+        (recent_url, "2024-11-21", V2_SEEN, "Longevity risk"),
+        (revisited_url, "2026-11-09", V1_SEEN, "Longevity risk"),
+        (unrelated_url, "2026-11-26", "2026-11-30T12:00:00+00:00", "Capital modelling"),
     ):
         raw, receipt = capture(url, day)
         _write_original(storage, url, raw, receipt, seen)
         storage._conn.execute(
-            "UPDATE catalog_items SET summary = 'Longevity risk' WHERE file_url = ?", (url,)
+            "UPDATE catalog_items SET summary = ? WHERE file_url = ?", (summary, url)
         )
     storage._conn.execute(
         "UPDATE files SET last_seen = ? WHERE url = ?",
         ("2026-11-30T12:00:00+00:00", revisited_url),
     )
     sync()
+    storage._conn.execute("UPDATE files SET source_key = 'cia' WHERE url = ?", (unrelated_url,))
     source_prefix = "SOA " if named_source else ""
+    tool_id = "resources_updates." + method
     model, _ = scripted(
         action(
             action="call",
             skill_id="resources_updates",
-            tool_id="resources_updates.catalog_search",
-            args={"query": source_prefix + "Longevity risk"},
+            tool_id=tool_id,
+            args={"query": source_prefix + term} if term else {},
         )
     )
     calls = []
 
     def execute(tool, args, *_):
-        assert tool.tool_id == "resources_updates.catalog_search"
-        result = executors.catalog_search(SimpleNamespace(storage=storage), args)
+        assert tool.tool_id == tool_id
+        result = getattr(executors, method)(SimpleNamespace(storage=storage), args)
         calls.append((args, result.data))
         return result
 
-    run(
-        message=f"Show me the most recently added {source_prefix}reports about longevity risk.",
-        locale="en",
-        registry=Registry((MANIFEST,), frozenset(tool.executor for tool in MANIFEST.tools)),
-        context=RunContext(
-            principal="reader", scopes=frozenset({"chat.query", "catalog.read", "files.read"})
-        ),
-        model=model,
-        execute=execute,
-        source_options=storage.get_source_options,
-    )
+    message = f"Show me the most recently added {source_prefix}reports about longevity risk."
+    if window:
+        message = (
+            f"Show the {source_prefix}reports about longevity risk first collected "
+            "in the past seven days."
+        )
+    with patch.object(executors, "datetime") as clock:
+        clock.now.return_value = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+        run(
+            message=message,
+            locale="en",
+            registry=Registry((MANIFEST,), frozenset(tool.executor for tool in MANIFEST.tools)),
+            context=RunContext(
+                principal="reader", scopes=frozenset({"chat.query", "catalog.read", "files.read"})
+            ),
+            model=model,
+            execute=execute,
+            source_options=storage.get_source_options,
+        )
     [(args, result)] = calls
     assert args["query"].casefold() == "longevity risk"
     assert args.get("source") == ("soa" if named_source else None)
-    assert result["total"] == 2
-    assert [row["source_url"] for row in result["files"]] == [recent_url, revisited_url]
-    assert "system first collection date" in executors.grounded_answer(
-        "resources_updates.catalog_search", result, "en"
-    )
+    expected = [recent_url] if window else [recent_url, revisited_url]
+    assert result["total"] == len(expected)
+    assert [row["source_url"] for row in result["files"]] == expected
+    assert "system first collection date" in executors.grounded_answer(tool_id, result, "en")
+    if window:
+        assert result["first_seen_from"] == "2026-11-26T12:00:00+00:00"
+        assert result["first_seen_before"] == "2026-12-03T12:00:00+00:00"
+        assert result["source_names"] == [("美国精算师协会", "Society of Actuaries")]

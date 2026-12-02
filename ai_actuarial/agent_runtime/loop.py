@@ -415,7 +415,7 @@ def _catalog_topic(
     return topic
 
 
-def _publication_topic_request(message: str, source: str | None, options: list[dict]) -> str:
+def _recent_topic_request(message: str, source: str | None, options: list[dict]) -> str:
     match = re.search(
         r"\b(?:reports?|materials?|files?|documents?|publications?)\s+"
         r"(?:on|about|regarding|related to)\s+(?P<en>[^;!?。！？；\n]+)"
@@ -428,7 +428,9 @@ def _publication_topic_request(message: str, source: str | None, options: list[d
     topic = match["en"] or match["zh"]
     if period := _past_seven_days(topic):
         topic = re.sub(
-            r"\s+(?:(?:published|released)\s+)?(?:in|over|during|within)\s+(?:the\s+)?$",
+            r"\s+(?:(?:(?:was|were)\s+)?(?:published|released|"
+            r"(?:(?:first|newly)\s+)?(?:collected|added|ingested))\s+)?"
+            r"(?:in|over|during|within)\s+(?:the\s+)?$",
             "",
             topic[: period.start()],
             flags=re.IGNORECASE,
@@ -793,9 +795,9 @@ def run(
         prompt_data["instruction"] += (
             " For first-collected files, use resources_updates.recent with the source if named "
             "and window_days=7 for an explicit rolling seven-day first-collection window. "
-            " For the latest materials or recently published materials, use resources_updates.recent; "
-            "the site selects verified original publication date order. For a topic-specific publication "
-            "list, set query to the topic alone, with the organization in source if named. "
+            " For the latest materials or recently published materials, use resources_updates.recent "
+            "to select verified original publication date order. For either kind of date request, set "
+            "query to the topic alone if named, with the organization in source if named. "
             "Do not use a document finder to determine first_seen order. "
         )
     if selected_target is not None:
@@ -1649,11 +1651,11 @@ def run(
                         )
                         if topic is not None:
                             args["query"] = topic
-                    elif recent_publication:
+                    elif recent_tool and (first_collection or recent_publication):
                         topic = _catalog_topic((recent_query or "").strip(), source, options)
                         if not topic:
                             topic = _catalog_topic(
-                                _publication_topic_request(date_query, source, options),
+                                _recent_topic_request(date_query, source, options),
                                 source,
                                 options,
                             )

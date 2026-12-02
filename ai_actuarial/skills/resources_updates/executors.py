@@ -68,10 +68,11 @@ def recent(facade, args):
     publication_window = "published_time_from" in window
     publication = publication_window or args.get("order_by_publication")
     topic_filter = {}
-    if publication and (query := args.get("query")):
+    if query := args.get("query"):
         topic_filter = {"query": query, "search_markdown_content": False}
+    match_window_sources = publication_window or bool(topic_filter and window)
     rows, total = facade.storage.query_files_with_catalog(
-        limit=None if publication_window else 3,
+        limit=None if match_window_sources else 3,
         order_by="publication_date" if publication else "first_seen",
         order_dir="desc",
         source=source,
@@ -93,7 +94,7 @@ def recent(facade, args):
         }
         for row in rows[:3]
     ]
-    if publication_window:
+    if match_window_sources:
         names = {row["source_key"]: (row["source_name_zh"], row["source_name_en"]) for row in rows}
         window["source_names"] = [names[key] for key in sorted(names)]
     elif window:

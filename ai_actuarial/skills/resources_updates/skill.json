@@ -17,7 +17,7 @@
     },
     {
       "tool_id": "resources_updates.recent",
-      "description": "List latest public materials by verified original publication date, or recently collected originals by first_seen when the question asks about collection. Filter by source organization if named. For publications on a specific topic, set query to the topic alone. Set window_days to 7 for an explicit first-collection window.",
+      "description": "List latest public materials by verified original publication date, or recently collected originals by first_seen when the question asks about collection. Filter by source organization if named. For either date order, set query to the topic alone if named. Set window_days to 7 for an explicit first-collection window.",
       "executor": "resources_updates.recent",
       "arguments_model": "RecentArgs",
       "required_scopes": [
