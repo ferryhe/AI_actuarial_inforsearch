@@ -491,6 +491,14 @@ def _binding_snapshot(
                 raise KBIndexContractError(
                     "missing_chunk", f"chunk count mismatch for set: {chunk_set_id}"
                 )
+            source_version = None
+            if conn.table_exists("report_chunk_versions"):
+                source_row = conn.execute(
+                    "SELECT payload FROM report_chunk_versions WHERE chunk_set_id = ?",
+                    (chunk_set_id,),
+                ).fetchone()
+                if source_row:
+                    source_version = source_row[0]
             file_chunk_ids: list[str] = []
             file_content_hashes: list[str] = []
             for chunk_row in chunk_rows:
@@ -521,6 +529,7 @@ def _binding_snapshot(
                         "file_url": file_url,
                         "profile_id": profile_id,
                         "profile_config_hash": profile_config_hash,
+                        **({"original_version": source_version} if source_version else {}),
                     }
                 )
             if len(file_chunk_ids) != declared_count:
@@ -738,6 +747,11 @@ def build_kb_index(
                 "content": str(chunk["content"]),
                 "token_count": int(chunk["token_count"]),
                 "section_hierarchy": chunk["section_hierarchy"],
+                **(
+                    {"original_version": chunk["original_version"]}
+                    if "original_version" in chunk
+                    else {}
+                ),
             }
             for ordinal, chunk in enumerate(chunks)
         ]

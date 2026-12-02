@@ -1,0 +1,995 @@
+"""Version-bound attachment evidence and the Hub's report material identities."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import unicodedata
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from lxml import etree, html
+from psycopg2.extras import DictCursor, Json
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
+
+from . import content_hub as hub
+from .source_portals import canonical_collection_host
+
+_DOCUMENT = re.compile(r"\.(?:pdf|docx?|pptx?|xlsx?|rtf|txt)(?:$|[/?&#])|dl_file\.php", re.I)
+_PDF = re.compile(r"\bpdf\b", re.I)
+_PDF_FILENAME = re.compile(r"[^/\\]+\.pdf", re.I)
+_CONTACT_NOTE = re.compile(
+    r"(?:publisher |publication |editorial )?contact(?: person| details| information)?"
+    r"(?: (?:updated|changed)[.!]?|:\s*[\w .@’'()+,-]{1,120})",
+    re.I,
+)
+_ERROR_PAGE = re.compile(
+    r"^(404|403|access denied|page not found|just a moment|request rejected|sign in|log in)\b",
+    re.I,
+)
+_HTML = re.compile(rb"<(?:!doctype\s+html|html\b|head\b|body\b|main\b|article\b)", re.I)
+
+
+def _url(value, *, base=None):
+    try:
+        parsed = urlsplit(urljoin(base, value) if base else value)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+        ):
+            return ""
+        if parsed.port == 0:
+            return ""
+        return urlunsplit(
+            (parsed.scheme, parsed.netloc.lower(), parsed.path or "/", parsed.query, "")
+        )
+    except ValueError:
+        return ""
+
+
+def _text(value):
+    return " ".join((value or "").split())
+
+
+def _language_code(value):
+    if not isinstance(value, str):
+        return ""
+    tag = value.strip().lower().replace("_", "-")
+    if not re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{1,8})*", tag):
+        return ""
+    code = tag.partition("-")[0]
+    return code if code not in {"und", "mul", "zxx"} else ""
+
+
+def _title(value):
+    return "".join(c for c in unicodedata.normalize("NFKC", value).casefold() if c.isalnum())
+
+
+def _kind(raw):
+    if raw is None:
+        return "unavailable"
+    if b"%PDF-" in raw[:1024] and not _HTML.search(raw[:1024].split(b"%PDF-", 1)[0]):
+        return "pdf"
+    if _HTML.search(raw[:8192]):
+        return "html"
+    if raw.startswith((b"PK\x03\x04", bytes.fromhex("d0cf11e0a1b11ae1"))):
+        return "office"
+    return "other"
+
+
+def report_link_base(page_url: str, base_href: str | None) -> str:
+    try:
+        return _url(urljoin(page_url, (base_href or "").strip())) or page_url
+    except ValueError:
+        return page_url
+
+
+def _report_page_identity(value):
+    parsed = urlsplit(value)
+    host = parsed.hostname
+    canonical_host = canonical_collection_host(host)
+    if canonical_host == host:
+        return value
+    return parsed._replace(netloc=canonical_host + parsed.netloc[len(host) :]).geturl()
+
+
+def _inside_navigation(node, *, full_page=False):
+    return any(
+        ancestor.tag in {"nav", "footer", "aside"}
+        or (full_page and ancestor.tag == "header")
+        or ancestor.get("role") == "navigation"
+        for ancestor in node.iterancestors()
+    )
+
+
+def _body_anchors(regions, *, full_page):
+    position = 0
+    for region in regions:
+        section = ""
+        for el in region.xpath(
+            ".//h2|.//h3|.//h4|.//a[@href]|.//object[@data]|.//iframe[@src]|.//embed[@src]"
+        ):
+            navigation = _inside_navigation(el, full_page=full_page)
+            if el.tag in {"h2", "h3", "h4"}:
+                if not navigation:
+                    section = _text(el.text_content())[:250]
+                continue
+            position += 1
+            if not navigation:
+                yield position, el, section
+
+
+def _report_document(raw):
+    if _kind(raw) != "html":
+        return None
+    try:
+        try:
+            document = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            document = raw
+        return html.fromstring(document, parser=html.HTMLParser(recover=True, no_network=True))
+    except (etree.ParserError, ValueError):
+        return None
+
+
+def _report_regions(doc):
+    scope = [node for node in doc.xpath('//main|//*[@role="main"]') if not _inside_navigation(node)]
+    if not scope:
+        scope = [node for node in doc.xpath("//article") if not _inside_navigation(node)]
+    selected = set(scope)
+    return [node for node in scope if not any(p in selected for p in node.iterancestors())]
+
+
+def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=False):
+    """Read each physical anchor, including repeated URL/label pairs."""
+    doc = _report_document(raw)
+    if doc is None:
+        return "", "", False, []
+    base = report_link_base(page_url, doc.xpath("string((//base[@href])[1]/@href)"))
+    regions = _report_regions(doc)
+    title = next(
+        (text for node in regions if (text := _text(node.xpath("string((.//h1)[1])")))),
+        _text(doc.xpath("string((//h1)[1])")),
+    )
+    document_title = _text(doc.xpath("string((//title)[1])"))
+    language = _language_code(doc.get("lang"))
+    canonical = doc.xpath('string((//link[@rel="canonical"])[1]/@href)')
+    normalized = _url(canonical, base=base) if canonical else ""
+    identify_page = normalize_url or _report_page_identity
+    page_identity = _url(page_url)
+    valid_page = (
+        bool(title)
+        and bool(normalized)
+        and bool(page_identity)
+        and identify_page(normalized).rstrip("/") == identify_page(page_identity).rstrip("/")
+        and not _DOCUMENT.search(page_url)
+        and not _ERROR_PAGE.search(document_title or title)
+    )
+    tree = doc.getroottree()
+    links = []
+    for position, el, section in _body_anchors(regions or [doc], full_page=not regions):
+        href = el.get("href") or el.get("data") or el.get("src")
+        if not href or href.startswith("#"):
+            continue
+        target = _url(href, base=base)
+        if not target or target == page_url:
+            continue
+        label = _text(el.text_content() or el.get("title"))[:500]
+        mime = el.get("type", "")
+        filename = (el.get("download") or "").strip() if el.tag == "a" else ""
+        pdf_filename = filename if _PDF_FILENAME.fullmatch(filename) else ""
+        pdf_declared = mime.partition(";")[0].strip().lower() == "application/pdf" or bool(
+            pdf_filename
+        )
+        if (
+            pdf_downloads_only
+            and not pdf_declared
+            and (el.tag == "a" or not urlsplit(target).path.lower().endswith(".pdf"))
+        ):
+            continue
+        anchor_language = _language_code(el.get("hreflang"))
+        if not anchor_language and re.search(
+            r"中文版|中文译[本文]|(?:simplified|traditional) Chinese|Chinese translation",
+            label,
+            re.I,
+        ):
+            anchor_language = "zh"
+        links.append(
+            {
+                "position": position,
+                "path": tree.getpath(el),
+                "href": href,
+                "target_url": target,
+                "anchor": label,
+                "section": section,
+                "language": anchor_language or language,
+                "anchor_language": anchor_language,
+                "declared_document": bool(
+                    pdf_declared or _DOCUMENT.search(target) or _PDF.search(f"{label} {mime}")
+                ),
+                **({"download_filename": pdf_filename} if pdf_filename else {}),
+            }
+        )
+    return title, language, valid_page, links
+
+
+def _version(cursor, source):
+    url, digest = source["url"], source["sha256"]
+    cursor.execute(
+        "SELECT v.content_version_id AS version_id, b.cas_relpath, b.byte_size, b.availability, "
+        "EXISTS (SELECT 1 FROM content_versions other WHERE other.url_identity_sha256 = v.url_identity_sha256 "
+        "AND other.content_version_id <> v.content_version_id) AS multiple_versions "
+        "FROM content_versions v LEFT JOIN content_blobs b ON b.sha256 = v.blob_sha256 "
+        "WHERE v.url_identity_sha256 = %s AND v.raw_sha256 = %s AND v.url_value_json::jsonb = %s",
+        (hashlib.sha256(url.encode()).hexdigest(), digest, Json(url)),
+    )
+    row = cursor.fetchone()
+    return {**dict(row), "url": url, "sha256": digest} if row else None
+
+
+def _read_raw(root, record):
+    if not record or record["availability"] != "present":
+        return None, "unavailable"
+    try:
+        path = hub._resolve_artifact(Path(root).resolve(), record["cas_relpath"])
+        raw = path.read_bytes()
+    except (OSError, hub.ContentHubError):
+        return None, "unavailable"
+    if len(raw) != record["byte_size"] or hashlib.sha256(raw).hexdigest() != record["sha256"]:
+        return None, "checksum_mismatch"
+    return raw, "verified"
+
+
+def _read_report_pdf(raw):
+    try:
+        reader = PdfReader(io.BytesIO(raw), strict=False)
+    except (PyPdfError, OSError, ValueError, IndexError, TypeError):
+        return None, ""
+    try:
+        language = _language_code(reader.trailer["/Root"].get("/Lang"))
+    except (PyPdfError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        language = ""
+    return reader, language
+
+
+def _pdf_title_proof(reader, expected):
+    try:
+        title = _title((reader.metadata.title or "") if reader.metadata else "")
+        lines = [_title(line) for line in reader.pages[0].extract_text().splitlines()]
+    except (PyPdfError, OSError, ValueError, IndexError, TypeError):
+        return False
+    if not expected or (title and title != expected):
+        return False
+    cover_lines = [line for line in lines if line]
+    if not cover_lines:
+        return title == expected
+    # A title may span a few cover lines. A later mention in ordinary prose is not title evidence.
+    cover = ""
+    for line in cover_lines[:4]:
+        cover += line
+        if cover == expected:
+            return True
+        if not expected.startswith(cover):
+            break
+    return False
+
+
+def _role(link, page_title, page_language, valid_page, pdf):
+    label = f'{link["anchor"]} {link["section"]}'.lower()
+    if (page_language and link["language"] and link["language"] != page_language) or re.search(
+        r"translat(?:ion|ed)|chinese|español|traduction|译[文本]|中文版", label
+    ):
+        return "translation"
+    if re.search(r"proceedings|compilation|collected papers|chapter|合订|论文集|分篇", label):
+        return "compilation_part"
+    if re.search(r"related|references?|further reading|相关|参考", label):
+        return "related"
+    if re.search(r"\b(?:appendix|supplement|data table|spreadsheet)\b|附录|补充材料", label):
+        return "attachment"
+    expected = _title(page_title)
+    if (
+        valid_page
+        and pdf is not None
+        and len(expected) >= 12
+        and _title(link["anchor"]) == expected
+        and _pdf_title_proof(pdf, expected)
+    ):
+        return "primary"
+    return "unclassified"
+
+
+def _public_member(cursor, version_id):
+    cursor.execute(
+        "SELECT m.version_id, m.material_id, m.role, v.url_value_json, v.raw_sha256, "
+        "EXISTS (SELECT 1 FROM content_versions other WHERE other.url_identity_sha256 = v.url_identity_sha256 "
+        "AND other.content_version_id <> v.content_version_id) AS multiple_versions "
+        "FROM report_material_members m JOIN content_versions v "
+        "ON v.content_version_id = m.version_id WHERE m.version_id = %s",
+        (version_id,),
+    )
+    row = dict(cursor.fetchone())
+    row["url"] = json.loads(row.pop("url_value_json"))
+    row["sha256"] = row.pop("raw_sha256").strip()
+    return row
+
+
+def _member(cursor, version_id):
+    cursor.execute("SELECT * FROM report_material_members WHERE version_id = %s", (version_id,))
+    return cursor.fetchone()
+
+
+def _introduction_core(raw, url):
+    doc = _report_document(raw)
+    if doc is None:
+        return None
+    regions = _report_regions(doc)
+    if not regions:
+        return None
+    for region in regions:
+        for node in region.xpath(
+            ".//address[not(ancestor::address)] | .//p[not(ancestor::address)]"
+        ):
+            if node.tag != "address" and not _CONTACT_NOTE.fullmatch(_text(node.text_content())):
+                continue
+            if node.xpath(".//object|.//embed|.//iframe|.//img|.//audio|.//video"):
+                continue
+            if any(
+                not href.lower().startswith(("mailto:", "tel:"))
+                for href in node.xpath(".//a[@href]/@href")
+            ):
+                continue
+            node.drop_tree()
+        # Ignore indentation around blocks affected by an added or removed contact note.
+        if region.text and region.text.isspace():
+            region.text = None
+        for child in region:
+            if child.tail and child.tail.isspace():
+                child.tail = None
+    return (
+        _text(doc.xpath("string((//title)[1])")),
+        report_link_base(url, doc.xpath("string((//base[@href])[1]/@href)")),
+        tuple(html.tostring(region, encoding="unicode", with_tail=False) for region in regions),
+    )
+
+
+def _earlier_unpaired_introduction(
+    cursor, root, page, raw, title, language, possible, normalize_url
+):
+    if not page["multiple_versions"] or not language:
+        return None
+    normalize = normalize_url or (lambda url: url)
+    targets = {link["target_url"] for link in possible}
+    possible_urls = set(map(normalize, targets))
+    if len(possible_urls) != 1:
+        return None
+    cursor.execute(
+        "SELECT p.content_version_id AS version_id, p.raw_sha256 AS sha256, "
+        "m.material_id, b.cas_relpath, b.byte_size, b.availability "
+        "FROM content_versions p JOIN content_blobs b ON b.sha256 = p.blob_sha256 "
+        "JOIN report_material_members m ON m.version_id = p.content_version_id "
+        "WHERE p.url_identity_sha256 = %s AND p.url_value_json::jsonb = %s "
+        "AND p.content_version_id < %s AND m.role = 'introduction' "
+        "AND NOT EXISTS (SELECT 1 FROM report_material_members body "
+        "WHERE body.material_id = m.material_id AND body.role = 'body') "
+        "AND EXISTS (SELECT 1 FROM report_attachment_evidence e "
+        "WHERE e.page_version_id = p.content_version_id AND e.target_version_id IS NULL "
+        "AND e.payload->>'reason' IN ('not_in_hub', 'retrieval_failed') "
+        "AND e.payload->>'target_url' = ANY(%s))",
+        (
+            hashlib.sha256(page["url"].encode()).hexdigest(),
+            Json(page["url"]),
+            page["version_id"],
+            sorted(targets),
+        ),
+    )
+    previous = cursor.fetchall()
+    if not previous:
+        return None
+    core = _introduction_core(raw, page["url"])
+    if core is None:
+        return None
+    matches = set()
+    for record in previous:
+        record["sha256"] = record["sha256"].strip()
+        old, check = _read_raw(root, record)
+        if check != "verified":
+            continue
+        old_title, old_language, valid, links = parse_report_links(
+            old, page["url"], normalize_url=normalize_url
+        )
+        if not valid or old_title != title or old_language != language:
+            continue
+        old_targets = {
+            normalize(link["target_url"])
+            for link in links
+            if _title(link["anchor"]) == _title(title)
+            and _role(link, title, language, True, None) == "unclassified"
+        }
+        if old_targets != possible_urls or _introduction_core(old, page["url"]) != core:
+            continue
+        matches.add(record["material_id"])
+        if len(matches) > 1:
+            return None
+    return next(iter(matches), None)
+
+
+def _primary_material_id(cursor, page, body_id, earlier_introduction):
+    page_id = page["version_id"]
+    cursor.execute(
+        "SELECT e.page_version_id, e.target_version_id FROM report_attachment_evidence e "
+        "JOIN content_versions p ON p.content_version_id = e.page_version_id "
+        "WHERE e.payload->>'role' = 'primary' AND e.payload->>'status' = 'confirmed' "
+        "AND (e.page_version_id = %s OR (e.target_version_id = %s AND p.url_value_json::jsonb <> %s)) "
+        "AND NOT (e.page_version_id = %s AND e.target_version_id = %s) LIMIT 1",
+        (page_id, body_id, Json(page["url"]), page_id, body_id),
+    )
+    if cursor.fetchone() is not None:
+        return None
+    introduction, body = _member(cursor, page_id), _member(cursor, body_id)
+    if introduction and introduction["material_id"] != page_id and body is None:
+        # An introduction group can acquire its first body after the pages are matched.
+        cursor.execute(
+            "SELECT 1 FROM report_material_members WHERE material_id = %s AND role = 'body' LIMIT 1",
+            (introduction["material_id"],),
+        )
+        if cursor.fetchone() is not None:
+            return None
+    if earlier_introduction is not None and body is None:
+        if introduction is None:
+            return earlier_introduction
+        if introduction["role"] == "introduction" and introduction["material_id"] == page_id:
+            cursor.execute(
+                "SELECT 1 FROM report_material_members WHERE material_id = %s AND version_id <> %s LIMIT 1",
+                (page_id, page_id),
+            )
+            if cursor.fetchone() is None:
+                return earlier_introduction
+    if not (introduction and body and introduction["material_id"] != body["material_id"]):
+        return (
+            introduction["material_id"]
+            if introduction
+            else body["material_id"] if body else body_id
+        )
+    if introduction["material_id"] != page_id or introduction["role"] != "introduction":
+        return None
+    # Only a provisional singleton may rejoin the group of its own earlier, verified introduction.
+    cursor.execute(
+        "SELECT 1 FROM report_attachment_evidence e "
+        "JOIN content_versions p ON p.content_version_id = e.page_version_id "
+        "JOIN report_material_members m ON m.version_id = e.page_version_id "
+        "WHERE e.target_version_id = %s AND e.page_version_id <> %s "
+        "AND e.payload->>'role' = 'primary' AND e.payload->>'status' = 'confirmed' "
+        "AND p.url_value_json::jsonb = %s AND m.material_id = %s "
+        "AND NOT EXISTS (SELECT 1 FROM report_material_members sibling "
+        "WHERE sibling.material_id = %s AND sibling.version_id <> %s) LIMIT 1",
+        (body_id, page_id, Json(page["url"]), body["material_id"], page_id, page_id),
+    )
+    return body["material_id"] if cursor.fetchone() else None
+
+
+def _put_member(cursor, version_id, material_id, role):
+    cursor.execute(
+        "INSERT INTO report_material_members (version_id, material_id, role) "
+        "VALUES (%s, %s, %s) ON CONFLICT (version_id) DO UPDATE "
+        "SET material_id = excluded.material_id, role = excluded.role "
+        "WHERE (report_material_members.material_id, report_material_members.role) "
+        "IS DISTINCT FROM (excluded.material_id, excluded.role) RETURNING version_id",
+        (version_id, material_id, role),
+    )
+    return cursor.fetchone() is not None
+
+
+def _put_aliases(cursor, material_id, *version_ids):
+    aliases = []
+    for alias_id in version_ids:
+        if alias_id == material_id:
+            continue
+        cursor.execute(
+            "INSERT INTO report_material_aliases (alias_id, material_id) VALUES (%s, %s) "
+            "ON CONFLICT DO NOTHING RETURNING alias_id",
+            (alias_id, material_id),
+        )
+        if cursor.fetchone():
+            aliases.append({"alias_id": alias_id, "material_id": material_id})
+    return aliases
+
+
+def _assign_primary(cursor, page_id, body_id, material_id):
+    changed = [
+        _public_member(cursor, version_id)
+        for version_id, role in ((page_id, "introduction"), (body_id, "body"))
+        if _put_member(cursor, version_id, material_id, role)
+    ]
+    return changed, _put_aliases(cursor, material_id, page_id, body_id)
+
+
+def _candidate_links(
+    cursor, root, page, title, language, valid_page, anchors, fetches, normalize_url
+):
+    candidates = {
+        anchor["target_url"]: (
+            normalize_url(anchor["target_url"]) if normalize_url else anchor["target_url"]
+        )
+        for anchor in anchors
+    }
+    urls = list(set(candidates.values()))
+    cursor.execute(
+        "SELECT url_value_json::jsonb #>> '{}' AS url, EXISTS ("
+        "SELECT 1 FROM source_file_observations o WHERE o.content_version_id = v.content_version_id "
+        "AND (o.legacy_metadata_json::jsonb->>'content_type' ILIKE '%%pdf%%' "
+        "OR o.legacy_metadata_json::jsonb->>'detected_kind' = 'pdf')) AS pdf "
+        "FROM content_versions v WHERE url_identity_sha256 = ANY(%s)",
+        ([hashlib.sha256(url.encode()).hexdigest() for url in urls],),
+    )
+    archived = cursor.fetchall()
+    known = {row["url"] for row in archived}
+    known_documents = {row["url"] for row in archived if row["pdf"]}
+    inspected = {}
+    evidence = []
+    for anchor in anchors:
+        target_url = candidates[anchor["target_url"]]
+        fetch = fetches.get(target_url)
+        if not anchor["declared_document"] and not fetch and target_url not in known_documents:
+            continue
+        if target_url not in inspected:
+            target = _version(cursor, fetch) if fetch and fetch.get("sha256") else None
+            raw, check = _read_raw(root, target)
+            kind = _kind(raw)
+            pdf, pdf_language = _read_report_pdf(raw) if kind == "pdf" else (None, "")
+            inspected[target_url] = target, check, kind, pdf, pdf_language
+        target, check, kind, pdf, pdf_language = inspected[target_url]
+        status, reason = "pending", "version_unproven"
+        anchor_language = anchor["anchor_language"]
+        language_conflict = bool(
+            pdf_language and anchor_language and pdf_language != anchor_language
+        )
+        link_language = pdf_language or anchor["language"]
+        role = (
+            "unclassified"
+            if language_conflict
+            else _role({**anchor, "language": link_language}, title, language, valid_page, pdf)
+        )
+        if fetch and fetch.get("status") == "fetched" and target is None:
+            status, reason = "pending", "awaiting_hub_version"
+        elif not fetch and target_url not in known:
+            status, reason = "missing", "not_in_hub"
+        elif fetch and fetch["status"] in {"source_recheck_required", "retrieval_failed"}:
+            status, reason = "pending", fetch["status"]
+        elif fetch and fetch.get("status") != "fetched":
+            status, reason = "unavailable", (
+                "returned_html" if fetch.get("actual_type") == "html" else str(fetch["status"])
+            )
+        elif target and check != "verified":
+            status, reason = "unavailable", check
+        elif target and kind == "html":
+            status, reason = "unavailable", "returned_html"
+        elif target and kind != "pdf" and anchor.get("download_filename"):
+            status, reason = "unavailable", "declared_pdf_mismatch"
+        elif language_conflict:
+            status, reason = "pending", "language_conflict"
+        elif target and kind in {"pdf", "office", "other"}:
+            if role == "unclassified":
+                status, reason = "pending", "role_unproven"
+            else:
+                status, reason = "confirmed", "verified_source_and_target"
+        evidence.append(
+            {
+                **{
+                    key: val
+                    for key, val in anchor.items()
+                    if key not in {"anchor_language", "declared_document"}
+                },
+                **({"pdf_language": pdf_language} if pdf_language else {}),
+                **({"anchor_language": anchor_language} if language_conflict else {}),
+                "language": link_language,
+                "role": role,
+                "status": status,
+                "reason": reason,
+                "page_url": page["url"],
+                "page_sha256": page["sha256"],
+                "page_title": title,
+                "page_language": language,
+                "page_version_id": page["version_id"],
+                "page_multiple_versions": page["multiple_versions"],
+                "target_version_id": target["version_id"] if target else None,
+                "target_multiple_versions": target["multiple_versions"] if target else None,
+                "target_sha256": target["sha256"] if target else None,
+                "resolved_url": fetch.get("url") if fetch else None,
+                "response_url": (fetch or {}).get("response_url"),
+                "actual_type": kind if target else (fetch or {}).get("actual_type", "unavailable"),
+                "observed_sha256": (fetch or {}).get("observed_sha256"),
+                **(
+                    {"retrieval_error": fetch["retrieval_error"]}
+                    if fetch and fetch.get("retrieval_error")
+                    else {}
+                ),
+                "provenance": (fetch or {}).get("provenance")
+                or ("normal_discovery" if fetch else None),
+            }
+        )
+    return evidence
+
+
+def observe_report_page(
+    root,
+    source,
+    fetches,
+    *,
+    database_url=None,
+    schema=hub.HUB_SCHEMA,
+    live=False,
+    capture_finished=True,
+    apply=False,
+    normalize_url=None,
+):
+    """Inspect an archived page; apply only exact observed target evidence."""
+    connection = hub._connect(database_url)
+    try:
+        with connection.cursor(cursor_factory=DictCursor) as cursor:
+            hub._require_current_schema(cursor, hub._validate_schema(schema))
+            page = _version(cursor, source)
+            raw, check = _read_raw(root, page)
+            if raw is None or _kind(raw) != "html":
+                return {
+                    "changed": False,
+                    "links": [],
+                    "page_status": check if raw is None else "non_html",
+                }
+            title, language, valid_page, anchors = parse_report_links(
+                raw, page["url"], normalize_url=normalize_url
+            )
+            evidence = _candidate_links(
+                cursor, root, page, title, language, valid_page, anchors, fetches, normalize_url
+            )
+            if not evidence:
+                return {"changed": False, "links": [], "page_status": check}
+            writing = live or apply
+            if writing:
+                # Assignment and revision order share a lock so committed revisions cannot overtake.
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"report-materials:{schema}",),
+                )
+            candidates = {
+                item["target_version_id"]
+                for item in evidence
+                if item["role"] == "primary" and item["status"] == "confirmed"
+            }
+            expected_title = _title(title)
+            possible = [
+                item
+                for item in evidence
+                if valid_page
+                and len(expected_title) >= 12
+                and item["role"] in {"primary", "unclassified"}
+                and _title(item["anchor"]) == expected_title
+            ]
+            possible_urls = {item["target_url"] for item in possible}
+            if normalize_url:
+                possible_urls = set(map(normalize_url, possible_urls))
+            unresolved = any(
+                item["reason"]
+                in {
+                    "awaiting_hub_version",
+                    "version_unproven",
+                    "source_recheck_required",
+                    "checksum_mismatch",
+                    "language_conflict",
+                }
+                or (item["reason"] == "unavailable" and item["target_version_id"] is not None)
+                or (item["reason"] == "retrieval_failed" and len(possible_urls) > 1)
+                for item in possible
+            )
+            paused = not capture_finished and any(
+                item["status"] in {"missing", "unavailable"} for item in possible
+            )
+            missing_historical = not live and any(item["status"] == "missing" for item in possible)
+            awaiting_primary = len(candidates) == 1 and (unresolved or paused or missing_historical)
+            # A paused discovery may expose a genuinely new page with one missing body.
+            # A pending retry or competing attachment cannot reserve that page's key.
+            standalone_statuses = {"missing", "unavailable"} if capture_finished else {"missing"}
+            standalone = (
+                live
+                and not candidates
+                and not unresolved
+                and (capture_finished or len(possible_urls) <= 1)
+                and any(
+                    item["status"] in standalone_statuses
+                    or (capture_finished and item["reason"] == "retrieval_failed")
+                    for item in (possible or evidence)
+                )
+            )
+            pair = len(candidates) == 1 and not awaiting_primary
+            earlier_introduction = (
+                _earlier_unpaired_introduction(
+                    cursor, root, page, raw, title, language, possible, normalize_url
+                )
+                if standalone or pair
+                else None
+            )
+            members, aliases = [], []
+            confirmed = None
+            if pair:
+                body_id = next(iter(candidates))
+                material_id = _primary_material_id(cursor, page, body_id, earlier_introduction)
+                if material_id is not None:
+                    confirmed = body_id
+                    if writing:
+                        members, aliases = _assign_primary(
+                            cursor, page["version_id"], body_id, material_id
+                        )
+            if standalone:
+                page_id = page["version_id"]
+                material_id = earlier_introduction or page_id
+                if _member(cursor, page_id) is None and _put_member(
+                    cursor, page_id, material_id, "introduction"
+                ):
+                    members.append(_public_member(cursor, page_id))
+                    aliases = _put_aliases(cursor, material_id, page_id)
+            for link in evidence:
+                if (
+                    missing_historical
+                    and awaiting_primary
+                    and link in possible
+                    and link["status"] == "missing"
+                ):
+                    link["status"] = "pending"
+                if link["role"] == "primary" and link["target_version_id"] != confirmed:
+                    link.update(
+                        role="unclassified",
+                        status="pending",
+                        reason=(
+                            "awaiting_candidate_evidence"
+                            if awaiting_primary
+                            else "conflicting_primary_version"
+                        ),
+                    )
+            if not writing:
+                return {"changed": False, "links": evidence, "page_status": check}
+            added = []
+            for link in evidence:
+                key = hashlib.sha256(
+                    json.dumps(link, ensure_ascii=False, sort_keys=True).encode()
+                ).hexdigest()
+                cursor.execute(
+                    "INSERT INTO report_attachment_evidence "
+                    "(evidence_key, page_version_id, target_version_id, anchor_position, payload) "
+                    "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING evidence_key",
+                    (
+                        key,
+                        page["version_id"],
+                        link["target_version_id"],
+                        link["position"],
+                        Json(link),
+                    ),
+                )
+                if cursor.fetchone():
+                    added.append({**link, "evidence_key": key})
+            if added or members or aliases:
+                cursor.execute(
+                    "SELECT COALESCE(MAX(revision), 0) + 1 AS next FROM report_material_events"
+                )
+                revision = cursor.fetchone()["next"]
+                cursor.execute(
+                    "INSERT INTO report_material_events (revision, payload) VALUES (%s, %s)",
+                    (revision, Json({"members": members, "aliases": aliases, "links": added})),
+                )
+        connection.commit()
+        return {
+            "changed": bool(added or members or aliases),
+            "links": evidence,
+            "page_status": check,
+        }
+    finally:
+        connection.close()
+
+
+def read_report_artifact(root, version_id, raw_sha256, *, database_url=None, schema=hub.HUB_SCHEMA):
+    """Read one known Hub original, its exact Markdown, and its preserved evidence."""
+    connection = hub._connect(database_url)
+    try:
+        with connection.cursor(cursor_factory=DictCursor) as cursor:
+            hub._require_current_schema(cursor, hub._validate_schema(schema))
+            cursor.execute(
+                "SELECT url_value_json AS url FROM content_versions "
+                "WHERE content_version_id = %s AND raw_sha256 = %s",
+                (version_id, raw_sha256),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            url = json.loads(row["url"])
+            record = _version(cursor, {"url": url, "sha256": raw_sha256})
+            raw, status = _read_raw(root, record)
+            cursor.execute(
+                "SELECT payload FROM report_attachment_evidence "
+                "WHERE page_version_id = %s OR target_version_id = %s "
+                "ORDER BY anchor_position, evidence_key",
+                (version_id, version_id),
+            )
+            links = [row["payload"] for row in cursor.fetchall()]
+    finally:
+        connection.close()
+    exact = hub.content_hub_read_version(url, raw_sha256, database_url, schema=schema)
+    return {
+        **exact,
+        "blob_available": raw is not None,
+        "raw_bytes": raw,
+        "original_status": status,
+        "actual_type": _kind(raw),
+        "links": links,
+    }
+
+
+def material_projection_page(after, *, database_url=None, schema=hub.HUB_SCHEMA, limit=100):
+    connection = hub._connect(database_url)
+    try:
+        with connection.cursor() as cursor:
+            hub._require_current_schema(cursor, hub._validate_schema(schema))
+            cursor.execute(
+                "SELECT revision, payload FROM report_material_events WHERE revision > %s "
+                "ORDER BY revision LIMIT %s",
+                (after, limit),
+            )
+            return [{"revision": rev, **payload} for rev, payload in cursor.fetchall()]
+    finally:
+        connection.close()
+
+
+def _historical_fetches(evidence):
+    if evidence is None:
+        return {}
+    if not isinstance(evidence, dict) or evidence.get("schema_version") != 1:
+        raise ValueError("report evidence schema_version must be 1")
+    result = {}
+    pages = evidence.get("pages")
+    if not isinstance(pages, list):
+        raise ValueError("report evidence pages must be an array")
+    for page in pages:
+        source = (page["url"], page["sha256"])
+        if not _url(source[0]) or not hub._HASH_RE.fullmatch(source[1]) or source in result:
+            raise ValueError("invalid or duplicate report evidence source")
+        fetches = {}
+        for target in page["targets"]:
+            requested = target["target_url"]
+            if not (
+                _url(requested)
+                and _url(target["resolved_url"])
+                and hub._HASH_RE.fullmatch(target["sha256"])
+                and isinstance(target["provenance"], str)
+                and target["provenance"].strip()
+                and requested not in fetches
+            ):
+                raise ValueError("invalid or duplicate report target evidence")
+            fetches[requested] = {
+                "status": "fetched",
+                "url": target["resolved_url"],
+                "sha256": target["sha256"],
+                "provenance": target["provenance"],
+            }
+        result[source] = fetches
+    return result
+
+
+def _unmatched_proof(source, version_id, requested, capture, reason):
+    return {
+        "status": "pending",
+        "reason": reason,
+        "page_version_id": version_id,
+        "page_url": source[0],
+        "page_sha256": source[1],
+        "target_url": requested,
+        "resolved_url": capture["url"],
+        "target_sha256": capture["sha256"],
+        "provenance": capture["provenance"],
+    }
+
+
+def backfill_materials(
+    root,
+    *,
+    database_url=None,
+    schema=hub.HUB_SCHEMA,
+    after=0,
+    limit=100,
+    evidence=None,
+    apply=False,
+):
+    """Read a stable bounded archive page; preview is the default."""
+    if after < 0 or not 1 <= limit <= 1000:
+        raise ValueError("after-version must be nonnegative and limit must be 1–1000")
+    proof = _historical_fetches(evidence)
+    proof_versions = {}
+    connection = hub._connect(database_url)
+    try:
+        with connection.cursor() as cursor:
+            hub._require_current_schema(cursor, hub._validate_schema(schema))
+            cursor.execute(
+                "SELECT content_version_id, url_value_json, raw_sha256 FROM content_versions "
+                "WHERE content_version_id > %s ORDER BY content_version_id LIMIT %s",
+                (after, limit + 1),
+            )
+            versions = cursor.fetchall()
+            if proof:
+                cursor.execute(
+                    "SELECT url_value_json, raw_sha256, MIN(content_version_id) "
+                    "FROM content_versions WHERE url_identity_sha256 = ANY(%s) "
+                    "GROUP BY url_value_json, raw_sha256",
+                    ([hashlib.sha256(url.encode()).hexdigest() for url, _ in proof],),
+                )
+                for encoded_url, sha, version in cursor.fetchall():
+                    url = json.loads(encoded_url)
+                    proof_versions.setdefault(url, {})[sha] = version
+    finally:
+        connection.close()
+    output = {
+        "schema_version": 1,
+        "mode": "apply" if apply else "preview",
+        "has_more": len(versions) > limit,
+        "next_after_version": after,
+        "pages_changed": 0,
+        "matched": [],
+        "missing": [],
+        "pending": [],
+        "unavailable_pages": [],
+    }
+    for version_id, encoded_url, sha in versions[:limit]:
+        output["next_after_version"] = version_id
+        url = json.loads(encoded_url)
+        if not isinstance(url, str) or not sha:
+            continue
+        source = (url, sha)
+        source_proof = proof.get(source, {})
+        result = observe_report_page(
+            root,
+            {"url": url, "sha256": sha},
+            source_proof,
+            database_url=database_url,
+            schema=schema,
+            apply=apply,
+        )
+        output["pages_changed"] += int(result["changed"])
+        page_status = result["page_status"]
+        if page_status in {"unavailable", "checksum_mismatch"}:
+            output["unavailable_pages"].append(
+                {
+                    "version_id": version_id,
+                    "url": url,
+                    "sha256": sha,
+                    "status": page_status,
+                }
+            )
+        for link in result["links"]:
+            status = {"confirmed": "matched", "missing": "missing"}.get(link["status"], "pending")
+            output[status].append(link)
+        observed_targets = {link["target_url"] for link in result["links"]}
+        for requested in sorted(source_proof.keys() - observed_targets):
+            reason = (
+                "source_anchor_unmatched" if page_status == "verified" else f"source_{page_status}"
+            )
+            output["pending"].append(
+                _unmatched_proof(source, version_id, requested, source_proof[requested], reason)
+            )
+    for source, proposed in proof.items():
+        known = proof_versions.get(source[0])
+        if known and source[1] in known:
+            continue
+        if known:
+            # A stale hash belongs with its URL's first archived version in the pagination order.
+            if not after < min(known.values()) <= output["next_after_version"]:
+                continue
+            reason = "source_version_unmatched"
+        else:
+            if output["has_more"]:
+                continue
+            reason = "source_url_unmatched"
+        output["pending"].extend(
+            _unmatched_proof(source, None, requested, capture, reason)
+            for requested, capture in proposed.items()
+        )
+    return output

@@ -721,8 +721,17 @@ def _write_item(
 def _write_item_locked(
     storage: Any, manager: Any, item: dict[str, Any], data_root: Path, kb_ids: list[str]
 ) -> tuple[dict[str, Any], bool]:
+    record_version = getattr(storage, "record_hub_file_version", None)
     if _existing_is_current(storage, item, kb_ids):
         existing = storage.get_file_with_catalog(item["url"])
+        if record_version is not None:
+            record_version(
+                item["url"],
+                item["content_version_id"],
+                item["raw_sha256"],
+                existing,
+                received=False,
+            )
         return (
             {
                 "url": item["url"],
@@ -783,6 +792,8 @@ def _write_item_locked(
         if source_site is not None:
             source_site = _normalize_aict_display_name(source_site)
         with storage.transaction(immediate=True):
+            if record_version is not None:
+                storage._lock_postgres_key("file", item["url"])
             before = storage._ready_data_builder_metadata_snapshot(item["url"])
             storage._conn.execute(
                 "UPDATE files SET published_time = COALESCE(?, published_time), source_site = ? "
@@ -803,11 +814,19 @@ def _write_item_locked(
                 status="ok",
             )
             _update_catalog_source_site(storage, item["url"], source_site)
-        row = storage.get_file_with_catalog(item["url"])
-        if not row or row.get("sha256") != item["raw_sha256"]:
-            raise RuntimeError("metadata-only target update failed exact URL/raw-SHA readback")
-        if not _existing_is_current(storage, item, kb_ids):
-            raise RuntimeError("metadata-only target update failed Hub metadata/date readback")
+            row = storage.get_file_with_catalog(item["url"])
+            if not row or row.get("sha256") != item["raw_sha256"]:
+                raise RuntimeError("metadata-only target update failed exact URL/raw-SHA readback")
+            if not _existing_is_current(storage, item, kb_ids):
+                raise RuntimeError("metadata-only target update failed Hub metadata/date readback")
+            if record_version is not None:
+                record_version(
+                    item["url"],
+                    item["content_version_id"],
+                    item["raw_sha256"],
+                    existing_before_write,
+                    received=False,
+                )
         return (
             {
                 "url": item["url"],
@@ -838,22 +857,23 @@ def _write_item_locked(
     local_path = _verified_existing_blob(storage, item["raw_sha256"], len(item["raw_bytes"]))
     if local_path is None:
         local_path = _write_cas(data_root, item["raw_bytes"], item["raw_sha256"])
-    existing = storage.get_file_with_catalog(item["url"])
-    source_site = item.get("source_site")
-    if source_site is None and existing:
-        source_site = existing.get("source_site")
-    if source_site is not None:
-        source_site = _normalize_aict_display_name(source_site)
-    effective_published_time = item.get("published_time")
-    if effective_published_time is None and existing:
-        effective_published_time = existing.get("published_time")
-
     # Keep old deployed Storage signatures compatible. The outer transaction
     # ensures the narrowly scoped reactivation joins the native upserts.
     with storage.transaction(immediate=True):
         storage.upsert_blob(
             item["raw_sha256"], str(local_path), len(item["raw_bytes"]), item["content_type"]
         )
+        if record_version is not None:
+            storage._lock_postgres_key("file", item["url"])
+        existing = storage.get_file_with_catalog(item["url"])
+        source_site = item.get("source_site")
+        if source_site is None and existing:
+            source_site = existing.get("source_site")
+        if source_site is not None:
+            source_site = _normalize_aict_display_name(source_site)
+        effective_published_time = item.get("published_time")
+        if effective_published_time is None and existing:
+            effective_published_time = existing.get("published_time")
         storage.upsert_file(
             item["url"],
             item["raw_sha256"],
@@ -891,6 +911,8 @@ def _write_item_locked(
             status="ok",
         )
         _update_catalog_source_site(storage, item["url"], source_site)
+        if record_version is not None:
+            record_version(item["url"], item["content_version_id"], item["raw_sha256"], existing)
         memberships = {kb_id: manager.add_files_to_kb(kb_id, [item["url"]]) for kb_id in kb_ids}
 
     row = storage.get_file_with_catalog(item["url"])
@@ -4690,6 +4712,10 @@ def main() -> int:
             isinstance(payload, dict) and payload.get("operation") == "sync_article_interpretation"
         ):
             result = apply_article_interpretation(payload)
+        elif isinstance(payload, dict) and payload.get("operation") == "sync_report_materials":
+            from ai_actuarial.report_material_site import apply_material_projection
+
+            result = apply_material_projection(payload)
         elif isinstance(payload, dict) and payload.get("operation") == "sync_source_portals":
             result = apply_source_portals(payload)
         elif (

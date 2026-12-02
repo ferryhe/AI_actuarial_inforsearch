@@ -209,6 +209,8 @@ class RAGRetriever:
 
         # Format results with citations
         formatted_results = []
+        proof_inputs = []
+        published_versions = {}
         for result in search_results:
             metadata = result["metadata"]
 
@@ -216,20 +218,43 @@ class RAGRetriever:
             if metadata.get("_deleted", False):
                 continue
 
-            formatted_results.append(
-                {
-                    "content": metadata.get("content", ""),
-                    "metadata": {
-                        "filename": metadata.get("filename") or metadata.get("title") or "unknown",
-                        "kb_id": kb_id,
-                        "kb_name": kb.name,
-                        "similarity_score": result["score"],
-                        "chunk_id": metadata.get("chunk_id", ""),
-                        "file_url": metadata.get("file_url", ""),
-                        **self._index_source_cache[kb_id],
-                    },
-                }
+            content = metadata.get("content", "")
+            url = metadata.get("file_url", "")
+            chunk_id = metadata.get("chunk_id", "")
+            version = metadata.get("original_version")
+            output = {
+                "filename": metadata.get("filename") or metadata.get("title") or "unknown",
+                "kb_id": kb_id,
+                "kb_name": kb.name,
+                "similarity_score": result["score"],
+                "chunk_id": chunk_id,
+                "file_url": url,
+                **self._index_source_cache[kb_id],
+            }
+            formatted_results.append({"content": content, "metadata": output})
+            if (
+                isinstance(url, str)
+                and isinstance(chunk_id, str)
+                and isinstance(content, str)
+                and (chunk_id.startswith(("cs_", f"{kb_id}:{url}:")) or isinstance(version, dict))
+            ):
+                key = (url, chunk_id, content)
+                proof_inputs.append((output, key))
+                if isinstance(version, dict):
+                    published_versions[key] = version
+
+        if proof_inputs:
+            from ai_actuarial.report_material_site import read_chunk_versions
+
+            proven = read_chunk_versions(
+                self.storage.database,
+                (key for _, key in proof_inputs),
+                published_versions=published_versions,
+                data_root=getattr(self.storage, "data_root", None),
             )
+            for output, key in proof_inputs:
+                if key in proven:
+                    output["original_version"] = proven[key]
 
         return formatted_results
 

@@ -1,17 +1,33 @@
 from __future__ import annotations
 
 import hashlib
+from base64 import b64decode
+from io import BytesIO
 from pathlib import Path
 
+import pytest
 import yaml
 from fastapi.testclient import TestClient
+from pypdf import PdfWriter
 
 from ai_actuarial.api.app import create_app
 from ai_actuarial.storage import Storage
 from tests.postgres_helpers import postgres_url_for_path
 
-PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
-PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\0" * 4
+
+def _sample_pdf() -> bytes:
+    output = BytesIO()
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    writer.write(output)
+    return output.getvalue()
+
+
+PDF_BYTES = _sample_pdf()
+PNG_BYTES = b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+)
+HTML_BYTES = b"<!doctype html><title>Publisher error</title><p>Expected %PDF-1.4</p>"
 
 
 def _build_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, dict[str, str]]:
@@ -159,6 +175,28 @@ def test_anonymous_can_preview_but_cannot_download(tmp_path: Path, monkeypatch) 
     assert download.status_code == 401
 
 
+def test_file_detail_reports_original_availability_without_disclosing_path(
+    tmp_path: Path, monkeypatch
+) -> None:
+    client, seed = _build_client(tmp_path, monkeypatch)
+    file_url = seed["file_url"]
+    for headers in ({}, _headers(seed["read_only_credential"])):
+        response = client.get("/api/files/detail", params={"url": file_url}, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["file"]["has_local_original"] is True
+        assert "local_path" not in response.json()["file"]
+        assert "sha256" not in response.json()["file"]
+
+    (tmp_path / "files" / "preview.pdf").unlink()
+    response = client.get("/api/files/detail", params={"url": file_url})
+    assert response.status_code == 200
+    assert response.json()["file"]["has_local_original"] is False
+    assert "local_path" not in response.json()["file"]
+    assert (
+        client.get("/api/rag/files/preview/raw", params={"file_url": file_url}).status_code == 404
+    )
+
+
 def test_guest_can_preview_inline_png(tmp_path: Path, monkeypatch) -> None:
     client, seed = _build_client(tmp_path, monkeypatch)
 
@@ -174,41 +212,117 @@ def test_guest_can_preview_inline_png(tmp_path: Path, monkeypatch) -> None:
     assert response.headers["content-disposition"].startswith("inline;")
 
 
-def test_raw_preview_rejects_unknown_and_mismatched_file_types(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("filename", "declared_type", "is_pdf"),
+    [
+        ("asset", "application/pdf", True),
+        ("asset", "application/octet-stream", True),
+        ("download.ashx", "application/pdf", True),
+        ("download.ASHX", "application/octet-stream", True),
+        ("dispatch.do", "application/pdf", True),
+        ("asset.php", "application/octet-stream", True),
+        ("document.aspx", "application/octet-stream", True),
+        ("publisher.bin", "application/octet-stream", True),
+        ("preview.PDF", "application/octet-stream", True),
+        ("legacy.png", "application/octet-stream", True),
+        ("asset", "application/pdf", False),
+        ("download.ashx", "application/pdf", False),
+        ("download.ashx", "application/octet-stream", False),
+        ("dispatch.do", "application/pdf", False),
+    ],
+)
+def test_inline_pdf_preview_checks_bytes_and_preserves_original(
+    tmp_path: Path, monkeypatch, filename: str, declared_type: str, is_pdf: bool
+) -> None:
     client, seed = _build_client(tmp_path, monkeypatch)
+    url = f"https://example.test/research/{filename}?id=7"
+    path = tmp_path / "files" / filename
+    raw = PDF_BYTES if is_pdf else HTML_BYTES
+    path.write_bytes(raw)
+    storage = Storage(postgres_url_for_path(seed["db_path"]))
+    try:
+        storage.insert_file(
+            url=url,
+            sha256=hashlib.sha256(raw).hexdigest(),
+            title="Publisher download",
+            source_site="example.test",
+            source_page_url="https://example.test",
+            original_filename=filename,
+            local_path=str(path),
+            bytes=len(raw),
+            content_type=declared_type,
+        )
+    finally:
+        storage.close()
+
+    user = _headers(seed["read_only_credential"])
+    metadata = client.get("/api/rag/files/preview", params={"file_url": url}, headers=user)
+    assert metadata.status_code == 200
+    assert metadata.json()["file_info"]["original_filename"] == filename
+    assert metadata.json()["file_info"]["content_type"] == (
+        "application/pdf" if is_pdf else declared_type
+    )
+    original = client.get("/api/rag/files/preview/raw", params={"file_url": url}, headers=user)
+    assert original.status_code == (200 if is_pdf else 415)
+    assert client.get("/api/download", params={"url": url}, headers=user).status_code == 403
+    if is_pdf:
+        assert original.content == raw
+        assert original.headers["content-type"].startswith("application/pdf")
+        inline_name = filename if Path(filename).suffix.casefold() == ".pdf" else f"{filename}.pdf"
+        assert original.headers["content-disposition"] == f'inline; filename="{inline_name}"'
+        ranged = client.get(
+            "/api/rag/files/preview/raw",
+            params={"file_url": url},
+            headers={**user, "Range": "bytes=0-4"},
+        )
+        assert (ranged.status_code, ranged.content) == (206, b"%PDF-")
+    download = client.get(
+        "/api/download", params={"url": url}, headers=_headers(seed["admin_credential"])
+    )
+    assert (download.status_code, download.content) == (200, raw)
+    assert download.headers["content-disposition"] == f'attachment; filename="{filename}"'
+    assert path.read_bytes() == raw
+    storage = Storage(postgres_url_for_path(seed["db_path"]))
+    try:
+        original_record = storage.get_file_by_url(url)
+        assert original_record["content_type"] == declared_type
+        assert original_record["original_filename"] == filename
+        assert original_record["sha256"] == hashlib.sha256(raw).hexdigest()
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize(
+    ("filename", "raw"),
+    [
+        ("preview.svg", b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'),
+        ("preview.png", HTML_BYTES),
+        ("preview.pdf", PNG_BYTES),
+        ("preview.do", PNG_BYTES),
+    ],
+)
+def test_raw_preview_rejects_unknown_and_mismatched_file_types(
+    tmp_path: Path, monkeypatch, filename: str, raw: bytes
+) -> None:
+    client, seed = _build_client(tmp_path, monkeypatch)
+    path = tmp_path / "files" / filename
+    path.write_bytes(raw)
     storage = Storage(postgres_url_for_path(seed["db_path"]))
     try:
         storage._conn.execute(
-            "UPDATE files SET original_filename = ? WHERE url = ?",
-            ("preview.svg", seed["file_url"]),
+            "UPDATE files SET original_filename = ?, local_path = ?, sha256 = ?, bytes = ? WHERE url = ?",
+            (filename, str(path), hashlib.sha256(raw).hexdigest(), len(raw), seed["file_url"]),
         )
         storage._conn.commit()
     finally:
         storage.close()
 
-    unsupported = client.get(
+    response = client.get(
         "/api/rag/files/preview/raw",
         params={"file_url": seed["file_url"]},
         headers=_headers(seed["guest_credential"]),
     )
-    assert unsupported.status_code == 415
-
-    storage = Storage(postgres_url_for_path(seed["db_path"]))
-    try:
-        storage._conn.execute(
-            "UPDATE files SET original_filename = ? WHERE url = ?",
-            ("preview.png", seed["file_url"]),
-        )
-        storage._conn.commit()
-    finally:
-        storage.close()
-
-    mismatched = client.get(
-        "/api/rag/files/preview/raw",
-        params={"file_url": seed["file_url"]},
-        headers=_headers(seed["guest_credential"]),
-    )
-    assert mismatched.status_code == 415
+    assert response.status_code == 415
 
 
 def test_raw_preview_rejects_deleted_file(tmp_path: Path, monkeypatch) -> None:
@@ -231,6 +345,9 @@ def test_raw_preview_rejects_deleted_file(tmp_path: Path, monkeypatch) -> None:
 
     assert response.status_code == 404
     assert str(tmp_path) not in response.text
+    detail = client.get("/api/files/detail", params={"url": seed["file_url"]}).json()["file"]
+    assert detail["has_local_original"] is False
+    assert "local_path" not in detail
 
 
 def test_raw_preview_rejects_path_outside_managed_data_root(tmp_path: Path, monkeypatch) -> None:
@@ -240,8 +357,8 @@ def test_raw_preview_rejects_path_outside_managed_data_root(tmp_path: Path, monk
     storage = Storage(postgres_url_for_path(seed["db_path"]))
     try:
         storage._conn.execute(
-            "UPDATE files SET local_path = ? WHERE url = ?",
-            (str(outside_path), seed["file_url"]),
+            "UPDATE files SET local_path = ?, content_type = ? WHERE url = ?",
+            (str(outside_path), "application/octet-stream", seed["file_url"]),
         )
         storage._conn.commit()
     finally:
@@ -255,6 +372,18 @@ def test_raw_preview_rejects_path_outside_managed_data_root(tmp_path: Path, monk
 
     assert response.status_code == 403
     assert str(outside_path) not in response.text
+    metadata = client.get(
+        "/api/rag/files/preview",
+        params={"file_url": seed["file_url"]},
+        headers=_headers(seed["guest_credential"]),
+    )
+    assert metadata.status_code == 200
+    assert metadata.json()["file_info"]["content_type"] == "application/octet-stream"
+    assert str(outside_path) not in metadata.text
+    detail = client.get("/api/files/detail", params={"url": seed["file_url"]})
+    assert detail.status_code == 200
+    assert detail.json()["file"]["has_local_original"] is False
+    assert str(outside_path) not in detail.text
 
 
 def test_raw_preview_supports_head_and_ranges_and_rejects_invalid_range(

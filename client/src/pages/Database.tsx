@@ -58,6 +58,8 @@ interface FileItem {
   source_name_en?: string;
   content_type: string;
   first_seen: string;
+  material_key?: string;
+  material_first_seen?: string | null;
   last_seen: string;
   category: string | null;
   keywords: unknown;
@@ -197,13 +199,13 @@ const fileListCache = new FilesCache();
 let databaseMetaCache: CachedMetaEntry | null = null;
 const databaseScrollCache = new ScrollCache();
 
-function getCachedFiles(key: string): FilesResponse | null {
-  const entry = fileListCache.get(key);
+function getCachedFiles(scope: number, key: string): FilesResponse | null {
+  const entry = fileListCache.get(scope + ":" + key);
   return entry ? entry.data : null;
 }
 
-function setCachedFiles(key: string, data: FilesResponse): void {
-  fileListCache.set(key, { data, timestamp: Date.now() });
+function setCachedFiles(scope: number, key: string, data: FilesResponse): void {
+  fileListCache.set(scope + ":" + key, { data, timestamp: Date.now() });
 }
 
 function getCachedMeta(): CachedMetaEntry | null {
@@ -243,9 +245,21 @@ function normalizeCategories(items: Array<string | CategoryOption> | undefined):
 }
 
 export default function DatabasePage() {
+  const { readerScope } = useAuth();
+  if (readerScope === null) {
+    return (
+      <div className="flex justify-center py-16" aria-busy="true">
+        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" aria-hidden="true" />
+      </div>
+    );
+  }
+  return <ScopedDatabasePage key={readerScope} readerScope={readerScope} />;
+}
+
+function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
   const { t, lang } = useTranslation();
   const { permissions, isLoading: authLoading } = useAuth();
-  const canDeleteFiles = permissions.includes("files.delete");
+  const mayDeleteFiles = permissions.includes("files.delete");
   const canDownloadFiles = permissions.includes("files.download");
   const canExportFiles = permissions.includes("export.read");
   const canExportFull = permissions.includes("export.full");
@@ -257,8 +271,11 @@ export default function DatabasePage() {
     initialStateRef.current = parseDatabaseQueryState(searchStr);
   }
   const initialState = initialStateRef.current;
+  const [view, setView] = useState(initialState.view);
+  const canDeleteFiles = mayDeleteFiles && view === "files";
+  const canSwitchView = !initialState.snapshotId && !initialState.firstSeenFrom && !initialState.firstSeenBefore;
   const initialRequestKey = buildFilesParams(initialState).toString();
-  const initialCachedFiles = getCachedFiles(initialRequestKey);
+  const initialCachedFiles = getCachedFiles(readerScope, initialRequestKey);
   const initialCachedMeta = getCachedMeta();
 
   const [files, setFiles] = useState<FileItem[]>(initialCachedFiles?.files || []);
@@ -302,10 +319,11 @@ export default function DatabasePage() {
       return;
     }
     setOffset(0);
-  }, [debouncedQuery, source, category, includeDeleted, orderBy, orderDir]);
+  }, [debouncedQuery, source, category, includeDeleted, orderBy, orderDir, view]);
 
   const requestState: DatabaseQueryState = {
     offset,
+    view,
     query: debouncedQuery,
     source,
     category,
@@ -368,6 +386,7 @@ export default function DatabasePage() {
     async ({ targetOffset = offset, forceNetwork = false }: { targetOffset?: number; forceNetwork?: boolean } = {}) => {
       const targetState: DatabaseQueryState = {
         offset: targetOffset,
+        view,
         query: debouncedQuery,
         source,
         category,
@@ -379,7 +398,7 @@ export default function DatabasePage() {
         firstSeenBefore: initialState.firstSeenBefore,
       };
       const targetKey = buildFilesParams(targetState).toString();
-      const availableCached = getCachedFiles(targetKey);
+      const availableCached = getCachedFiles(readerScope, targetKey);
       const cached = forceNetwork ? null : availableCached;
       const isCurrentRequest = targetOffset === offset;
 
@@ -400,7 +419,7 @@ export default function DatabasePage() {
 
       try {
         const data = await apiGet<FilesResponse>(`/api/files?${targetKey}`);
-        setCachedFiles(targetKey, data);
+        setCachedFiles(readerScope, targetKey, data);
 
         if (isCurrentRequest && requestId === fetchSeqRef.current) {
           const next = resolveCachedListLoadState<FileItem>(data, null);
@@ -424,7 +443,7 @@ export default function DatabasePage() {
         }
       }
     },
-    [offset, debouncedQuery, source, category, authLoading, canDeleteFiles, includeDeleted, orderBy, orderDir]
+    [offset, debouncedQuery, source, category, authLoading, canDeleteFiles, includeDeleted, orderBy, orderDir, view, readerScope]
   );
 
   useEffect(() => {
@@ -569,7 +588,7 @@ export default function DatabasePage() {
 
   function exportCsv() {
     if (requestState.includeDeleted) return;
-    const params = buildFilesParams({ ...requestState, offset: 0 });
+    const params = buildFilesParams({ ...requestState, offset: 0, view: "files" });
     params.set("format", "csv");
     downloadExport(`/api/export?${params.toString()}`);
   }
@@ -581,7 +600,7 @@ export default function DatabasePage() {
       .replace("{deleted}", deleted)
       .replace("{internal}", internal);
     if (!window.confirm(confirmation)) return;
-    const params = buildFilesParams({ ...requestState, offset: 0 });
+    const params = buildFilesParams({ ...requestState, offset: 0, view: "files" });
     params.set("format", "csv");
     if (includeInternalExportFields) params.set("include_internal", "true");
     downloadExport(`/api/export/full?${params.toString()}`);
@@ -628,6 +647,21 @@ export default function DatabasePage() {
           <p className="text-muted-foreground mt-1 text-sm">{t("db.subtitle")}</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap justify-end">
+          {canSwitchView && (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedUrls([]);
+                setIncludeDeleted(false);
+                setOffset(0);
+                setView(view === "materials" ? "files" : "materials");
+              }}
+              className="min-h-[48px] rounded-lg border border-border bg-card px-3 py-2 text-xs font-medium hover:bg-muted"
+              data-testid="button-switch-database-view"
+            >
+              {t(view === "materials" ? "db.view_originals" : "db.view_materials")}
+            </button>
+          )}
           {canExportFiles && (
             <>
               <button
@@ -844,7 +878,7 @@ export default function DatabasePage() {
       )}
 
       <div className="text-xs text-muted-foreground">
-        {t("db.showing")} {total > 0 ? offset + 1 : 0}–{Math.min(offset + PAGE_SIZE, total)} {t("db.of")} {total} {t("db.files")}
+        {t("db.showing")} {total > 0 ? offset + 1 : 0}–{Math.min(offset + PAGE_SIZE, total)} {t("db.of")} {total} {t(view === "materials" ? "db.materials" : "db.files")}
       </div>
 
       {loading ? (
@@ -904,7 +938,7 @@ export default function DatabasePage() {
             const isDeleted = !!file.deleted_at;
             const isSelected = selectedUrls.includes(file.url);
             const displayName = getCanonicalDisplayName({ ...file, title: metadata.title }, t("dashboard.untitled_material"));
-            const displayDate = file.first_seen;
+            const displayDate = "material_first_seen" in file ? (file.material_first_seen ?? "") : file.first_seen;
             const categoryText = normalizePublicCategory(metadata.category)
               .split(";")
               .map((name) => categoryDisplayName(name.trim(), lang))
@@ -917,7 +951,7 @@ export default function DatabasePage() {
 
             return (
               <motion.div
-                key={file.url}
+                key={file.material_key || file.url}
                 custom={i}
                 variants={fadeUp}
                 initial="hidden"

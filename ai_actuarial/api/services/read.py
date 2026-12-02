@@ -60,6 +60,7 @@ SENSITIVE_FILE_FIELDS: tuple[str, ...] = (
 FILE_LIST_FIELDS: tuple[str, ...] = PUBLIC_FILE_LIST_FIELDS + SENSITIVE_FILE_FIELDS
 
 PUBLIC_FILE_DETAIL_FIELDS: tuple[str, ...] = PUBLIC_FILE_LIST_FIELDS + (
+    "has_local_original",
     "catalog_status",
     "catalog_version",
     "catalog_processed_at",
@@ -92,6 +93,7 @@ class FileListQuery:
     first_seen_from: str | None
     first_seen_before: str | None
     snapshot_id: str
+    view: str = "files"
 
 
 def _parse_first_seen_boundary(value: str, *, field: str) -> tuple[str, datetime]:
@@ -145,6 +147,14 @@ def parse_file_list_query(raw_query: Mapping[str, str | None]) -> FileListQuery:
         if parsed_from >= parsed_before:
             raise FileListValidationError("first_seen_from must be before first_seen_before")
 
+    view = str(raw_query.get("view", "files") or "files")
+    if view not in {"files", "materials"}:
+        raise FileListValidationError("Invalid view")
+    snapshot_id = str(raw_query.get("snapshot_id", "") or "").strip()
+    include_deleted = str(raw_query.get("include_deleted", "false") or "false").lower() == "true"
+    if snapshot_id or has_period_boundary or include_deleted:
+        view = "files"
+
     return FileListQuery(
         limit=parse_int_clamped(
             raw_query.get("limit", 20), default=20, min_value=1, max_value=1000
@@ -157,10 +167,11 @@ def parse_file_list_query(raw_query: Mapping[str, str | None]) -> FileListQuery:
         query=str(raw_query.get("query", "") or ""),
         source=str(raw_query.get("source", "") or ""),
         category=str(raw_query.get("category", "") or ""),
-        include_deleted=str(raw_query.get("include_deleted", "false") or "false").lower() == "true",
+        include_deleted=include_deleted,
         first_seen_from=first_seen_from,
         first_seen_before=first_seen_before,
-        snapshot_id=str(raw_query.get("snapshot_id", "") or "").strip(),
+        snapshot_id=snapshot_id,
+        view=view,
     )
 
 
@@ -377,7 +388,12 @@ def list_source_portals(*, db_path: str) -> dict[str, list[dict[str, Any]]]:
 
 
 def get_file_detail(
-    *, db_path: str, url: str = "", file_id: int | None = None, include_sensitive: bool = False
+    *,
+    db_path: str,
+    url: str = "",
+    file_id: int | None = None,
+    include_sensitive: bool = False,
+    allow_material_markdown: bool = True,
 ) -> dict[str, Any] | None:
     storage = Storage(db_path)
     try:
@@ -392,13 +408,28 @@ def get_file_detail(
             )
         else:
             file_data = storage.get_file_with_catalog(url)
+        if file_data:
+            from ai_actuarial.api.services.files_write import has_local_original
+            from ai_actuarial.report_material_site import site_material_links
+
+            file_data["has_local_original"] = has_local_original(file_data)
+            links = site_material_links(
+                storage, file_data, allow_material_markdown=allow_material_markdown
+            )
+            if links:
+                file_data["material_links"] = links
     finally:
         storage.close()
     if not file_data:
         return None
     if include_sensitive:
         return file_data
-    return {field: file_data.get(field) for field in PUBLIC_FILE_DETAIL_FIELDS}
+    return {
+        **{field: file_data.get(field) for field in PUBLIC_FILE_DETAIL_FIELDS},
+        **(
+            {"material_links": file_data["material_links"]} if "material_links" in file_data else {}
+        ),
+    }
 
 
 def get_file_markdown(*, db_path: str, url: str) -> dict[str, Any]:
@@ -421,7 +452,11 @@ def get_file_markdown(*, db_path: str, url: str) -> dict[str, Any]:
 
 
 def list_files(
-    *, db_path: str, query: FileListQuery, include_sensitive: bool = False
+    *,
+    db_path: str,
+    query: FileListQuery,
+    include_sensitive: bool = False,
+    allow_material_markdown: bool = True,
 ) -> dict[str, Any]:
     storage = Storage(db_path)
     try:
@@ -438,12 +473,19 @@ def list_files(
             first_seen_before=query.first_seen_before,
             snapshot_id=query.snapshot_id,
             exclude_urls=SOURCE_PORTAL_URLS,
+            material_view=query.view == "materials",
+            allow_material_markdown=allow_material_markdown,
         )
     finally:
         storage.close()
 
+    projected = project_database_files(files, include_sensitive=include_sensitive)
+    if query.view == "materials":
+        for row, original in zip(projected, files):
+            row["material_key"] = original["material_key"]
+            row["material_first_seen"] = original["material_first_seen"]
     return {
-        "files": project_database_files(files, include_sensitive=include_sensitive),
+        "files": projected,
         "total": total,
         "limit": query.limit,
         "offset": query.offset,

@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from ..deps import AuthContext, require_permissions
+from ..deps import AuthContext, public_permissions_for_request, require_permissions
 from ..services.read import (
     FileListValidationError,
     get_dashboard_stats,
@@ -43,6 +43,12 @@ def _get_db_path(request: Request):
     if not db_path:
         raise HTTPException(status_code=500, detail="Database path is unavailable")
     return db_path
+
+
+def _can_read_markdown(request: Request, auth: AuthContext) -> bool:
+    return "markdown.read" in auth.permissions or "markdown.read" in public_permissions_for_request(
+        request
+    )
 
 
 def _get_active_task_count(request: Request) -> int:
@@ -147,6 +153,7 @@ def api_files(
         db_path=_get_db_path(request),
         query=query,
         include_sensitive=_can_view_sensitive_file_fields(auth),
+        allow_material_markdown=_can_read_markdown(request, auth),
     )
 
 
@@ -177,6 +184,7 @@ def api_file_detail(
         url=url,
         file_id=file_id,
         include_sensitive=_can_view_sensitive_file_fields(auth),
+        allow_material_markdown=_can_read_markdown(request, auth),
     )
     if not file_data:
         return JSONResponse(status_code=404, content={"error": "File not found"})

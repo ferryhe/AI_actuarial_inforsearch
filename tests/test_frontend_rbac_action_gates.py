@@ -71,7 +71,8 @@ def test_database_sensitive_controls_are_permission_gated():
     assert "setStoredAuthToken" not in src
     assert "window.prompt" not in src
     assert 'import { useAuth } from "@/context/AuthContext";' in src
-    assert 'const canDeleteFiles = permissions.includes("files.delete");' in src
+    assert 'const mayDeleteFiles = permissions.includes("files.delete");' in src
+    assert 'const canDeleteFiles = mayDeleteFiles && view === "files";' in src
     assert 'const canDownloadFiles = permissions.includes("files.download");' in src
     assert 'const canExportFiles = permissions.includes("export.read");' in src
     assert 'const canExportFull = permissions.includes("export.full");' in src

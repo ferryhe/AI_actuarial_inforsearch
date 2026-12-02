@@ -321,6 +321,13 @@ class IndexingPipeline:
             # Get file metadata
             file_info = self._get_file_info(file_url)
 
+            from ai_actuarial.report_material_site import chunk_source_version
+
+            original = chunk_source_version(
+                self.storage,
+                self.storage.get_file_with_catalog(file_url),
+                hashlib.sha256(markdown_content.encode()).hexdigest(),
+            )
             # Chunk the markdown
             metadata = {
                 "file_url": file_url,
@@ -364,6 +371,7 @@ class IndexingPipeline:
                     "embedding_hash": embedding_hash,
                     "title": file_info.get("title", ""),
                     "source_site": file_info.get("source_site", ""),
+                    **({"original_version": original} if original else {}),
                 }
                 chunk_metadata.append(chunk_meta)
 

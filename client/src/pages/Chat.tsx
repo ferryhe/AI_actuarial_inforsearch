@@ -135,6 +135,11 @@ function CitationCard({ citation, index }: { citation: Citation; index: number }
         {citation.kb_name && (
           <p className="text-muted-foreground mt-0.5">{citation.kb_name}</p>
         )}
+        {citation.original_version && (
+          <p className="text-muted-foreground mt-0.5" title={citation.original_version.raw_sha256}>
+            {t("chat.original_version")} {citation.original_version.content_version_id}
+          </p>
+        )}
         <div className="mt-2">
           <RetrievalIndicators
             semanticRelevance100={citation.semantic_relevance_100}
@@ -261,6 +266,11 @@ function RetrievedBlocks({ blocks }: { blocks: RetrievedBlock[] }) {
                 <strong className="text-foreground">{filename}</strong>
                 <span className="rounded-full bg-muted px-2 py-0.5 text-muted-foreground">KB: {kbName}</span>
                 <span className="rounded-full bg-muted px-2 py-0.5 text-muted-foreground">Chunk: {block.chunk_id || "n/a"}</span>
+                {block.original_version && (
+                  <span className="text-muted-foreground" title={block.original_version.raw_sha256}>
+                    {t("chat.original_version")} {block.original_version.content_version_id}
+                  </span>
+                )}
                 <RetrievalIndicators
                   semanticRelevance100={block.semantic_relevance_100}
                   keywordRelevance100={block.keyword_relevance_100}

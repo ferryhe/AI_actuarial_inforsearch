@@ -31,8 +31,8 @@ class FileWriteError(Exception):
         self.status_code = status_code
 
 
-_PREVIEW_FILE_TYPES = {
-    ".pdf": ("application/pdf", b"%PDF-"),
+_PDF_MEDIA_TYPE = "application/pdf"
+_PREVIEW_IMAGE_TYPES = {
     ".png": ("image/png", b"\x89PNG\r\n\x1a\n"),
     ".jpg": ("image/jpeg", b"\xff\xd8\xff"),
     ".jpeg": ("image/jpeg", b"\xff\xd8\xff"),
@@ -46,25 +46,33 @@ def _config_data() -> dict[str, Any]:
     return load_yaml(get_sites_config_path(), default={})
 
 
-def _download_dir() -> Path:
+def _download_dir(*, data_root: Path | None = None) -> Path:
     config = _config_data()
     raw = str((config.get("paths") or {}).get("download_dir", "data/files"))
-    return resolve_data_path(raw, data_root=resolve_data_root(config))
+    return resolve_data_path(raw, data_root=data_root or resolve_data_root(config))
 
 
-def _resolve_local_path(local_path: str | None) -> Path | None:
+def _resolve_local_path(local_path: str | None, *, download_dir: Path | None = None) -> Path | None:
     raw = str(local_path or "").strip()
     if not raw:
         return None
     p = Path(raw)
     if p.is_absolute():
         return p.resolve()
-    base_dir = _download_dir()
+    base_dir = download_dir or _download_dir()
     candidate = (base_dir.parent / p).resolve()
-    if candidate.exists():
-        return candidate
-    fallback = (base_dir / p).resolve()
-    return fallback
+    return candidate if candidate.exists() else (base_dir / p).resolve()
+
+
+def resolve_local_original_path(local_path: str, *, download_dir: Path | None = None) -> Path:
+    """Find the same approved original used by downloads and inline previews."""
+    directory = download_dir or _download_dir()
+    resolved = _resolve_local_path(local_path, download_dir=directory)
+    if resolved is None or not resolved.is_file():
+        raise FileWriteError("File not found on disk (path resolution failed)", status_code=404)
+    if not resolved.is_relative_to(directory.parent.resolve()):
+        raise FileWriteError("Forbidden", status_code=403)
+    return resolved
 
 
 def _query_files_for_export(
@@ -179,21 +187,14 @@ def _get_local_file(*, db_path: str, url: str) -> tuple[Path, str]:
         file_record = storage.get_file_by_url(url)
     finally:
         storage.close()
+    return _resolve_local_file_record(file_record)
+
+
+def _resolve_local_file_record(file_record: Mapping[str, Any] | None) -> tuple[Path, str]:
     if not file_record or not file_record.get("local_path") or file_record.get("deleted_at"):
         raise FileWriteError("File not found", status_code=404)
 
-    resolved = _resolve_local_path(file_record.get("local_path"))
-    if resolved is None or not resolved.is_file():
-        raise FileWriteError("File not found on disk (path resolution failed)", status_code=404)
-
-    data_root = _download_dir().parent.resolve()
-    try:
-        is_within = os.path.commonpath([str(data_root), str(resolved)]) == str(data_root)
-    except ValueError:
-        is_within = False
-    if not is_within:
-        raise FileWriteError("Forbidden", status_code=403)
-
+    resolved = resolve_local_original_path(file_record["local_path"])
     filename = str(file_record.get("original_filename") or resolved.name or "download.bin")
     return resolved, filename
 
@@ -202,16 +203,35 @@ def get_downloadable_file(*, db_path: str, url: str) -> tuple[Path, str]:
     return _get_local_file(db_path=db_path, url=url)
 
 
+def has_local_original(file_record: Mapping[str, Any]) -> bool:
+    """Report local original availability without revealing its storage path."""
+    try:
+        path, _ = _resolve_local_file_record(file_record)
+        with path.open("rb"):
+            return True
+    except (FileWriteError, OSError):
+        return False
+
+
 def get_previewable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
     """Return a locally stored PDF or image for inline-only browser preview."""
     path, filename = _get_local_file(db_path=db_path, url=url)
-    file_type = _PREVIEW_FILE_TYPES.get(Path(filename).suffix.casefold())
+    filename, media_type = _inline_preview_type(path, filename)
+    return path, filename, media_type
+
+
+def _inline_preview_type(path: Path, filename: str) -> tuple[str, str]:
+    suffix = Path(filename).suffix.casefold()
+    with path.open("rb") as stream:
+        header = stream.read(12)
+    if header.startswith(b"%PDF-"):
+        return (filename if suffix == ".pdf" else f"{filename}.pdf"), _PDF_MEDIA_TYPE
+
+    file_type = _PREVIEW_IMAGE_TYPES.get(suffix)
     if file_type is None:
         raise FileWriteError("File type is not supported for inline preview", status_code=415)
 
     media_type, signature = file_type
-    with path.open("rb") as stream:
-        header = stream.read(12)
     if signature is None:
         valid_content = header[:4] == b"RIFF" and header[8:12] == b"WEBP"
     elif isinstance(signature, tuple):
@@ -220,7 +240,7 @@ def get_previewable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
         valid_content = header.startswith(signature)
     if not valid_content:
         raise FileWriteError("File type is not supported for inline preview", status_code=415)
-    return path, filename, media_type
+    return filename, media_type
 
 
 def export_catalog(
@@ -571,6 +591,14 @@ def get_rag_file_preview(
             "sha256": file_info.get("sha256", ""),
             "last_modified": file_info.get("last_modified", ""),
         }
+        try:
+            path, filename = _resolve_local_file_record(file_info)
+            _, media_type = _inline_preview_type(path, filename)
+        except (FileWriteError, OSError):
+            pass  # Keep Markdown, chunks and recorded metadata when an original cannot be previewed.
+        else:
+            if media_type == _PDF_MEDIA_TYPE:
+                projected_file_info["content_type"] = media_type
         if not include_sensitive:
             for field in SENSITIVE_FILE_FIELDS:
                 projected_file_info.pop(field, None)

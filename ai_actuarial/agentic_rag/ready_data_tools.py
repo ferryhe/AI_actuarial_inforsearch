@@ -512,6 +512,7 @@ def search_sections(
     best_reference: dict[str, Any] | None = None
     reference_coverage = (0, 0.0)
     scored: list[dict[str, Any]] = []
+    source_proofs = {}
     for section in section_rows:
         doc_id = _norm(section.get("doc_id"))
         if not doc_id:
@@ -577,12 +578,45 @@ def search_sections(
             best_reference = row
             reference_coverage = (matched_terms, score)
         scored.append(row)
+        source_proofs[id(row)] = (section.get("text"), section.get("original_version"))
 
     scored.sort(key=lambda item: (-float(item["score"]), item["title"].lower(), item["section_id"]))
     if best_reference is not None:
         scored.remove(best_reference)
         scored.insert(0, best_reference)
-    return scored[: _limit(limit)]
+    selected = scored[: _limit(limit)]
+    proof_inputs = []
+    published_versions = {}
+    for row in selected:
+        url, section_id = row["file_url"], row["section_id"]
+        prefix = f"{url}#"
+        if not section_id.startswith(prefix):
+            continue
+        chunk_id = section_id.removeprefix(prefix)
+        text, version = source_proofs[id(row)]
+        if not isinstance(text, str) or not (
+            chunk_id.startswith("cs_") or isinstance(version, dict)
+        ):
+            continue
+        key = (url, chunk_id, text)
+        proof_inputs.append((row, key))
+        if isinstance(version, dict):
+            published_versions[key] = version
+    if proof_inputs:
+        from ai_actuarial.postgres import DatabaseConfigurationError, resolve_database_config
+        from ai_actuarial.report_material_site import read_chunk_versions
+
+        try:
+            database = resolve_database_config()
+        except DatabaseConfigurationError:
+            return selected
+        proven = read_chunk_versions(
+            database, (key for _, key in proof_inputs), published_versions=published_versions
+        )
+        for row, key in proof_inputs:
+            if key in proven:
+                row["original_version"] = proven[key]
+    return selected
 
 
 def search_formula_cards(

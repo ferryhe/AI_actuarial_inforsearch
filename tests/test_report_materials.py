@@ -1,0 +1,3736 @@
+import hashlib
+import io
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from pypdf import PdfWriter
+
+from ai_actuarial import content_hub as hub
+from ai_actuarial.api.services.read import list_files, parse_file_list_query
+from tests.postgres_helpers import uninitialized_postgres_url_for_path
+
+PAGE = "https://www.soa.org/research/primer/"
+PDF = "https://www.soa.org/research/primer.pdf"
+TITLE = "A Primer on Generative AI for Actuaries"
+
+
+def _pdf(content, *, language=None, title=TITLE):
+    document = PdfWriter()
+    document.add_blank_page(width=300, height=300)
+    document.add_metadata({"/Title": title, "/Subject": content.decode()})
+    if language is not None:
+        from pypdf.generic import NameObject, TextStringObject
+
+        document._root_object[NameObject("/Lang")] = TextStringObject(language)
+    stream = io.BytesIO()
+    document.write(stream)
+    return stream.getvalue()
+
+
+def _page(url=PAGE, pdf=PDF, title=TITLE, links=None):
+    if links is None:
+        links = [(pdf, title), (pdf, title)]
+    markup = "".join(f'<p><a href="{href}">{label}</a></p>' for href, label in links)
+    return (
+        f'<html lang="en"><head><link rel="canonical" href="{url}"></head>'
+        f"<body><main><h1>{title}</h1>{markup}</main></body></html>"
+    ).encode()
+
+
+def _database(tmp_path, name):
+    return uninitialized_postgres_url_for_path(tmp_path / name)
+
+
+def _schema(db):
+    return parse_qs(urlsplit(db).query)["options"][0].split("=")[-1]
+
+
+def _ingest(db, root, url, raw, title=TITLE, markdown="# Markdown evidence"):
+    return hub.ingest_live_article(
+        canonical_url=url,
+        source_page_url=PAGE,
+        source_site="soa",
+        title=title,
+        raw_bytes=raw,
+        markdown=markdown,
+        content_type="application/pdf",
+        database_url=db,
+        data_root=root,
+        schema=_schema(db),
+    )
+
+
+def _source(url, receipt):
+    return {"url": url, "sha256": receipt["raw_sha256"]}
+
+
+def test_page_anchors_and_pdf_revisions_keep_exact_versions_and_archive(tmp_path):
+    from ai_actuarial import report_materials as materials
+
+    root = tmp_path / "hub"
+    db = _database(tmp_path, "hub-db")
+    hub.apply_content_hub_schema(db, schema=_schema(db))
+    page = _ingest(db, root, PAGE, _page(), markdown="# Introduces this report")
+    body1 = _ingest(db, root, PDF, _pdf(b"first"), markdown="# Only in the first PDF")
+    body2 = _ingest(db, root, PDF, _pdf(b"second"), markdown="# Only in the revised PDF")
+    fetch = {PDF: {"status": "fetched", **_source(PDF, body1)}}
+    first = materials.observe_report_page(
+        root, _source(PAGE, page), fetch, database_url=db, schema=_schema(db), live=True
+    )
+    second = materials.observe_report_page(
+        root,
+        _source(PAGE, page),
+        {PDF: {"status": "fetched", **_source(PDF, body2)}},
+        database_url=db,
+        schema=_schema(db),
+        live=True,
+    )
+    assert [item["role"] for item in first["links"]] == ["primary", "primary"]
+    assert [item["position"] for item in first["links"]] == [1, 2]
+    assert [item["target_version_id"] for item in second["links"]] == [
+        body2["content_version_id"]
+    ] * 2
+    assert [item["status"] for item in second["links"]] == ["pending"] * 2
+    assert (
+        materials.observe_report_page(
+            root, _source(PAGE, page), fetch, database_url=db, schema=_schema(db), live=True
+        )["changed"]
+        is False
+    )
+    for receipt, value, text in (
+        (body1, b"first", "# Only in the first PDF"),
+        (body2, b"second", "# Only in the revised PDF"),
+    ):
+        archived = materials.read_report_artifact(
+            root,
+            receipt["content_version_id"],
+            receipt["raw_sha256"],
+            database_url=db,
+            schema=_schema(db),
+        )
+        assert archived["raw_bytes"] == _pdf(value)
+        assert archived["markdown"] == text
+        assert archived["markdown_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    plan = materials.observe_report_page(
+        root, _source(PAGE, page), {}, database_url=db, schema=_schema(db)
+    )
+    assert {item["status"] for item in plan["links"]} == {"pending"}
+
+
+def test_existing_file_view_and_snapshots_are_explicitly_ungrouped():
+    assert parse_file_list_query({}).view == "files"
+    assert parse_file_list_query({"view": "materials"}).view == "materials"
+    assert parse_file_list_query({"view": "materials", "snapshot_id": "frozen"}).view == "files"
+    assert (
+        parse_file_list_query(
+            {
+                "view": "materials",
+                "first_seen_from": "2026-11-30T00:00:00Z",
+                "first_seen_before": "2026-12-07T00:00:00Z",
+            }
+        ).view
+        == "files"
+    )
+
+
+def _serve(db, root, url, raw, receipt, time, markdown, *, version=True):
+    from ai_actuarial.storage import Storage
+
+    storage = Storage(db, data_root=root)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / f'{receipt["raw_sha256"]}.original'
+        path.write_bytes(raw)
+        previous = storage.get_file_with_catalog(url)
+        storage.upsert_file(
+            url,
+            receipt["raw_sha256"],
+            TITLE,
+            "SOA",
+            PAGE,
+            url.split("/")[-1],
+            str(path),
+            len(raw),
+            "application/pdf" if url.endswith(".pdf") else "text/html",
+            None,
+            None,
+            None,
+        )
+        metadata = {
+            "hub_enrichment": {
+                "content_version_id": receipt["content_version_id"],
+                "markdown_sha256": hashlib.sha256(markdown.encode()).hexdigest(),
+            }
+        }
+        storage.upsert_catalog_item(
+            {
+                "url": url,
+                "sha256": receipt["raw_sha256"],
+                "title": TITLE,
+                "category": "AI",
+                "bilingual_metadata": metadata if version else {},
+            },
+            pipeline_version="test",
+            status="ok",
+        )
+        storage.update_file_markdown(url, markdown, "test")
+        storage._conn.execute("UPDATE files SET first_seen = ? WHERE url = ?", (time, url))
+        if previous is None:
+            storage._conn.execute("UPDATE files SET last_seen = ? WHERE url = ?", (time, url))
+        if version:
+            storage.record_hub_file_version(
+                url, receipt["content_version_id"], receipt["raw_sha256"], previous
+            )
+    finally:
+        storage.close()
+
+
+def test_two_target_failure_replay_and_current_file_operations(tmp_path, monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail, get_file_markdown
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    schema = _schema(db)
+    hub_root = tmp_path / "hub"
+    hub.apply_content_hub_schema(db, schema=schema)
+    page_raw, body_raw = _page(), _pdf(b"body")
+    page = _ingest(db, hub_root, PAGE, page_raw)
+    options = {"database_url": db, "schema": schema}
+    pending = materials.observe_report_page(hub_root, _source(PAGE, page), {}, **options, live=True)
+    assert {item["status"] for item in pending["links"]} == {"missing"}
+    body = _ingest(db, hub_root, PDF, body_raw, markdown="Only the report body text")
+    target_db = {
+        target: postgres_url_for_path(tmp_path / target / "db") for target in ("china", "overseas")
+    }
+    target_root = {target: tmp_path / target for target in target_db}
+    dates = {
+        "china": ("2026-05-15T20:45:05-04:00", "2026-12-01T06:17:05-05:00"),
+        "overseas": ("2026-10-15T19:30:18-04:00", "2026-12-01T06:17:05-05:00"),
+    }
+
+    def apply(target, payload):
+        return apply_material_projection(
+            payload,
+            storage_factory=lambda: Storage(target_db[target], data_root=target_root[target]),
+        )
+
+    def invoke(_config, target, payload):
+        assert payload["operation"] == "sync_report_materials"
+        assert "items" not in payload
+        if target == "overseas" and payload["events"] and broken:
+            raise ConnectionError("interrupted after domestic application")
+        return apply(target, payload)
+
+    def list_target(target, **params):
+        monkeypatch.setenv("DATA_DIR", str(target_root[target]))
+        return list_files(db_path=target_db[target], query=parse_file_list_query(params))
+
+    for target, db_url in target_db.items():
+        _serve(
+            db_url,
+            target_root[target],
+            PAGE,
+            page_raw,
+            page,
+            dates[target][1],
+            "Only the introduction text",
+        )
+    _serve(
+        target_db["china"],
+        target_root["china"],
+        PDF,
+        body_raw,
+        body,
+        dates["china"][0],
+        "Only the report body text",
+        version=False,
+    )
+
+    def list_events(after, **params):
+        return materials.material_projection_page(
+            after, database_url=db, schema=schema, limit=params.get("limit", 100)
+        )
+
+    broken = True
+    monkeypatch.setattr(runtime, "material_projection_page", list_events)
+    monkeypatch.setattr(runtime, "_invoke_target_worker", invoke)
+    config = {"targets": {target: {"host": f"example-{target}"} for target in target_db}}
+    first_sync = runtime._sync_report_materials(config, db)
+    assert first_sync["china"]["material_revision"] == 1
+    assert "error" in first_sync["overseas"]
+    before = list_target("china", view="materials")
+    assert before["total"] == 2
+    group = next(row["material_key"] for row in before["files"] if row["url"] == PAGE)
+
+    materials.observe_report_page(
+        hub_root,
+        _source(PAGE, page),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **options,
+        live=True,
+    )
+    broken = False
+    second_sync = runtime._sync_report_materials(config, db)
+    assert second_sync == {
+        "china": {"material_revision": 2},
+        "overseas": {"material_revision": 2},
+    }
+    assert runtime._sync_report_materials(config, db) == second_sync
+    assert (
+        apply("china", {"schema_version": 1, "target": "china", "events": list_events(0)})[
+            "material_revision"
+        ]
+        == 2
+    )
+    local = list_target("china", view="materials", limit="1", order_by="first_seen")
+    assert local["total"] == 1
+    assert local["files"][0]["url"] == PDF
+    assert local["files"][0]["material_key"] == group
+    assert local["files"][0]["material_first_seen"] == dates["china"][0]
+    assert not list_target("china", view="materials", limit="1", offset="1")["files"]
+    filtered = list_target("china", view="materials", query="only the introduction")
+    assert filtered["files"][0]["url"] == PAGE
+    assert filtered["files"][0]["material_first_seen"] == dates["china"][0]
+    assert list_target("china")["total"] == 2
+
+    assert get_file_detail(db_path=target_db["china"], url=PAGE)["material_links"][0]["url"] == PDF
+    assert get_file_detail(db_path=target_db["china"], url=PDF)["material_links"][0]["url"] == PAGE
+    assert (
+        get_file_markdown(db_path=target_db["china"], url=PAGE)["markdown"]["markdown_content"]
+        == "Only the introduction text"
+    )
+    assert (
+        get_file_markdown(db_path=target_db["china"], url=PDF)["markdown"]["markdown_content"]
+        == "Only the report body text"
+    )
+    remote = list_target("overseas", view="materials")
+    assert remote["files"][0]["url"] == PAGE
+    assert remote["files"][0]["material_key"] == group
+    assert (
+        get_file_detail(db_path=target_db["overseas"], url=PAGE)["material_links"][0]["status"]
+        == "unavailable"
+    )
+
+    _serve(
+        target_db["overseas"],
+        target_root["overseas"],
+        PDF,
+        body_raw,
+        body,
+        dates["overseas"][0],
+        "Only the report body text",
+    )
+    remote = list_target("overseas", view="materials")
+    assert remote["total"] == 1
+    assert remote["files"][0]["material_key"] == group
+    assert remote["files"][0]["material_first_seen"] == dates["overseas"][0]
+
+    revised_raw = _pdf(b"a materially different edition")
+    revised = _ingest(db, hub_root, PDF, revised_raw, markdown="A revised report")
+    materials.observe_report_page(
+        hub_root,
+        _source(PAGE, page),
+        {PDF: {"status": "fetched", **_source(PDF, revised)}},
+        **options,
+        live=True,
+    )
+    _serve(
+        target_db["overseas"],
+        target_root["overseas"],
+        PDF,
+        revised_raw,
+        revised,
+        "2026-12-02T15:00:00Z",
+        "A revised report",
+    )
+    assert runtime._sync_report_materials(config, db)["overseas"]["material_revision"] == 3
+    remote = list_target("overseas", view="materials")
+    assert remote["total"] == 2
+    stored_intro = next(row for row in remote["files"] if row["url"] == PAGE)
+    assert stored_intro["material_key"] == group
+    assert stored_intro["material_first_seen"] == dates["overseas"][0]
+    old_details = get_file_detail(db_path=target_db["overseas"], url=PAGE)
+    assert old_details["material_links"][0]["url"] is None
+    assert (
+        get_file_markdown(db_path=target_db["overseas"], url=PDF)["markdown"]["markdown_content"]
+        == "A revised report"
+    )
+
+    storage = Storage(target_db["china"], data_root=target_root["china"])
+    try:
+        storage.mark_file_deleted(PAGE, "2026-12-02T00:00:00Z")
+        assert storage.get_file_with_catalog(PDF)["markdown_content"] == "Only the report body text"
+    finally:
+        storage.close()
+
+
+def test_archive_backfill_role_redirects_identity_alias_and_rerun(tmp_path):
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "hub-db")
+    hub_root = tmp_path / "hub"
+    options = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=options["schema"])
+    redirect = "https://www.soa.org/research/redirect.pdf"
+    directory = "https://www.soa.org/research/index/"
+    chinese = "https://www.soa.org/research/zh.pdf"
+    catalog = "https://www.soa.org/research/retirement-proceedings.pdf"
+    missing = "https://www.soa.org/research/unavailable.pdf"
+    listing = [
+        (PDF, TITLE),
+        (PDF, "Related report"),
+        (redirect, "Other PDF"),
+        (chinese, "中文版"),
+        (catalog, "Retirement collected papers"),
+        (missing, "Supplement"),
+    ]
+    page = _ingest(db, hub_root, PAGE, _page(links=listing))
+    body = _ingest(db, hub_root, PDF, _pdf(b"body"))
+    translation = _ingest(db, hub_root, chinese, _pdf(b"translation"))
+    proceedings = _ingest(db, hub_root, catalog, _pdf(b"collection"))
+    wrong_content = _ingest(
+        db, hub_root, directory, _page(url=directory, title="Directory", links=[])
+    )
+    proof = {
+        "schema_version": 1,
+        "pages": [
+            {
+                **_source(PAGE, page),
+                "targets": [
+                    {
+                        "target_url": requested,
+                        "resolved_url": resolved,
+                        "sha256": receipt["raw_sha256"],
+                        "provenance": "saved test capture receipt",
+                    }
+                    for requested, resolved, receipt in (
+                        (PDF, PDF, body),
+                        (redirect, directory, wrong_content),
+                        (chinese, chinese, translation),
+                        (catalog, catalog, proceedings),
+                    )
+                ],
+            }
+        ],
+    }
+    preview = materials.backfill_materials(hub_root, **options, evidence=proof)
+    assert preview["pages_changed"] == 0
+    assert {edge["role"] for edge in preview["matched"]} == {
+        "primary",
+        "related",
+        "translation",
+        "compilation_part",
+    }
+    assert preview["pending"][0]["actual_type"] == "html"
+    assert preview["pending"][0]["resolved_url"] == directory
+    assert preview["missing"][0]["target_url"] == missing
+    assert not materials.material_projection_page(0, **options)
+    assert (
+        materials.backfill_materials(hub_root, **options, evidence=proof, apply=True)[
+            "pages_changed"
+        ]
+        == 1
+    )
+    assert (
+        materials.backfill_materials(hub_root, **options, evidence=proof, apply=True)[
+            "pages_changed"
+        ]
+        == 0
+    )
+    [event] = materials.material_projection_page(0, **options)
+    assert event["aliases"] == [
+        {"alias_id": page["content_version_id"], "material_id": body["content_version_id"]}
+    ]
+    assert len(event["members"]) == 2
+    assert [row["revision"] for row in materials.material_projection_page(0, **options)] == [1]
+    revised_bytes = _page().replace(b"</main>", b"<p>Introduction updated.</p></main>")
+    revised = _ingest(db, hub_root, PAGE, revised_bytes)
+    source = _source(PAGE, revised)
+    materials.observe_report_page(
+        hub_root, source, {PDF: {"status": "retrieval_failed"}}, **options, live=True
+    )
+    earlier, temporary = body["content_version_id"], revised["content_version_id"]
+    [waiting] = materials.material_projection_page(1, **options)
+    assert waiting["members"][0]["material_id"] == temporary
+    paired = {PDF: {"status": "fetched", **_source(PDF, body)}}
+    previewed = materials.observe_report_page(hub_root, source, paired, **options)
+    applied = materials.observe_report_page(hub_root, source, paired, **options, live=True)
+    assert previewed["links"] == applied["links"]
+    [resolved] = materials.material_projection_page(2, **options)
+    assert resolved["aliases"] == [{"alias_id": temporary, "material_id": earlier}]
+    assert resolved["members"][0]["material_id"] == earlier
+    raw = hub_root / "cas" / "sha256" / body["raw_sha256"][:2] / body["raw_sha256"]
+    raw.unlink()
+    missing_body = materials.read_report_artifact(
+        hub_root, body["content_version_id"], body["raw_sha256"], **options
+    )
+    assert missing_body["original_status"] == "unavailable"
+    assert missing_body["markdown"] == "# Markdown evidence"
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "contact_atomic",
+        "contact_split",
+        "contact_split_conflict",
+        "substantive",
+        "translation",
+        "new_report",
+        "competition",
+        "historical",
+    ],
+)
+def test_first_body_after_introduction_revision_preserves_only_proven_material(tmp_path, variant):
+    from contextlib import closing
+
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    options = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=options["schema"])
+    root = tmp_path / "hub"
+    old = _page(links=[(PDF, TITLE)]).replace(
+        b"</main>", b"<p>The report describes current actuarial work.</p></main>"
+    )
+    change = {
+        "contact_atomic": b"<p>Publisher contact details updated.</p>",
+        "contact_split": b"<address><a href='mailto:reports@example.test'>New contact</a></address>",
+        "contact_split_conflict": b"<p>Publisher contact details updated.</p>",
+        "substantive": b"<p>The revised report introduces a different model.</p>",
+    }.get(variant, b"")
+    updated = old.replace(b"</main>", change + b"</main>")
+    current_title, language = TITLE, ""
+    alternate = PDF.replace("primer.pdf", "another.pdf")
+    if variant == "new_report":
+        current_title = "A Different Guide for Actuaries"
+        updated = updated.replace(TITLE.encode(), current_title.encode())
+    elif variant == "translation":
+        language = "es"
+        updated = updated.replace(b'lang="en"', b'lang="es"')
+    elif variant == "competition":
+        second_link = f'<p><a href="{alternate}">{TITLE}</a></p>'.encode()
+        updated = updated.replace(b"</main>", second_link + b"</main>")
+
+    content1 = _ingest(db, root, PAGE, old, markdown="Archived introduction")
+    exact1 = _source(PAGE, content1)
+    old_id = content1["content_version_id"]
+    pdf_date = "2026-12-01T16:00:00Z"
+    locations = {
+        site: (tmp_path / site, postgres_url_for_path(tmp_path / site / "db"), first)
+        for site, first in (
+            ("china", "2026-05-15T16:00:00Z"),
+            ("overseas", "2026-10-15T16:00:00Z"),
+        )
+    }
+
+    def deliver(events, *, repeat=False):
+        for site, (location, database, _) in locations.items():
+
+            def sync():
+                return apply_material_projection(
+                    {"schema_version": 1, "target": site, "events": events},
+                    storage_factory=lambda: Storage(database, data_root=location),
+                )
+
+            assert sync()["material_revision"] == events[-1]["revision"]
+            if repeat:
+                assert sync()["material_revision"] == events[-1]["revision"]
+
+    def view(location, database, material=True):
+        with closing(Storage(database, data_root=location)) as storage:
+            return storage.query_files_with_catalog(material_view=material)
+
+    for location, database, first in locations.values():
+        _serve(database, location, PAGE, old, content1, first, "Archived introduction")
+
+    history = variant == "historical"
+    split = variant in {"contact_split", "contact_split_conflict"}
+    late_old_body = variant == "contact_split_conflict"
+    stable = variant == "contact_atomic" or split
+    if not history:
+        first = materials.observe_report_page(root, exact1, {}, **options, live=True)
+        assert [(link["target_url"], link["status"]) for link in first["links"]] == [
+            (PDF, "missing")
+        ]
+        deliver(materials.material_projection_page(0, **options))
+        for location, database, date in locations.values():
+            [row], total = view(location, database)
+            assert (total, row["material_key"], row["material_first_seen"]) == (
+                1,
+                f"hub:{old_id}",
+                date,
+            )
+
+    content2 = (
+        content1 if history else _ingest(db, root, PAGE, updated, markdown="Current introduction")
+    )
+    exact2 = _source(PAGE, content2)
+    current_id = content2["content_version_id"]
+    latest_events = materials.material_projection_page(0, **options)
+    cursor = latest_events[-1]["revision"] if latest_events else 0
+    if not history:
+        assert current_id != old_id
+        for location, database, date in locations.values():
+            _serve(database, location, PAGE, updated, content2, date, "Current introduction")
+    if split:
+        paused = materials.observe_report_page(
+            root, exact2, {}, **options, live=True, capture_finished=False
+        )
+        assert {link["status"] for link in paused["links"]} == {"missing"}
+        deliver(materials.material_projection_page(cursor, **options))
+        cursor += 1
+        for location, database, date in locations.values():
+            [row], total = view(location, database)
+            assert (total, row["material_key"], row["material_first_seen"]) == (
+                1,
+                f"hub:{old_id}",
+                date,
+            )
+
+    if late_old_body:
+        older_body = _ingest(db, root, PDF, _pdf(b"Previously unobserved historical PDF"))
+        older = materials.observe_report_page(
+            root,
+            exact1,
+            {PDF: {"status": "fetched", **_source(PDF, older_body)}},
+            **options,
+            apply=True,
+        )
+        assert older["links"][0]["status"] == "confirmed"
+        late_original = materials.material_projection_page(cursor, **options)
+        deliver(late_original)
+        cursor = late_original[-1]["revision"]
+
+    body_raw = _pdf(b"First audited body", title=current_title, language=language)
+    body = _ingest(db, root, PDF, body_raw, markdown="Exact PDF Markdown")
+    body_id = body["content_version_id"]
+    for location, database, _ in locations.values():
+        _serve(database, location, PDF, body_raw, body, pdf_date, "Exact PDF Markdown")
+    fetches = {PDF: {"status": "fetched", **_source(PDF, body)}}
+    if variant == "competition":
+        competitor = _ingest(db, root, alternate, _pdf(b"Distinct competing bytes"))
+        fetches[alternate] = {"status": "fetched", **_source(alternate, competitor)}
+    if history:
+        for location, database, _ in locations.values():
+            rows, total = view(location, database)
+            assert total == 2
+            assert {row["material_key"] for row in rows} == {f"hub:{old_id}", f"hub:{body_id}"}
+
+    preview = materials.observe_report_page(root, exact2, fetches, **options)
+    applied = materials.observe_report_page(root, exact2, fetches, **options, apply=True)
+    assert preview["links"] == applied["links"]
+    assert not materials.observe_report_page(root, exact2, fetches, **options, apply=True)[
+        "changed"
+    ]
+    events = materials.material_projection_page(cursor, **options)
+    deliver(events, repeat=True)
+    projected = {
+        (entry["version_id"], entry["material_id"])
+        for event in events
+        for entry in event["members"]
+    }
+    if variant == "competition" or late_old_body:
+        assert not projected
+        assert {link["reason"] for link in applied["links"]} == {"conflicting_primary_version"}
+    else:
+        expected_id = old_id if stable else body_id
+        assert (body_id, expected_id) in projected
+        assert (current_id, expected_id) in projected or split
+        assert [
+            (link["page_version_id"], link["target_version_id"], link["status"])
+            for link in applied["links"]
+        ] == [(current_id, body_id, "confirmed")]
+        for location, database, date in locations.values():
+            [entry], total = view(location, database)
+            assert (total, entry["url"], entry["material_key"]) == (1, PDF, f"hub:{expected_id}")
+            if stable or history:
+                assert entry["material_first_seen"] == date
+            assert sum((row["material_first_seen"] or "") >= pdf_date for row in [entry]) == (
+                0 if stable or history else 1
+            )
+            _, files_count = view(location, database, material=False)
+            assert files_count == 2
+
+    archived = materials.read_report_artifact(root, old_id, content1["raw_sha256"], **options)
+    assert archived["raw_bytes"] == old and archived["markdown"] == "Archived introduction"
+    if not history:
+        expected_links = {(None, "missing")}
+        if late_old_body:
+            expected_links.add((older_body["content_version_id"], "confirmed"))
+        assert {
+            (edge["target_version_id"], edge["status"]) for edge in archived["links"]
+        } == expected_links
+
+
+def test_material_revisions_wait_for_prior_commits(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, current_thread
+
+    from psycopg2.extras import DictCursor
+
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "hub-db")
+    definition = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=_schema(db))
+    root = tmp_path / "hub"
+    page1 = _ingest(db, root, PAGE, _page())
+    page2_url = PAGE + "another/"
+    page2 = _ingest(db, root, page2_url, _page(url=page2_url))
+    first_written, continue_first, second_lock, second_done = Event(), Event(), Event(), Event()
+
+    class BlockingCursor(DictCursor):
+        def execute(self, statement, parameters=None):
+            is_worker = current_thread().name.startswith("publication")
+            if "pg_advisory_xact_lock" in str(statement) and is_worker and first_written.is_set():
+                second_lock.set()
+            result = super().execute(statement, parameters)
+            if "INSERT INTO report_material_events" in str(statement) and is_worker:
+                if not first_written.is_set():
+                    first_written.set()
+                    assert continue_first.wait(8)
+                else:
+                    second_done.set()
+            return result
+
+    monkeypatch.setattr(materials, "DictCursor", BlockingCursor)
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="publication") as executor:
+        first = executor.submit(
+            materials.observe_report_page, root, _source(PAGE, page1), {}, **definition, live=True
+        )
+        assert first_written.wait(5)
+        second = executor.submit(
+            materials.observe_report_page,
+            root,
+            _source(page2_url, page2),
+            {},
+            **definition,
+            live=True,
+        )
+        try:
+            assert second_lock.wait(5)
+            assert not second_done.wait(0.25)
+            assert materials.material_projection_page(0, **definition) == []
+        finally:
+            continue_first.set()
+        assert first.result(timeout=5)["changed"]
+        assert second.result(timeout=5)["changed"]
+    rows = materials.material_projection_page(0, **definition)
+    assert [(event["revision"], event["members"][0]["url"]) for event in rows] == [
+        (1, PAGE),
+        (2, page2_url),
+    ]
+
+
+def test_version_evidence_keeps_original_urls_and_distinct_versions_in_citations(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from ai_actuarial import report_material_site
+    from ai_actuarial.api.services.chat import _serialize_agentic_evidence, _serialize_citations
+    from ai_actuarial.chatbot.retrieval import RAGRetriever
+    from ai_actuarial.rag.config import RAGConfig
+    from ai_actuarial.rag.vector_store import VectorStore
+    from ai_actuarial.report_material_site import chunk_source_version
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    md = "# Only the report body"
+    checksum = hashlib.sha256(md.encode()).hexdigest()
+    root = tmp_path / "site"
+    db = postgres_url_for_path(root / "db")
+    raw = _pdf(b"indexed V1")
+    sha = hashlib.sha256(raw).hexdigest()
+    _serve(
+        db, root, PDF, raw, {"raw_sha256": sha, "content_version_id": 1}, "2026-10-01T12:00:00Z", md
+    )
+    storage = Storage(db, data_root=root)
+    try:
+        source = storage.get_file_with_catalog(PDF)
+        first = chunk_source_version(storage, source, checksum)
+        assert first == {"content_version_id": 1, "raw_sha256": sha, "markdown_sha256": checksum}
+        assert (
+            chunk_source_version(storage, {**source, "markdown_content": "edited"}, checksum)
+            is None
+        )
+    finally:
+        storage.close()
+    second = {**first, "content_version_id": 2, "raw_sha256": "b" * 64}
+    rows = [
+        {"file_url": PDF, "chunk_id": "body-v1", "original_version": first, "content": md},
+        {"file_url": PDF, "chunk_id": "body-v2", "original_version": second, "content": md},
+        {"file_url": PAGE, "chunk_id": "intro-v1", "content": "# Only the page"},
+    ]
+    for citations, blocks in (
+        _serialize_citations([{"metadata": row, "content": row["content"]} for row in rows]),
+        _serialize_agentic_evidence(rows, kb_id="test"),
+    ):
+        assert len(citations) == len(blocks) == 3
+        assert [citation["file_url"] for citation in citations] == [PDF, PDF, PAGE]
+        assert [citation["chunk_id"] for citation in citations] == [
+            "body-v1",
+            "body-v2",
+            "intro-v1",
+        ]
+        assert [citation.get("original_version") for citation in citations] == [first, second, None]
+
+    path = str(tmp_path / "standard.faiss")
+    config = RAGConfig()
+    vectors = np.eye(len(rows), dtype="float32")
+    store = VectorStore(len(rows), config=config, index_path=path)
+    store.add_vectors(vectors, rows)
+    store.save_index()
+    saved = VectorStore(len(rows), config=config, index_path=path)
+    retriever = object.__new__(RAGRetriever)
+    retriever.storage = SimpleNamespace(database=db)
+    retriever.kb_manager = SimpleNamespace(get_kb=lambda _: SimpleNamespace(name="Standard"))
+    retriever._get_vector_store = lambda _: saved
+    retriever._index_source_cache = {"standard": {"index_version_id": "saved-index"}}
+    expected_proofs = {(PDF, "body-v1", md): first, (PDF, "body-v2", md): second}
+
+    def check_published(database, chunks, *, published_versions, data_root):
+        assert data_root is None
+        [chunk] = chunks
+        assert database == db and published_versions == {chunk: expected_proofs[chunk]}
+        return {chunk: expected_proofs[chunk]}
+
+    monkeypatch.setattr(report_material_site, "read_chunk_versions", check_published)
+    for vector, source in zip(vectors, rows, strict=True):
+        [hit] = retriever._retrieve_from_kb("standard", vector, 1, 0.9)
+        [citation], [block] = _serialize_citations([hit])
+        for item in (hit["metadata"], citation, block):
+            assert item["file_url"] == source["file_url"]
+            if "original_version" in source:
+                assert item["original_version"] == source["original_version"]
+            else:
+                assert "original_version" not in item
+        assert citation["quote"] == block["quote"] == source["content"]
+
+
+def test_details_keep_both_roles_for_the_same_label_and_target(tmp_path):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site = tmp_path / "hub", tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    extra = f'<h2>Related reports</h2><p><a href="{PDF}">{TITLE}</a></p>'.encode()
+    raw = _page(links=[(PDF, TITLE)]).replace(b"</main>", extra + b"</main>")
+    pdf = _pdf(b"one body with another role")
+    intro = _ingest(db, root, PAGE, raw)
+    materials.observe_report_page(root, _source(PAGE, intro), {}, **opts, live=True)
+    body = _ingest(db, root, PDF, pdf)
+    materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **opts,
+        apply=True,
+    )
+    events = materials.material_projection_page(0, **opts)
+    assert len(events) == 2
+    event = events[-1]
+    assert {item["role"] for item in event["links"]} == {"primary", "related"}
+    assert len({item["path"] for item in event["links"]}) == 2
+    _serve(site_db, site, PAGE, raw, intro, "2026-12-01T12:00:00Z", "Introduction")
+    _serve(site_db, site, PDF, pdf, body, "2026-05-15T12:00:00Z", "Body")
+    apply_material_projection(
+        {"schema_version": 1, "target": "china", "events": events},
+        storage_factory=lambda: Storage(site_db, data_root=site),
+    )
+    for url, peer, role in ((PAGE, PDF, "primary"), (PDF, PAGE, "introduction")):
+        links = get_file_detail(db_path=site_db, url=url)["material_links"]
+        assert {(item["role"], item["url"], item["status"]) for item in links} == {
+            (role, peer, "confirmed"),
+            ("related", peer, "confirmed"),
+        }
+
+
+def test_split_and_nested_body_regions_preserve_only_content_anchors(tmp_path):
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    link = f'<a href="{PDF}">{TITLE}</a>'
+    region = (
+        f"<nav><article>{link}</article></nav>"
+        f"<article><h1>{TITLE}</h1><article>{link}</article>"
+        f"<aside>{link}</aside><h2>Related reports</h2></article>"
+        f"<article>{link}<div role='navigation'>{link}</div></article>"
+    )
+    raw = _page(links=[]).replace(f"<main><h1>{TITLE}</h1></main>".encode(), region.encode())
+    intro = _ingest(db, tmp_path, PAGE, raw)
+    body = _ingest(db, tmp_path, PDF, _pdf(b"separate archive anchors"))
+    result = materials.observe_report_page(
+        tmp_path,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **opts,
+        apply=True,
+    )
+    [event] = materials.material_projection_page(0, **opts)
+    assert event["links"] and {item["role"] for item in result["links"]} == {"primary"}
+    assert [item["path"] for item in event["links"]] == [
+        "/html/body/article[1]/article/a",
+        "/html/body/article[2]/a",
+    ]
+    preferred = _page(links=[]).replace(
+        f"<main><h1>{TITLE}</h1></main>".encode(),
+        f"<article>{link}</article><main><h1>{TITLE}</h1><article>{link}</article></main>".encode(),
+    )
+    _, _, _, links = materials.parse_report_links(preferred, PAGE)
+    assert [item["path"] for item in links] == ["/html/body/main/article/a"]
+
+
+def test_historical_academy_canonical_alias_keeps_exact_target_proof(tmp_path):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    url = "https://actuary.org/research/report/"
+    canonical = "https://www.actuary.org/research/report/"
+    target = "https://actuary.org/download/report.pdf"
+    requested = "https://www.actuary.org/download/report.pdf"
+    unrelated = "https://actuary.org/research/an-independent-report/"
+    intro = _ingest(db, tmp_path, url, _page(url=canonical, links=[(requested, TITLE)]))
+    body = _ingest(db, tmp_path, target, _pdf(b"academy exact version"))
+    other = _ingest(db, tmp_path, unrelated, _page(url=canonical, links=[(requested, TITLE)]))
+
+    def evidence(resolved):
+        proof = {
+            "target_url": requested,
+            "resolved_url": resolved,
+            "sha256": body["raw_sha256"],
+            "provenance": "test paired receipt",
+        }
+        return {
+            "schema_version": 1,
+            "pages": [
+                {**_source(url, intro), "targets": [proof]},
+                {**_source(unrelated, other), "targets": [proof]},
+            ],
+        }
+
+    live = materials.observe_report_page(
+        tmp_path,
+        _source(url, intro),
+        {target: {"status": "fetched", **_source(target, body)}},
+        **opts,
+        normalize_url=runtime._canonical_url,
+    )
+    assert live["links"][0]["role"] == "primary"
+    wrong_target = materials.backfill_materials(tmp_path, **opts, evidence=evidence(requested))
+    assert not wrong_target["matched"]
+    assert {entry["reason"] for entry in wrong_target["pending"]} == {"awaiting_hub_version"}
+    preview = materials.backfill_materials(tmp_path, **opts, evidence=evidence(target))
+    applied = materials.backfill_materials(tmp_path, **opts, evidence=evidence(target), apply=True)
+    repeated = materials.backfill_materials(tmp_path, **opts, evidence=evidence(target), apply=True)
+    [matched] = preview["matched"]
+    assert (
+        matched["role"] == "primary" and matched["target_version_id"] == body["content_version_id"]
+    )
+    assert (matched["target_url"], matched["resolved_url"]) == (requested, target)
+    assert preview["matched"] == applied["matched"] == repeated["matched"]
+    assert repeated["pages_changed"] == 0
+    assert [(item["page_url"], item["reason"]) for item in applied["pending"]] == [
+        (unrelated, "role_unproven"),
+    ]
+    assert not materials.parse_report_links(_page(url=PAGE), PAGE.replace("www.", ""))[2]
+
+
+@pytest.mark.parametrize("element", ["a", "typed_a", "download_a", "object", "iframe", "embed"])
+@pytest.mark.parametrize("relative_to_base", [False, True])
+def test_normal_capture_resumes_and_records_every_anchor_without_resending_documents(
+    tmp_path, monkeypatch, relative_to_base, element
+):
+    import json
+
+    from ai_actuarial import capacity
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "hub-db")
+    options = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=options["schema"])
+    root = tmp_path / "cas"
+    extension = "" if element in {"object", "embed"} else ".pdf"
+    target = (
+        f"https://www.soa.org/research/downloads/primer{extension}" if relative_to_base else PDF
+    )
+    href = f"primer{extension}" if relative_to_base else target
+    if element in {"typed_a", "download_a"}:
+        target = "https://www.soa.org/research/asset?id=7"
+        href = "../asset?id=7" if relative_to_base else target
+    page_raw = _page(links=[(href, TITLE)] * 2).replace(
+        b"</main>", ("<p>" + "Actuarial report evidence. " * 10 + "</p></main>").encode()
+    )
+    if relative_to_base:
+        page_raw = page_raw.replace(
+            b"<head>",
+            b'<head><base href="/research/downloads/"><base href="/research/ignored/">',
+        )
+    if element in {"typed_a", "download_a"}:
+        untyped = f'<a href="{href}">'.encode()
+        if element == "typed_a":
+            before, old, after = page_raw.rpartition(untyped)
+            assert old
+            page_raw = before + b'<a type="Application/PDF; charset=binary"' + old[2:] + after
+        else:
+            page_raw = page_raw.replace(untyped, b'<a download="Primer.PDF"' + untyped[2:])
+            page_raw = page_raw.replace(
+                b"</main>",
+                b'<a download="readme.txt" href="/media/file?id=8">Data file</a></main>',
+            )
+        page_raw = page_raw.replace(
+            b"</main>",
+            b'<a type="application/pdf" href="https://outside.example/research/asset?id=7">Foreign</a>'
+            b'<a type="application/pdf" href="/private-files/report?id=7">Private</a></main>',
+        )
+    if element in {"object", "iframe", "embed"}:
+        attribute = "data" if element == "object" else "src"
+        typed = ' type="application/pdf"' if element != "iframe" else ""
+        opening = f'<{element} {attribute}="{href}" title="{TITLE}"{typed}>'
+        embedded = opening if element == "embed" else opening + f"</{element}>"
+        page_raw = page_raw.replace(f'<a href="{href}">{TITLE}</a>'.encode(), embedded.encode())
+        page_raw = page_raw.replace(
+            b"</main>",
+            b'<iframe src="/research/explainer-video.html"></iframe>'
+            b'<iframe src="https://outside.example/report.pdf" title="External PDF"></iframe>'
+            b'<object type="application/pdf" data="/private-files/not-public.pdf"></object>'
+            b'<nav><iframe src="/research/navigation.pdf"></iframe></nav></main>',
+        )
+    pdf_raw = _pdf(b"actual collected target")
+    retry_wrong_bytes = relative_to_base and element in {"object", "typed_a", "download_a"}
+    wrong_type = "docx" if element == "object" else "html"
+    state = {"articles": {}, "sites": {"soa": {}}}
+    state_path = tmp_path / "collection-state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **kwargs: None)
+    seen = []
+
+    class Source:
+        def begin_site(self, limit):
+            self.site_budget = limit
+            self.site_attempts = 0
+
+        def _request(self, url, **kwargs):
+            self.site_attempts += 1
+            seen.append(url)
+            return page_raw, {"content-type": "text/html"}, url
+
+        def _download_file(self, url, path, **kwargs):
+            self.site_attempts += 1
+            seen.append(url)
+            path.mkdir(parents=True, exist_ok=True)
+            file = path / "report.pdf"
+            raw, mime = pdf_raw, "application/pdf"
+            if retry_wrong_bytes and seen.count(url) == 1:
+                if wrong_type == "html":
+                    raw, mime = b"<html><body>File unavailable</body></html>", "text/html"
+                else:
+                    raw = b"PK\x03\x04incorrect embedded Word document"
+                    mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            file.write_bytes(raw)
+            return file, {"content-type": mime}, url, hashlib.sha256(raw).hexdigest(), len(raw)
+
+    collector = Source()
+    site = runtime.Site("soa", "download", (PAGE,), ("www.soa.org",), page_hints=("research",))
+    queue = [{"kind": "page", "url": PAGE, "depth": 1, "title": TITLE, "referrer": PAGE}]
+    if element == "typed_a" and relative_to_base:
+        queue.append(
+            {"kind": "page", "url": target, "depth": 1, "title": "Earlier generic discovery"}
+        )
+    config = {"data_root": root}
+    first = runtime._capture(
+        site, state, collector, root, state["sites"]["soa"], initial_frontier=queue, request_limit=1
+    )
+    assert first["budget_exhausted"]
+    page = _ingest(db, root, PAGE, page_raw)
+    if element == "download_a":
+        preview = materials.backfill_materials(root, **options)
+        assert not preview["matched"]
+        assert [
+            (
+                edge["position"],
+                edge["target_url"],
+                edge["download_filename"],
+                edge["target_version_id"],
+            )
+            for edge in preview["missing"]
+            if edge["target_url"] == target
+        ] == [(index, target, "Primer.PDF", None) for index in (1, 2)]
+        assert all(
+            edge["target_url"] != "https://www.soa.org/media/file?id=8"
+            for edge in preview["missing"] + preview["pending"]
+        )
+        applied = materials.backfill_materials(root, **options, apply=True)
+        assert applied["missing"] == preview["missing"] and applied["pages_changed"] == 1
+        assert materials.backfill_materials(root, **options, apply=True)["pages_changed"] == 0
+        archived = materials.read_report_artifact(
+            root, page["content_version_id"], page["raw_sha256"], **options
+        )
+        assert archived["links"] == preview["missing"]
+
+    def observe(*args, **kwargs):
+        return materials.observe_report_page(*args, **{**kwargs, **options})
+
+    monkeypatch.setattr(runtime, "observe_report_page", observe)
+    runtime._persist_report_observations(state, config, db, "soa")
+    assert [
+        member["material_id"]
+        for event in materials.material_projection_page(0, **options)
+        for member in event["members"]
+    ] == [page["content_version_id"]]
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    resumed = runtime._capture(
+        site, state, collector, root, state["sites"]["soa"], initial_frontier=queue, request_limit=1
+    )
+    if retry_wrong_bytes:
+        assert resumed["request_count"] == 1 and not resumed["downloads"]
+        runtime._persist_report_observations(state, config, db, "soa")
+        rows = materials.read_report_artifact(
+            root, page["content_version_id"], page["raw_sha256"], **options
+        )["links"]
+        reason = "returned_html" if wrong_type == "html" else "response_not_accepted"
+        rejected = [row for row in rows if row["reason"] == reason]
+        assert len(rejected) == 2 and {row["actual_type"] for row in rejected} == {wrong_type}
+        assert all(
+            row["status"] == "unavailable" and not row["target_version_id"] for row in rejected
+        )
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        resumed = runtime._capture(
+            site, state, collector, root, state["sites"]["soa"], request_limit=1
+        )
+    assert seen == [PAGE, target] + ([target] if retry_wrong_bytes else [])
+    assert not resumed["budget_exhausted"] and resumed["request_count"] == 1
+    [download] = resumed["downloads"]
+    assert (download["url"], download["detected_kind"], download["raw_sha256"]) == (
+        target,
+        "pdf",
+        hashlib.sha256(pdf_raw).hexdigest(),
+    )
+    assert (download["title"], download["source_page_url"]) == (TITLE, PAGE)
+    body = _ingest(db, root, target, pdf_raw)
+    runtime._persist_report_observations(state, config, db, "soa")
+    waiting = [
+        url
+        for capture in state["report_capture_rounds"].values()
+        for entry in capture.get("waiting", {}).values()
+        for url in entry["targets"]
+    ]
+    assert target not in waiting
+    latest = materials.material_projection_page(1, **options)[-1]
+    assert [item["target_version_id"] for item in latest["links"]] == [
+        body["content_version_id"]
+    ] * 2
+    assert [item["position"] for item in latest["links"]] == [1, 2]
+    assert [item["role"] for item in latest["links"]] == ["primary", "primary"]
+    assert {item["target_url"] for item in latest["links"]} == {target}
+    expected_element = "a" if element in {"typed_a", "download_a"} else element
+    assert all(item["path"].split("/")[-1].startswith(expected_element) for item in latest["links"])
+
+
+@pytest.mark.parametrize(
+    ("limits", "preexisting", "pending_ingest", "invalid_response"),
+    [
+        ((3,), False, False, False),
+        ((2, 1), False, False, False),
+        ((1, 1, 1), False, False, False),
+        ((3,), False, True, False),
+        ((3,), False, False, True),
+        ((3,), False, False, "outage_pdf"),
+        ((3,), False, False, "outage_html"),
+        ((2,), True, False, False),
+        ((1, 1), True, False, False),
+        ((1, 1, 1), True, False, True),
+    ],
+)
+def test_capture_primary_and_first_material_key_ignore_budget_interruptions(
+    tmp_path, monkeypatch, limits, preexisting, pending_ingest, invalid_response
+):
+    import json
+
+    from ai_actuarial import capacity
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, state_path = tmp_path / "hub", tmp_path / "collection-state.json"
+    other = "https://www.soa.org/research/primer-revised.pdf"
+    targets = [PDF] if preexisting else [PDF, other]
+    page_raw = _page(links=[(url, TITLE) for url in targets]).replace(
+        b"</main>", ("<p>" + "Actuarial report evidence. " * 10 + "</p></main>").encode()
+    )
+    raw = {PAGE: page_raw, PDF: _pdf(b"first edition"), other: _pdf(b"another edition")}
+    outage = invalid_response if isinstance(invalid_response, str) else None
+    invalid_response = invalid_response is True
+    retry_existing_body = preexisting and invalid_response
+    if invalid_response and not retry_existing_body:
+        raw[other] = b"<html><body>Not found</body></html>"
+    records = {}
+    seen = []
+    state = {"articles": {}, "sites": {"soa": {}}}
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_: None)
+    monkeypatch.setattr(
+        runtime,
+        "observe_report_page",
+        lambda *args, **kwargs: materials.observe_report_page(*args, **(kwargs | opts)),
+    )
+
+    class Source:
+        def begin_site(self, limit):
+            self.site_budget, self.site_attempts = limit, 0
+
+        def _request(self, url, **kwargs):
+            self.site_attempts += 1
+            seen.append(url)
+            return raw[url], {"content-type": "text/html"}, url
+
+        def _download_file(self, url, path, **kwargs):
+            self.site_attempts += 1
+            seen.append(url)
+            if (retry_existing_body and seen.count(PDF) == 1) or (
+                outage and url == other and seen.count(other) <= 3
+            ):
+                raise OSError("temporary publisher failure")
+            path.mkdir(parents=True, exist_ok=True)
+            original = path / url.rsplit("/", 1)[1]
+            original.write_bytes(raw[url])
+            content_type = (
+                "text/html"
+                if url == other and (invalid_response or outage == "outage_html")
+                else "application/pdf"
+            )
+            return (
+                original,
+                {"content-type": content_type},
+                url,
+                hashlib.sha256(raw[url]).hexdigest(),
+                len(raw[url]),
+            )
+
+    if preexisting:
+        site_root = tmp_path / "site"
+        site_db = postgres_url_for_path(site_root / "db")
+        for url in (PDF, PAGE):
+            records[url] = _ingest(db, root, url, raw[url])
+            _serve(
+                site_db,
+                site_root,
+                url,
+                raw[url],
+                records[url],
+                "2026-05-15T12:00:00Z",
+                "Old Markdown",
+            )
+    site = runtime.Site("soa", "download", (PAGE,), ("www.soa.org",), page_hints=("research",))
+    queue = [{"kind": "page", "url": PAGE, "depth": 1, "title": TITLE, "referrer": PAGE}]
+    collector = Source()
+
+    def projection():
+        return materials.material_projection_page(0, **opts)
+
+    for index, limit in enumerate(limits):
+        offset = len(seen)
+        result = runtime._capture(
+            site,
+            state,
+            collector,
+            root,
+            state["sites"]["soa"],
+            initial_frontier=queue,
+            request_limit=limit,
+        )
+        assert result["request_count"] <= limit
+        for url in seen[offset:]:
+            if url not in records and not (
+                url == other and (pending_ingest or invalid_response or outage)
+            ):
+                records[url] = _ingest(db, root, url, raw[url])
+        runtime._persist_report_observations(state, {"data_root": root}, db, "soa")
+        if index < len(limits) - 1 or pending_ingest:
+            assert not any(event["members"] or event["aliases"] for event in projection())
+            assert not any(
+                link["status"] == "confirmed" for event in projection() for link in event["links"]
+            )
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    if pending_ingest:
+        [frontier] = state["report_capture_rounds"].values()
+        assert frontier["finished"] and frontier["pages"]
+        records[other] = _ingest(db, root, other, raw[other])
+        runtime._persist_report_observations(state, {"data_root": root}, db, "soa")
+    if (invalid_response and not retry_existing_body) or outage:
+        # The unavailable alternate receives the existing bounded retries before a decision.
+        for _ in range(2):
+            runtime._capture(site, state, collector, root, state["sites"]["soa"], request_limit=1)
+            runtime._persist_report_observations(state, {"data_root": root}, db, "soa")
+    retried = [PDF] if retry_existing_body else [other] * 2 if invalid_response or outage else []
+    assert seen == [PAGE, *targets, *retried]
+    if outage:
+        events = projection()
+        assert not any(event["members"] or event["aliases"] for event in events)
+        links = {edge["target_url"]: edge for event in events for edge in event["links"]}
+        assert (links[PDF]["status"], links[PDF]["reason"]) == (
+            "pending",
+            "awaiting_candidate_evidence",
+        )
+        failed = links[other]
+        assert (failed["status"], failed["reason"], failed["position"]) == (
+            "pending",
+            "retrieval_failed",
+            2,
+        )
+        assert "temporary publisher failure" in failed["retrieval_error"]
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        [previous] = state["report_capture_rounds"].values()
+        [pending] = previous["waiting"].values()
+        assert pending["targets"] == [other]
+        assert pending["candidates"][other]["status"] == "retrieval_failed"
+        # The next frontier is otherwise empty, so the source must be scheduled from waiting evidence.
+        monkeypatch.setattr(runtime, "_initial_frontier", lambda _site: [])
+        offset = len(seen)
+        for attempt in range(3 if outage == "outage_pdf" else 5):
+            result = runtime._capture(
+                site, state, collector, root, state["sites"]["soa"], request_limit=1
+            )
+            assert result["request_count"] == 1
+            if attempt == 2 and outage == "outage_pdf":
+                records[other] = _ingest(db, root, other, raw[other])
+            if outage == "outage_html":
+                raw[other] = b"<html><body>Not found</body></html>"
+            runtime._persist_report_observations(state, {"data_root": root}, db, "soa")
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert seen[offset:] == [PAGE, PDF, other] + (
+            [other] * 2 if outage == "outage_html" else []
+        )
+    events = projection()
+    primary = {
+        link["target_url"]
+        for event in events
+        for link in event["links"]
+        if (link["role"], link["status"]) == ("primary", "confirmed")
+    }
+    members = {(item["url"], item["material_id"]) for event in events for item in event["members"]}
+    if preexisting or invalid_response or outage == "outage_html":
+        body_id = records[PDF]["content_version_id"]
+        assert primary == {PDF} and members == {(PAGE, body_id), (PDF, body_id)}
+        assert [
+            (item["alias_id"], item["material_id"]) for event in events for item in event["aliases"]
+        ] == [(records[PAGE]["content_version_id"], body_id)]
+    else:
+        assert not primary and not members
+        assert {
+            link["target_url"]
+            for event in events
+            for link in event["links"]
+            if link["reason"] == "conflicting_primary_version"
+        } == set(targets)
+    if preexisting:
+        apply_material_projection(
+            {"schema_version": 1, "target": "china", "events": events},
+            storage_factory=lambda: Storage(site_db, data_root=site_root),
+        )
+        storage = Storage(site_db, data_root=site_root)
+        try:
+            [material], total = storage.query_files_with_catalog(material_view=True)
+            assert total == 1 and material["material_key"] == f"hub:{body_id}"
+        finally:
+            storage.close()
+
+
+@pytest.mark.parametrize("older_state", [False, True])
+def test_detached_capture_needs_a_fresh_page_specific_fetch(tmp_path, monkeypatch, older_state):
+    import json
+
+    from ai_actuarial import capacity
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, state_path = tmp_path / "cas", tmp_path / "collection-state.json"
+    page_raw = _page().replace(
+        b"</main>", ("<p>" + "Actuarial report evidence. " * 10 + "</p></main>").encode()
+    )
+    old_raw, new_raw = _pdf(b"first edition"), _pdf(b"revised edition")
+    old = _ingest(db, root, PDF, old_raw, markdown="Old body Markdown")
+    new = _ingest(db, root, PDF, new_raw, markdown="Revised body Markdown")
+    state = {"articles": {}, "sites": {"soa": {}}}
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    monkeypatch.setattr(
+        runtime,
+        "observe_report_page",
+        lambda *a, **kw: materials.observe_report_page(*a, **(kw | opts)),
+    )
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_: None)
+    seen = []
+    available = old_raw
+
+    class Source:
+        def begin_site(self, limit):
+            self.site_budget, self.site_attempts = limit, 0
+
+        def _request(self, url, **kwargs):
+            self.site_attempts += 1
+            seen.append((url, None))
+            return page_raw, {"content-type": "text/html"}, url
+
+        def _download_file(self, url, path, **kwargs):
+            self.site_attempts += 1
+            digest = hashlib.sha256(available).hexdigest()
+            seen.append((url, digest))
+            path.mkdir(parents=True, exist_ok=True)
+            artifact = path / "report.pdf"
+            artifact.write_bytes(available)
+            return artifact, {"content-type": "application/pdf"}, url, digest, len(available)
+
+    site = runtime.Site("soa", "download", (PAGE,), ("www.soa.org",), page_hints=("research",))
+    queue = [
+        {
+            "kind": "document",
+            "url": PDF,
+            "depth": 1,
+            "title": TITLE,
+            "referrer": PAGE + "directory/",
+        },
+        {"kind": "page", "url": PAGE, "depth": 1, "title": TITLE, "referrer": PAGE},
+    ]
+    crawler = Source()
+    config = {"data_root": root}
+
+    def capture(limit, frontier=None):
+        return runtime._capture(
+            site,
+            state,
+            crawler,
+            root,
+            state["sites"]["soa"],
+            initial_frontier=frontier,
+            request_limit=limit,
+        )
+
+    assert capture(1, queue)["budget_exhausted"]
+    runtime._persist_report_observations(state, config, db, "soa")
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if older_state:
+        [first_round] = state["report_capture_rounds"].values()
+        first_round["fetches"][PDF].pop("capture_order", None)
+    available = new_raw
+    assert capture(1, queue)["request_count"] == 1
+    intro = _ingest(db, root, PAGE, page_raw, markdown="New official introduction")
+    runtime._persist_report_observations(state, config, db, "soa")
+    prior = materials.read_report_artifact(
+        root, intro["content_version_id"], intro["raw_sha256"], **opts
+    )
+    assert seen == [(PDF, old["raw_sha256"]), (PAGE, None)]
+    assert len(prior["links"]) == 2
+    assert all(
+        edge["status"] == "pending"
+        and edge["target_version_id"] is None
+        and edge["observed_sha256"] == old["raw_sha256"]
+        for edge in prior["links"]
+    )
+    [waiting_round] = state["report_capture_rounds"].values()
+    [waiting] = waiting_round["waiting"].values()
+    assert waiting["candidates"][PDF]["observed_sha256"] == old["raw_sha256"]
+    # A new GET of an already processed independently discovered version reuses the completed item.
+    state["articles"][runtime._file_key(PDF, new["raw_sha256"])] = {
+        "url": PDF,
+        "raw_sha256": new["raw_sha256"],
+        "stage": "complete",
+        "content_version_id": new["content_version_id"],
+        "detected_kind": "pdf",
+    }
+    assert capture(1)["budget_exhausted"]
+    runtime._persist_report_observations(state, config, db, "soa")
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    resumed = capture(1)
+    assert not resumed["budget_exhausted"]
+    assert [(row["raw_sha256"], row["stage"]) for row in resumed["downloads"]] == [
+        (new["raw_sha256"], "complete")
+    ]
+    runtime._persist_report_observations(state, config, db, "soa")
+    assert seen == [(PDF, old["raw_sha256"]), (PAGE, None), (PAGE, None), (PDF, new["raw_sha256"])]
+    assert not state["report_capture_rounds"]
+    confirmed = [
+        edge
+        for event in materials.material_projection_page(0, **opts)
+        for edge in event["links"]
+        if edge["status"] == "confirmed"
+    ]
+    assert sorted((edge["position"], edge["target_version_id"]) for edge in confirmed) == [
+        (1, new["content_version_id"]),
+        (2, new["content_version_id"]),
+    ]
+    original = materials.read_report_artifact(
+        root, old["content_version_id"], old["raw_sha256"], **opts
+    )
+    assert original["raw_bytes"] == old_raw and original["markdown"] == "Old body Markdown"
+
+
+@pytest.mark.parametrize("base_href", ["https://outside.invalid/research/", "/member-only/"])
+def test_normal_capture_keeps_host_and_path_limits_for_relative_links(
+    tmp_path, monkeypatch, base_href
+):
+    from ai_actuarial import capacity
+    from ai_actuarial import local_collection_runtime as runtime
+
+    raw = _page(links=[("primer.pdf", TITLE)] * 2).replace(
+        b"<head>", f'<head><base href="{base_href}">'.encode()
+    )
+    requests = []
+
+    class Source:
+        def begin_site(self, limit):
+            self.site_budget, self.site_attempts = limit, 0
+
+        def _request(self, url, **kwargs):
+            self.site_attempts += 1
+            requests.append(url)
+            return raw, {"content-type": "text/html"}, url
+
+        def _download_file(self, url, path, **kwargs):
+            pytest.fail(f"unexpected download outside site scope: {url}")
+
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "collection-state.json")
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_: None)
+    site = runtime.Site("soa", "download", (PAGE,), ("www.soa.org",), page_hints=("research",))
+    queue = [{"kind": "page", "url": PAGE, "depth": 1, "title": TITLE, "referrer": PAGE}]
+    result = runtime._capture(
+        site,
+        {"articles": {}},
+        Source(),
+        tmp_path / "cas",
+        {},
+        initial_frontier=queue,
+        request_limit=4,
+    )
+    assert requests == [PAGE] and not result["budget_exhausted"]
+
+
+@pytest.mark.parametrize("recorded", [False, True, "proven"])
+def test_legacy_recrawl_cannot_inherit_an_earlier_url_date(tmp_path, recorded):
+    from contextlib import closing
+
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    site = tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    intro_raw, v1, v2 = _page(), _pdf(b"unmapped V1"), _pdf(b"exact V2")
+    intro = _ingest(db, tmp_path, PAGE, intro_raw)
+    body = _ingest(db, tmp_path, PDF, v2)
+    url_date, blob_date, observed, intro_date = (
+        "2026-05-15T12:00:00Z",
+        "2026-10-15T12:00:00Z",
+        "2026-10-16T12:00:00Z",
+        "2026-12-01T12:00:00Z",
+    )
+    _serve(site_db, site, PAGE, intro_raw, intro, intro_date, "Introduction")
+    _serve(
+        site_db,
+        site,
+        PDF,
+        v1,
+        {"raw_sha256": hashlib.sha256(v1).hexdigest(), "content_version_id": 99997},
+        url_date,
+        "Old body",
+        version=False,
+    )
+    _serve(site_db, site, PDF, v2, body, url_date, "New body", version=False)
+    with closing(Storage(site_db, data_root=site)) as store:
+        local = store.get_file_with_catalog(PDF)
+        store.upsert_blob(body["raw_sha256"], local["local_path"], len(v2), "application/pdf")
+        store._conn.execute(
+            "UPDATE blobs SET first_seen = ? WHERE sha256 = ?", (blob_date, body["raw_sha256"])
+        )
+        if recorded:
+            store._conn.execute(
+                "INSERT INTO report_material_versions (url, sha256, version_id, first_seen) VALUES (?, ?, ?, ?)",
+                (
+                    PDF,
+                    body["raw_sha256"],
+                    body["content_version_id"],
+                    observed if recorded == "proven" else None,
+                ),
+            )
+    relation = materials.observe_report_page(
+        tmp_path,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **opts,
+        apply=True,
+    )
+    assert {row["target_multiple_versions"] for row in relation["links"]} == {False}
+    event = materials.material_projection_page(0, **opts)
+    apply_material_projection(
+        {"schema_version": 1, "target": "china", "events": event},
+        storage_factory=lambda: Storage(site_db, data_root=site),
+    )
+    [material] = list_files(db_path=site_db, query=parse_file_list_query({"view": "materials"}))[
+        "files"
+    ]
+    assert material["url"] == PDF and material["first_seen"] == url_date
+    assert material["material_first_seen"] == (observed if recorded == "proven" else intro_date)
+    with closing(Storage(site_db, data_root=site)) as store:
+        [version_date] = store._conn.execute(
+            "SELECT first_seen FROM report_material_versions WHERE url = ?", (PDF,)
+        ).fetchone()
+    assert version_date == (observed if recorded == "proven" else None)
+
+
+def test_material_falls_back_to_bound_current_markdown_and_respects_permissions(
+    tmp_path, monkeypatch
+):
+    from contextlib import closing
+    from pathlib import Path
+    from urllib.parse import quote
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api import deps
+    from ai_actuarial.api.routers.read import router
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    site = tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    html, raw = _page(), _pdf(b"main document")
+    intro, body = _ingest(db, tmp_path, PAGE, html), _ingest(db, tmp_path, PDF, raw)
+    text = "Still-readable current introduction"
+    _serve(site_db, site, PAGE, html, intro, "2026-12-01T12:00:00Z", text)
+    _serve(site_db, site, PDF, raw, body, "2026-05-15T12:00:00Z", "PDF Markdown")
+    materials.observe_report_page(
+        tmp_path,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **opts,
+        apply=True,
+    )
+    apply_material_projection(
+        {
+            "schema_version": 1,
+            "target": "china",
+            "events": materials.material_projection_page(0, **opts),
+        },
+        storage_factory=lambda: Storage(site_db, data_root=site),
+    )
+    with closing(Storage(site_db, data_root=site)) as store:
+        pdf_path = Path(store.get_file_with_catalog(PDF)["local_path"])
+        Path(store.get_file_with_catalog(PAGE)["local_path"]).unlink()
+
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.state.db_path, app.state.require_auth = site_db, True
+    entitled, files_only = frozenset({"files.read", "markdown.read"}), frozenset({"files.read"})
+    permissions = entitled
+    monkeypatch.setattr(
+        deps, "_load_auth_context", lambda _: deps.AuthContext({"id": 1}, permissions)
+    )
+    monkeypatch.setattr(deps, "PUBLIC_BROWSE_PERMISSIONS", files_only)
+    monkeypatch.setenv("DATA_DIR", str(site))
+
+    with TestClient(app, headers={"Authorization": "Bearer report-fixture"}) as client:
+        materials_url = "/api/files?view=materials&limit=1"
+        markdown_url = f"/api/files/{quote(PAGE, safe='')}/markdown"
+
+        def reverse():
+            detail = client.get("/api/files/detail", params={"url": PDF}).json()["file"]
+            return [
+                (row["status"], row["url"])
+                for row in detail["material_links"]
+                if row["role"] == "introduction"
+            ]
+
+        assert client.get(materials_url).json()["files"][0]["url"] == PDF
+        assert reverse() == [("confirmed", PAGE)]
+        permissions = files_only
+        assert reverse() == [("unavailable", None)]
+        permissions = entitled
+        with closing(Storage(site_db, data_root=site)) as store:
+            store._conn.execute(
+                "UPDATE catalog_items SET markdown_content = 'Stale bytes' WHERE file_url = ?",
+                (PAGE,),
+            )
+        assert reverse() == [("unavailable", None)]
+        with closing(Storage(site_db, data_root=site)) as store:
+            store._conn.execute(
+                "UPDATE catalog_items SET markdown_content = ? WHERE file_url = ?", (text, PAGE)
+            )
+            store._conn.execute("UPDATE files SET sha256 = ? WHERE url = ?", ("a" * 64, PAGE))
+        assert reverse() == [("unavailable", None)]
+        with closing(Storage(site_db, data_root=site)) as store:
+            store._conn.execute(
+                "UPDATE files SET sha256 = ? WHERE url = ?", (intro["raw_sha256"], PAGE)
+            )
+        assert reverse() == [("confirmed", PAGE)]
+        pdf_path.unlink()
+        listing = client.get(materials_url).json()
+        assert listing["total"] == 1 and listing["files"][0]["url"] == PAGE
+        assert "markdown_content" not in listing["files"][0]
+        assert client.get(materials_url + "&offset=1").json()["files"] == []
+        assert client.get("/api/files").json()["total"] == 2
+        assert client.get(markdown_url).json()["markdown"]["markdown_content"] == text
+        detail = client.get("/api/files/detail", params={"url": PAGE}).json()["file"]
+        assert detail["material_links"][0]["status"] == "unavailable"
+        permissions = files_only
+        assert client.get(markdown_url).status_code == 403
+        assert client.get(materials_url).json()["total"] == 0
+        assert client.get("/api/files").json()["total"] == 2
+        permissions = entitled
+        with closing(Storage(site_db, data_root=site)) as store:
+            store._conn.execute(
+                "UPDATE catalog_items SET markdown_content = 'Stale bytes' WHERE file_url = ?",
+                (PAGE,),
+            )
+        assert client.get(materials_url).json()["total"] == 0
+        with closing(Storage(site_db, data_root=site)) as store:
+            store._conn.execute(
+                "UPDATE catalog_items SET markdown_content = ?, "
+                "bilingual_metadata_json = jsonb_set(bilingual_metadata_json::jsonb, "
+                "'{hub_enrichment,content_version_id}', '99999')::text WHERE file_url = ?",
+                (text, PAGE),
+            )
+        assert client.get(materials_url).json()["total"] == 0
+
+
+@pytest.mark.parametrize("legacy_stdlib", [False, True])
+def test_report_raw_verification_supports_python310_stdlib(tmp_path, monkeypatch, legacy_stdlib):
+    from types import SimpleNamespace
+
+    from ai_actuarial.report_material_site import _site_raw_available
+
+    path = tmp_path / "report.pdf"
+    raw = b"%PDF-1.4\n" + b"chunked" * 200_000
+    path.write_bytes(raw)
+    sha = hashlib.sha256(raw).hexdigest()
+    if legacy_stdlib:
+        monkeypatch.delattr(hashlib, "file_digest", raising=False)
+    storage = SimpleNamespace(data_root=tmp_path)
+    local = {"local_path": str(path), "sha256": sha}
+    assert _site_raw_available(storage, local)
+    path.write_bytes(raw[:-1])
+    assert not _site_raw_available(storage, local)
+
+
+def test_indexed_intro_and_pdf_cite_only_the_matching_original_and_excerpt(tmp_path):
+    from ai_actuarial.agentic_rag.ready_data_builder import build_l0
+    from ai_actuarial.agentic_rag.ready_data_tools import search_sections
+    from ai_actuarial.api.services.chat import _serialize_agentic_evidence
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db_url = postgres_url_for_path(tmp_path / "site" / "db")
+    root = tmp_path / "site"
+    documents = [
+        (PAGE, _page(), 205, "A zebrafish visits only the official introduction"),
+        (PDF, _pdf(b"report"), 206, "A kingfisher visits only the report body"),
+    ]
+    for url, raw, version, text in documents:
+        receipt = {"content_version_id": version, "raw_sha256": hashlib.sha256(raw).hexdigest()}
+        _serve(db_url, root, url, raw, receipt, "2026-11-26T12:00:00Z", text)
+    storage = Storage(db_url, data_root=root)
+    try:
+        profile = storage.create_chunk_profile(
+            name="report-search", chunk_size=100, chunk_overlap=10
+        )
+        for url, _, _, text in documents:
+            chunk = storage.get_or_create_file_chunk_set(
+                file_url=url,
+                profile_id=profile["profile_id"],
+                markdown_hash=hashlib.sha256(text.encode()).hexdigest(),
+            )
+            storage.replace_global_chunks(
+                chunk_set_id=chunk["chunk_set_id"],
+                chunks=[
+                    {"content": text, "token_count": len(text.split())},
+                ],
+            )
+    finally:
+        storage.close()
+    build_l0(db_url, str(tmp_path / "ready"))
+    for query, expected in zip(["zebrafish", "kingfisher"], documents):
+        url, raw, version, quote = expected
+        hits = search_sections(query, output_dir=tmp_path / "ready")
+        citations, blocks = _serialize_agentic_evidence(hits, kb_id="test")
+        assert len(citations) == len(blocks) == 1
+        [result] = citations
+        assert result["source_url"] == url
+        assert result["quote"] == quote
+        assert result["original_version"]["content_version_id"] == version
+        assert result["original_version"]["raw_sha256"] == hashlib.sha256(raw).hexdigest()
+
+
+def test_recrawled_original_does_not_reuse_old_catalog_or_chunk_identity(tmp_path, monkeypatch):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root = tmp_path / "hub"
+    v1, v2 = _pdf(b"prior"), _pdf(b"new raw bytes, same URL and same text")
+    md = "The old preserved Markdown"
+    page = _ingest(db, root, PAGE, _page())
+    first = _ingest(db, root, PDF, v1, markdown=md)
+    second = _ingest(db, root, PDF, v2, markdown=md)
+    materials.observe_report_page(
+        root,
+        _source(PAGE, page),
+        {PDF: {"status": "fetched", **_source(PDF, first)}},
+        **opts,
+        live=True,
+    )
+    site_root = tmp_path / "site"
+    site_db = postgres_url_for_path(site_root / "db")
+    monkeypatch.setenv("DATA_DIR", str(site_root))
+    date = "2026-08-20T12:00:00Z"
+    _serve(site_db, site_root, PAGE, _page(), page, date, "Introduction")
+    _serve(site_db, site_root, PDF, v1, first, date, md)
+    apply_material_projection(
+        {
+            "schema_version": 1,
+            "target": "china",
+            "events": materials.material_projection_page(0, **opts),
+        },
+        storage_factory=lambda: Storage(site_db, data_root=site_root),
+    )
+
+    def chunk(storage, profile_name):
+        profile = storage.create_chunk_profile(
+            name=profile_name, chunk_size=100, chunk_overlap=10, version=profile_name
+        )
+        set_id = storage.get_or_create_file_chunk_set(
+            file_url=PDF,
+            profile_id=profile["profile_id"],
+            markdown_hash=hashlib.sha256(md.encode()).hexdigest(),
+        )["chunk_set_id"]
+        saved = storage._conn.execute(
+            "SELECT payload FROM report_chunk_versions WHERE chunk_set_id = ?", (set_id,)
+        ).fetchone()
+        return saved[0] if saved else None
+
+    site = Storage(site_db, data_root=site_root)
+    try:
+        original = chunk(site, "original profile")
+        path = site_root / "recrawl-v2.pdf"
+        path.write_bytes(v2)
+        site.upsert_file(
+            PDF,
+            second["raw_sha256"],
+            TITLE,
+            "SOA",
+            PAGE,
+            "recrawl-v2.pdf",
+            str(path),
+            len(v2),
+            "application/pdf",
+            None,
+            None,
+            None,
+        )
+        assert chunk(site, "new profile using stale catalog") is None
+        result = list_files(db_path=site_db, query=parse_file_list_query({"view": "materials"}))
+        assert result["total"] == 2
+        assert {row["url"] for row in result["files"]} == {PAGE, PDF}
+        assert original["content_version_id"] == first["content_version_id"]
+        assert (
+            materials.read_report_artifact(
+                root, original["content_version_id"], original["raw_sha256"], **opts
+            )["raw_bytes"]
+            == v1
+        )
+        assert (
+            site._conn.execute(
+                "SELECT COUNT(*) FROM report_chunk_versions WHERE payload->>'raw_sha256' = ?",
+                (original["raw_sha256"],),
+            ).fetchone()[0]
+            == 1
+        )
+    finally:
+        site.close()
+
+
+def test_completed_frontier_retains_independent_target_until_paired_recheck(tmp_path, monkeypatch):
+    import json
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root = tmp_path / "hub"
+    state_path = tmp_path / "state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    monkeypatch.setattr(
+        runtime,
+        "observe_report_page",
+        lambda *args, **kwargs: materials.observe_report_page(*args, **(kwargs | opts)),
+    )
+    page = _ingest(db, root, PAGE, _page())
+    source = _source(PAGE, page)
+
+    def round_state(pages, fetches):
+        return {"site": "soa", "finished": True, "pages": pages, "fetches": fetches}
+
+    config = {"data_root": root}
+    state = {"report_capture_rounds": {"intro": round_state({"intro": source}, {})}}
+    assert runtime._persist_report_observations(state, config, db, "soa") == 0
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["report_capture_rounds"]["same verified page again"] = round_state({"intro": source}, {})
+    assert runtime._persist_report_observations(state, config, db, "soa") == 0
+    assert (
+        sum(len(value.get("waiting", {})) for value in state["report_capture_rounds"].values()) == 1
+    )
+    body = _ingest(db, root, PDF, _pdf(b"later verified bytes"))
+    fetch = {PDF: {"status": "fetched", **_source(PDF, body)}}
+    state["report_capture_rounds"]["body"] = round_state({}, fetch)
+    assert runtime._persist_report_observations(state, config, db, "soa") == 1
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    previous = materials.read_report_artifact(
+        root, page["content_version_id"], page["raw_sha256"], **opts
+    )
+    pending = [link for link in previous["links"] if link["reason"] == "source_recheck_required"]
+    assert len(pending) == 2
+    assert all(
+        link["target_version_id"] is None and link["observed_sha256"] == body["raw_sha256"]
+        for link in pending
+    )
+    assert not any(link["status"] == "confirmed" for link in previous["links"])
+    site = runtime.Site("soa", "download", (PAGE,), ("www.soa.org",))
+    queue = []
+    runtime._queue_report_recheck(site, state, queue, 0, set(), set(), frontier="first")
+    assert [candidate["url"] for candidate in queue] == [PAGE]
+    assert queue[0]["kind"] == "page"
+    queue = []
+    runtime._queue_report_recheck(site, state, queue, 0, set(), set(), frontier="first")
+    assert not queue
+    runtime._queue_report_recheck(site, state, queue, 0, set(), set(), frontier="second")
+    assert [candidate["url"] for candidate in queue] == [PAGE]
+    state["report_capture_rounds"]["paired"] = round_state(
+        {"intro": {**source, "capture_order": 1}},
+        {PDF: {"status": "fetched", **_source(PDF, body), "capture_order": 2}},
+    )
+    assert runtime._persist_report_observations(state, config, db, "soa") == 0
+    assert not state["report_capture_rounds"]
+    events = materials.material_projection_page(0, **opts)
+    assert events[-1]["members"][0]["material_id"] == page["content_version_id"]
+    assert [link["status"] for link in events[-1]["links"]] == ["confirmed", "confirmed"]
+
+
+def test_site_binding_retries_missing_original_and_reports_only_local_conflict(
+    tmp_path, monkeypatch
+):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site = tmp_path / "hub", tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    monkeypatch.setenv("DATA_DIR", str(site))
+    page, raw = _page(), _pdf(b"exact legacy body")
+    intro = _ingest(db, root, PAGE, page)
+    body = _ingest(db, root, PDF, raw)
+    earlier = "2026-05-15T12:00:00Z"
+    _serve(site_db, site, PAGE, page, intro, "2026-12-01T13:00:00Z", "Introduction")
+    _serve(site_db, site, PDF, raw, body, earlier, "Body", version=False)
+    path = site / f'{body["raw_sha256"]}.original'
+    path.unlink()
+    materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **opts,
+        apply=True,
+    )
+
+    def project(events):
+        return apply_material_projection(
+            {"schema_version": 1, "target": "china", "events": events},
+            storage_factory=lambda: Storage(site_db, data_root=site),
+        )
+
+    def view():
+        return list_files(db_path=site_db, query=parse_file_list_query({"view": "materials"}))
+
+    events = materials.material_projection_page(0, **opts)
+    assert project(events)["material_revision"] == 1
+    assert [row["url"] for row in view()["files"]] == [PAGE]
+    assert (
+        get_file_detail(db_path=site_db, url=PAGE)["material_links"][0]["status"] == "unavailable"
+    )
+
+    path.write_bytes(raw)
+    storage = Storage(site_db, data_root=site)
+    try:
+        storage._conn.execute(
+            "UPDATE catalog_items SET bilingual_metadata_json = ? WHERE file_url = ?",
+            ('{"hub_enrichment":{"content_version_id":99977}}', PDF),
+        )
+        unrelated_url = PAGE + "announcement/"
+        unrelated_raw = _page(
+            unrelated_url, title="A different announcement", links=[(PDF, "Related report")]
+        )
+        announcement = _ingest(db, root, unrelated_url, unrelated_raw)
+        _serve(site_db, site, unrelated_url, unrelated_raw, announcement, earlier, "Unrelated text")
+        materials.observe_report_page(
+            root,
+            _source(unrelated_url, announcement),
+            {PDF: {"status": "fetched", **_source(PDF, body)}},
+            **opts,
+            apply=True,
+        )
+        result = project(materials.material_projection_page(1, **opts))
+        assert result["material_revision"] == 2
+        assert result["conflicts"] == [
+            {
+                "url": PDF,
+                "sha256": body["raw_sha256"],
+                "version_id": body["content_version_id"],
+                "observed_version": "99977",
+                "status": "pending",
+                "reason": "local_version_conflict",
+            }
+        ]
+        assert (
+            get_file_detail(db_path=site_db, url=PAGE)["material_links"][0]["status"] == "pending"
+        )
+        storage._conn.execute(
+            "UPDATE catalog_items SET bilingual_metadata_json = '{}' WHERE file_url = ?", (PDF,)
+        )
+        assert project([]) == {"schema_version": 1, "target": "china", "material_revision": 2}
+        assert project(events)["material_revision"] == 2
+        files = view()["files"]
+        assert {row["url"] for row in files} == {PDF, unrelated_url}
+        assert next(row for row in files if row["url"] == PDF)["material_first_seen"] == earlier
+        assert {
+            link["url"] for link in get_file_detail(db_path=site_db, url=PDF)["material_links"]
+        } == {PAGE, unrelated_url}
+    finally:
+        storage.close()
+
+
+def test_backfill_reports_unmatched_evidence_once_in_its_page(tmp_path):
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root = tmp_path / "hub"
+    page = _ingest(db, root, PAGE, _page(links=[(PDF, TITLE)]))
+    body = _ingest(db, root, PDF, _pdf(b"body"))
+    valid = {
+        "target_url": PDF,
+        "resolved_url": PDF,
+        "sha256": body["raw_sha256"],
+        "provenance": "Paired receipt",
+    }
+    stale = "2" * 64
+    evidence = {
+        "schema_version": 1,
+        "pages": [
+            {
+                "url": PAGE,
+                "sha256": page["raw_sha256"],
+                "targets": [valid, {**valid, "target_url": PDF + "?retired"}],
+            },
+            {"url": PAGE, "sha256": stale, "targets": [valid]},
+        ],
+    }
+    preview = materials.backfill_materials(root, **opts, evidence=evidence, limit=1)
+    assert len(preview["matched"]) == 1
+    assert {row["reason"] for row in preview["pending"]} == {
+        "source_anchor_unmatched",
+        "source_version_unmatched",
+    }
+    assert (
+        next(row for row in preview["pending"] if row["reason"] == "source_version_unmatched")[
+            "page_sha256"
+        ]
+        == stale
+    )
+    assert preview["has_more"]
+    tail = materials.backfill_materials(
+        root, **opts, evidence=evidence, after=preview["next_after_version"], limit=1
+    )
+    assert not tail["pending"] and not tail["has_more"]
+    assert (
+        materials.backfill_materials(root, **opts, evidence=evidence, limit=1, apply=True)[
+            "pages_changed"
+        ]
+        == 1
+    )
+    assert (
+        materials.backfill_materials(root, **opts, evidence=evidence, limit=1, apply=True)[
+            "pages_changed"
+        ]
+        == 0
+    )
+
+
+def test_sync_reports_existing_unverifiable_original_only_on_its_site(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+    from contextlib import closing
+    from pathlib import Path
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_material_site as site_materials
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root = tmp_path / "hub"
+    not_sent_url = "https://www.soa.org/research/related-not-yet-sent.pdf"
+    html = _page(links=[(PDF, TITLE), (not_sent_url, "Related report")])
+    pdf = _pdf(b"exact local bytes when restored")
+    intro, body = _ingest(db, root, PAGE, html), _ingest(db, root, PDF, pdf)
+    not_sent = _ingest(db, root, not_sent_url, _pdf(b"ordinary not-yet-delivered report"))
+    materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {
+            url: {"status": "fetched", **_source(url, receipt)}
+            for url, receipt in ((PDF, body), (not_sent_url, not_sent))
+        },
+        **opts,
+        apply=True,
+    )
+    site_dates = {"china": "2026-05-15T12:00:00Z", "overseas": "2026-10-15T12:00:00Z"}
+    sites = {
+        site: (tmp_path / site, postgres_url_for_path(tmp_path / site / "db"))
+        for site in site_dates
+    }
+    for site, (site_root, site_db) in sites.items():
+        _serve(site_db, site_root, PAGE, html, intro, "2026-12-01T12:00:00Z", "Introduction")
+        _serve(
+            site_db,
+            site_root,
+            PDF,
+            pdf,
+            body,
+            site_dates[site],
+            "Local old Markdown",
+            version=site == "overseas",
+        )
+    missing = sites["china"][0] / f'{body["raw_sha256"]}.original'
+    missing.unlink()
+    worker_results = {}
+
+    def invoke(config, site, payload):
+        site_root, site_db = sites[site]
+        response = site_materials.apply_material_projection(
+            payload, storage_factory=lambda: Storage(site_db, data_root=site_root)
+        )
+        worker_results[site] = response
+        return response
+
+    monkeypatch.setattr(runtime, "_invoke_target_worker", invoke)
+    monkeypatch.setattr(
+        runtime,
+        "material_projection_page",
+        lambda after, *, database_url, limit=100: materials.material_projection_page(
+            after, **opts, limit=limit
+        ),
+    )
+    config = {
+        "targets": {site: {"host": "local-test-only"} for site in sites},
+        "hub_connection_file": tmp_path / "isolated-connection",
+    }
+    monkeypatch.setattr(runtime, "_load_config", lambda path: config)
+    monkeypatch.setattr(runtime, "_connection_url", lambda path: db)
+
+    def synchronize_cli():
+        args = ["sync-materials", "--config", str(tmp_path / "isolated-config.json"), "--json"]
+        assert runtime.main(args) == 0
+        return json.loads(capsys.readouterr().out)
+
+    def synchronize():
+        return runtime._sync_report_materials(config, db)
+
+    expected = [
+        {
+            "url": PDF,
+            "sha256": body["raw_sha256"],
+            "version_id": body["content_version_id"],
+            "first_seen": site_dates["china"],
+            "status": "pending",
+            "reason": "local_original_unverifiable",
+        }
+    ]
+    first = synchronize()
+    assert first == {
+        "china": {"material_revision": 1, "pending_bindings": expected},
+        "overseas": {"material_revision": 1},
+    }
+    assert worker_results["china"]["pending_bindings"] == expected
+    assert synchronize() == first
+    assert synchronize_cli() == {"schema_version": 1, "targets": first}
+    for site, (site_root, site_db) in sites.items():
+        with closing(Storage(site_db, data_root=site_root)) as storage:
+            [state] = storage._conn.execute(
+                "SELECT status FROM report_material_binding_evidence WHERE url = ?", (not_sent_url,)
+            ).fetchone()
+            assert state == "pending" and not storage.get_file_with_catalog(not_sent_url)
+            local = storage.get_file_with_catalog(PDF)
+            assert (
+                local["first_seen"] == site_dates[site]
+                and local["markdown_content"] == "Local old Markdown"
+            )
+
+    missing.write_bytes(b"unverified bytes under a known path")
+    assert synchronize() == first
+    missing.write_bytes(pdf)
+    original_digest = site_materials._sha256_file
+
+    def unreadable(path):
+        if Path(path) == missing:
+            raise PermissionError("local archive not readable by this process")
+        return original_digest(path)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(site_materials, "_sha256_file", unreadable)
+        assert synchronize() == first
+    recovered = {site: {"material_revision": 1} for site in sites}
+    assert synchronize() == synchronize() == recovered
+    assert synchronize_cli() == {"schema_version": 1, "targets": recovered}
+    for site, (site_root, site_db) in sites.items():
+        with closing(Storage(site_db, data_root=site_root)) as storage:
+            [bound] = storage._conn.execute(
+                "SELECT first_seen FROM report_material_versions WHERE url = ?", (PDF,)
+            ).fetchone()
+            assert bound == site_dates[site]
+            local = storage.get_file_with_catalog(PDF)
+            assert local["url"] == PDF and local["sha256"] == body["raw_sha256"]
+            assert (site_root / f'{body["raw_sha256"]}.original').read_bytes() == pdf
+
+
+@pytest.mark.parametrize(
+    ("china_mode", "overseas_mode"),
+    [("unmatched", "missing"), ("missing", "unmatched"), ("exact", "proven_other")],
+)
+def test_sync_distinguishes_unrecognized_legacy_versions_on_each_site(
+    tmp_path, monkeypatch, capsys, china_mode, overseas_mode
+):
+    import json
+    from contextlib import closing
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as reports
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    hub_db = _database(tmp_path, "hub-db")
+    options = {"database_url": hub_db, "schema": _schema(hub_db)}
+    hub.apply_content_hub_schema(hub_db, schema=options["schema"])
+    archive = tmp_path / "hub"
+    intro_raw, body_raw, other_raw, legacy_raw = (
+        _page(),
+        _pdf(b"expected Hub PDF"),
+        _pdf(b"proven different version"),
+        _pdf(b"unrecognized local version"),
+    )
+    intro = _ingest(hub_db, archive, PAGE, intro_raw)
+    older = _ingest(hub_db, archive, PDF, other_raw)
+    body = _ingest(hub_db, archive, PDF, body_raw)
+    legacy_sha = hashlib.sha256(legacy_raw).hexdigest()
+    reports.observe_report_page(
+        archive,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **options,
+        apply=True,
+    )
+    events = reports.material_projection_page(0, **options)
+    [event] = events
+    modes = {"china": china_mode, "overseas": overseas_mode}
+    site_dates = {"china": "2026-05-15T12:00:00Z", "overseas": "2026-10-15T12:00:00Z"}
+    sites = {
+        site: (tmp_path / site, postgres_url_for_path(tmp_path / site / "db")) for site in modes
+    }
+    sources = {
+        "unmatched": (legacy_raw, {"raw_sha256": legacy_sha, "content_version_id": None}, False),
+        "exact": (body_raw, body, False),
+        "proven_other": (other_raw, older, True),
+    }
+    for site, (root, db) in sites.items():
+        _serve(db, root, PAGE, intro_raw, intro, "2026-12-01T12:00:00Z", "Introduction")
+        if modes[site] != "missing":
+            raw, receipt, proven = sources[modes[site]]
+            _serve(db, root, PDF, raw, receipt, site_dates[site], "Local original", version=proven)
+
+    def invoke(_config, site, payload):
+        root, db = sites[site]
+        return apply_material_projection(
+            payload, storage_factory=lambda: Storage(db, data_root=root)
+        )
+
+    config = {
+        "hub_connection_file": tmp_path / "isolated-connection",
+        "targets": {site: {"host": "local-test-only"} for site in modes},
+    }
+    monkeypatch.setattr(runtime, "_invoke_target_worker", invoke)
+    monkeypatch.setattr(
+        runtime,
+        "material_projection_page",
+        lambda after, *, database_url, limit=100: reports.material_projection_page(
+            after, **options, limit=limit
+        ),
+    )
+    monkeypatch.setattr(runtime, "_load_config", lambda _: config)
+    monkeypatch.setattr(runtime, "_connection_url", lambda _: hub_db)
+    first = runtime._sync_report_materials(config, hub_db)
+    expected = {site: {"material_revision": event["revision"]} for site in modes}
+    for site, mode in modes.items():
+        if mode == "unmatched":
+            expected[site]["pending_bindings"] = [
+                {
+                    "url": PDF,
+                    "version_id": body["content_version_id"],
+                    "sha256": body["raw_sha256"],
+                    "first_seen": site_dates[site],
+                    "status": "pending",
+                    "reason": "local_version_unrecognized",
+                    "observed_sha256": legacy_sha,
+                }
+            ]
+    assert first == expected
+    args = ["sync-materials", "--config", str(tmp_path / "isolated-config.json"), "--json"]
+    assert runtime.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"schema_version": 1, "targets": expected}
+    for site, mode in modes.items():
+        receipt = invoke(config, site, {"schema_version": 1, "target": site, "events": events})
+        assert receipt == {"schema_version": 1, "target": site, **expected[site]}
+        root, db = sites[site]
+        with closing(Storage(db, data_root=root)) as storage:
+            local = storage.get_file_with_catalog(PDF)
+            rows, total = storage.query_files_with_catalog(material_view=True)
+            if mode == "missing":
+                assert total == 1 and local is None
+                continue
+            raw, original, _ = sources[mode]
+            current = original["raw_sha256"]
+            assert (local["sha256"], local["first_seen"], local["markdown_content"]) == (
+                current,
+                site_dates[site],
+                "Local original",
+            )
+            assert (root / f"{current}.original").read_bytes() == raw
+            exact = storage._conn.execute(
+                "SELECT version_id FROM report_material_versions WHERE url = ? AND sha256 = ?",
+                (PDF, current),
+            ).fetchone()
+            if mode == "unmatched":
+                assert total == 2 and exact is None
+            elif mode == "proven_other":
+                assert total == 2 and exact is not None and exact[0] == older["content_version_id"]
+                assert any(
+                    row["material_key"] == f'hub:{older["content_version_id"]}' for row in rows
+                )
+            else:
+                assert total == 1 and exact is not None and exact[0] == body["content_version_id"]
+        if mode == "unmatched":
+            _serve(db, root, PDF, body_raw, body, site_dates[site], "Arrived exact PDF")
+            assert (root / f"{legacy_sha}.original").read_bytes() == legacy_raw
+
+    done = {site: {"material_revision": 1} for site in modes}
+    assert runtime._sync_report_materials(config, hub_db) == done
+    assert runtime._sync_report_materials(config, hub_db) == done
+
+
+def test_pending_local_bindings_are_reported_past_the_verification_batch(tmp_path):
+    from contextlib import closing
+
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    site = tmp_path / "site"
+    db = postgres_url_for_path(site / "db")
+    with closing(Storage(db, data_root=site)) as storage:
+        storage._conn.execute(
+            "INSERT INTO report_material_binding_evidence (version_id, url, sha256) "
+            "SELECT counter, 'https://www.soa.org/research/' || counter || '.pdf', LPAD(counter::text, 64, '0') "
+            "FROM generate_series(1, 105) counter"
+        )
+        storage._conn.execute(
+            "INSERT INTO files (url, sha256, first_seen, local_path, deleted_at) "
+            "SELECT url, sha256, '2026-05-15T12:00:00Z', 'missing.pdf', "
+            "CASE WHEN version_id = 104 THEN '2026-05-16T12:00:00Z' END "
+            "FROM report_material_binding_evidence WHERE version_id <= 104"
+        )
+        storage._conn.commit()
+
+    def sync():
+        return apply_material_projection(
+            {"schema_version": 1, "target": "china", "events": []},
+            storage_factory=lambda: Storage(db, data_root=site),
+        )
+
+    first = sync()
+    assert first["material_revision"] == 0
+    pending = first["pending_bindings"]
+    assert [item["version_id"] for item in pending] == list(range(1, 104))
+    assert {item["reason"] for item in pending[:100]} == {"local_original_unverifiable"}
+    assert {item["reason"] for item in pending[100:]} == {"local_binding_check_pending"}
+    assert {item["reason"] for item in sync()["pending_bindings"]} == {
+        "local_original_unverifiable"
+    }
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["same", "fresh", "shared", "native", "native_refresh", "metadata_refresh", "known_refresh"],
+)
+def test_same_url_legacy_replacement_does_not_inherit_the_url_date(tmp_path, monkeypatch, mode):
+    from contextlib import closing
+
+    from ai_actuarial import capacity
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.local_collection_target_worker import _normalize_item, _write_item
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_local_collection_target_worker import _item
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site = tmp_path / "hub", tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    old_date, intro_date, receipt_date = (
+        "2026-05-15T12:00:00Z",
+        "2026-12-01T12:00:00Z",
+        "2026-10-15T12:00:00Z",
+    )
+    page_raw, raw_v2 = _page(), _pdf(b"new shared original bytes")
+    raw_v1 = raw_v2 if mode == "same" else _pdf(b"old site-only bytes")
+    v1_sha = hashlib.sha256(raw_v1).hexdigest()
+    v2 = _ingest(db, root, PDF, raw_v2)
+    intro = _ingest(db, root, PAGE, page_raw)
+    sha = v2["raw_sha256"]
+    _serve(site_db, site, PAGE, page_raw, intro, intro_date, "Introduction")
+    shared = PDF.replace("primer.pdf", "earlier-shared.pdf")
+    refreshing = mode.endswith("_refresh")
+    if mode != "fresh":
+        _serve(
+            site_db,
+            site,
+            shared,
+            raw_v2,
+            v2,
+            "2026-01-01T12:00:00Z",
+            "Other publication",
+            version=False,
+        )
+    _serve(
+        site_db,
+        site,
+        PDF,
+        raw_v1,
+        _ingest(db, root, PDF, raw_v1) if refreshing else {**v2, "raw_sha256": v1_sha},
+        old_date,
+        "Original",
+        version=refreshing,
+    )
+    if refreshing:
+        _serve(
+            site_db,
+            site,
+            PDF,
+            raw_v2,
+            v2,
+            old_date,
+            "New Markdown" if mode == "metadata_refresh" else "Old V2 Markdown",
+            version=False,
+        )
+    known_date = "2026-08-01T12:00:00Z"
+    with closing(Storage(site_db, data_root=site)) as storage:
+        if mode != "fresh":
+            original = storage.get_file_with_catalog(shared)
+            storage.upsert_blob(sha, original["local_path"], len(raw_v2), "application/pdf")
+            storage._conn.execute(
+                "UPDATE blobs SET first_seen = ? WHERE sha256 = ?", ("2026-01-01T12:00:00Z", sha)
+            )
+        if mode == "known_refresh":
+            storage._conn.execute(
+                "INSERT INTO report_material_versions (url, sha256, version_id, first_seen) VALUES (?, ?, ?, ?)",
+                (PDF, sha, v2["content_version_id"], known_date),
+            )
+        if mode == "native" or refreshing:
+            monkeypatch.setattr(capacity, "ensure_capacity", lambda **_: None)
+            monkeypatch.setattr(storage, "now", lambda: receipt_date)
+            item = _normalize_item(
+                _item(PDF, raw_v2, "New Markdown", version=v2["content_version_id"]),
+                "china",
+                ["AI", "Pricing", "Other"],
+            )
+            ack, needs_chunks = _write_item(storage, None, item, site, [])
+            assert ack["status"] == "written"
+            assert needs_chunks is (mode != "metadata_refresh")
+            assert ack.get("metadata_only", False) is (mode == "metadata_refresh")
+        elif mode == "same":
+            storage.update_file_markdown(PDF, "New Markdown", "test")
+        else:
+            _serve(site_db, site, PDF, raw_v2, v2, old_date, "New Markdown", version=False)
+            if mode == "fresh":
+                current = storage.get_file_with_catalog(PDF)
+                storage.upsert_blob(sha, current["local_path"], len(raw_v2), "application/pdf")
+                storage._conn.execute(
+                    "UPDATE blobs SET first_seen = ? WHERE sha256 = ?", (receipt_date, sha)
+                )
+        materials.observe_report_page(
+            root,
+            _source(PAGE, intro),
+            {PDF: {"status": "fetched", **_source(PDF, v2)}},
+            **opts,
+            apply=True,
+        )
+        events = materials.material_projection_page(0, **opts)
+        for _ in range(2):
+            state = apply_material_projection(
+                {"schema_version": 1, "target": "china", "events": events},
+                storage_factory=lambda: Storage(site_db, data_root=site),
+            )
+            assert state["material_revision"] == 1 and not state.get("conflicts")
+        local = storage.get_file_with_catalog(PDF)
+        assert (local["first_seen"], local["sha256"], local["markdown_content"]) == (
+            old_date,
+            sha,
+            "New Markdown",
+        )
+        [exact_date] = storage._conn.execute(
+            "SELECT first_seen FROM report_material_versions WHERE version_id = ?",
+            (v2["content_version_id"],),
+        ).fetchone()
+        expected = {"same": old_date, "native": receipt_date, "known_refresh": known_date}.get(mode)
+        assert exact_date == expected
+        visible = list_files(db_path=site_db, query=parse_file_list_query({"view": "materials"}))
+        body = next(row for row in visible["files"] if row["url"] == PDF)
+        assert body["material_first_seen"] == (expected or intro_date)
+        assert (site / f"{v1_sha}.original").read_bytes() == raw_v1
+
+
+@pytest.mark.parametrize("other_archived", [False, True])
+def test_historical_competing_bodies_wait_for_all_exact_proofs(tmp_path, other_archived):
+    from contextlib import closing
+
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site = tmp_path / "hub", tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    unrelated = PAGE + "another/"
+    unique_page = _page(unrelated, links=[(PDF, "Reference copy")])
+    _ingest(db, root, unrelated, unique_page)
+    second = PDF.replace("primer.pdf", "primer-revised.pdf")
+    page_raw = _page(links=[(PDF, TITLE), (second, TITLE)])
+    source = _ingest(db, root, PAGE, page_raw)
+    originals = {PDF: _pdf(b"original report"), second: _pdf(b"revised report")}
+    receipts = {PDF: _ingest(db, root, PDF, originals[PDF])}
+    if other_archived:
+        receipts[second] = _ingest(db, root, second, originals[second])
+
+    def backfill(urls, **kwargs):
+        proof = {
+            "schema_version": 1,
+            "pages": [
+                {
+                    **_source(PAGE, source),
+                    "targets": [
+                        {
+                            "target_url": url,
+                            "resolved_url": url,
+                            "sha256": receipts[url]["raw_sha256"],
+                            "provenance": "verified independently replayable archive response",
+                        }
+                        for url in urls
+                    ],
+                }
+            ],
+        }
+        return materials.backfill_materials(root, evidence=proof, limit=1, **(opts | kwargs))
+
+    first = backfill([PDF])
+    assert first["has_more"] and not first["matched"]
+    opts["after"] = first["next_after_version"]
+    preview = backfill([PDF])
+    applied = backfill([PDF], apply=True)
+    assert not preview["matched"] and not applied["matched"]
+    assert preview["pending"] == applied["pending"]
+    assert [(edge["target_url"], edge["reason"]) for edge in preview["pending"]] == [
+        (PDF, "awaiting_candidate_evidence"),
+        (second, "version_unproven" if other_archived else "not_in_hub"),
+    ]
+    assert backfill([PDF], apply=True)["pages_changed"] == 0
+    if not other_archived:
+        receipts[second] = _ingest(db, root, second, originals[second])
+    complete = backfill([PDF, second])
+    saved = backfill([PDF, second], apply=True)
+    assert not complete["matched"] and not saved["matched"]
+    assert complete["pending"] == saved["pending"]
+    assert {edge["reason"] for edge in saved["pending"]} == {"conflicting_primary_version"}
+    assert backfill([PDF, second], apply=True)["pages_changed"] == 0
+    tail = backfill([PDF, second], after=saved["next_after_version"])
+    assert not tail["pending"]
+
+    for url, raw, receipt in [
+        (PAGE, page_raw, source),
+        *((url, raw, receipts[url]) for url, raw in originals.items()),
+    ]:
+        _serve(site_db, site, url, raw, receipt, "2026-11-01T12:00:00Z", "Earlier copy")
+    events = materials.material_projection_page(0, database_url=db, schema=_schema(db))
+    assert not any(event["members"] or event["aliases"] for event in events)
+    for _ in range(2):
+        apply_material_projection(
+            {"schema_version": 1, "target": "china", "events": events},
+            storage_factory=lambda: Storage(site_db, data_root=site),
+        )
+    with closing(Storage(site_db, data_root=site)) as storage:
+        rows, total = storage.query_files_with_catalog(material_view=True)
+        assert total == 3 and {row["url"] for row in rows} == {PAGE, PDF, second}
+
+
+@pytest.mark.parametrize("proven", [True, False])
+def test_native_target_replacement_keeps_only_proven_legacy_index_version(tmp_path, proven):
+    test_existing_indexes_cite_read_only_and_refuse_ambiguous_historical_version(
+        tmp_path, native_replacement=proven
+    )
+
+
+def test_existing_indexes_cite_read_only_and_refuse_ambiguous_historical_version(
+    tmp_path, native_replacement=None
+):
+    import numpy as np
+
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.agentic_rag.ready_data_builder import build_l0, get_builder_source_fingerprint
+    from ai_actuarial.agentic_rag.ready_data_tools import search_sections
+    from ai_actuarial.api.services.chat import _serialize_citations
+    from ai_actuarial.chatbot.retrieval import RAGRetriever
+    from ai_actuarial.rag.config import RAGConfig
+    from ai_actuarial.rag.kb_index import build_kb_index, resolve_kb_bound_chunks
+    from ai_actuarial.rag.knowledge_base import KnowledgeBaseManager
+    from ai_actuarial.rag.vector_store import VectorStore
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_issue_238_kb_index_ready import _identity
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site, ready = tmp_path / "hub", tmp_path / "site", tmp_path / "ready"
+    site_db = postgres_url_for_path(site / "db")
+    raw_page, raw_body = _page(), _pdf(b"known V1")
+    text = "A kingfisher lives only in the body."
+    checksum = hashlib.sha256(text.encode()).hexdigest()
+    page = _ingest(db, root, PAGE, raw_page)
+    body = _ingest(db, root, PDF, raw_body, markdown=text)
+    _serve(site_db, site, PAGE, raw_page, page, "2026-06-01T12:00:00Z", "Introduction")
+    _serve(site_db, site, PDF, raw_body, body, "2026-05-15T12:00:00Z", text)
+    storage = Storage(site_db, data_root=site)
+    try:
+        storage._conn.execute("DELETE FROM report_material_versions")
+        profile = storage.create_chunk_profile(
+            name="legacy-ready", chunk_size=100, chunk_overlap=10
+        )
+        chunk = storage.get_or_create_file_chunk_set(
+            file_url=PDF, profile_id=profile["profile_id"], markdown_hash=checksum
+        )
+        storage.replace_global_chunks(
+            chunk_set_id=chunk["chunk_set_id"], chunks=[{"content": text, "token_count": 8}]
+        )
+        [source_chunk] = storage.list_chunks_for_embedding([chunk["chunk_set_id"]])
+        identity = _identity()
+        config = RAGConfig(embedding_provider="local", data_dir=str(tmp_path / "standard"))
+        manager = object.__new__(KnowledgeBaseManager)
+        manager.storage, manager.config, manager.embedding_generator = storage, config, None
+        manager._ensure_rag_tables()
+        kb_id = "legacy-standard"
+        manager.create_kb(
+            kb_id=kb_id,
+            name="Legacy Standard",
+            kb_mode="manual",
+            chunk_profile_id=profile["profile_id"],
+            embedding_provider=identity.provider,
+            embedding_model=identity.model,
+            embedding_dimension=identity.dimension,
+            embedding_identity_key=identity.embedding_identity_key,
+        )
+        manager.add_files_to_kb(kb_id, [PDF])
+        storage.bind_chunk_set_to_kb(
+            kb_id=kb_id, file_url=PDF, chunk_set_id=chunk["chunk_set_id"], binding_mode="pin"
+        )
+        storage.batch_upsert_chunk_embeddings(
+            [{"chunk_id": source_chunk["chunk_id"], "vector": [1.0, 0.0, 0.0]}],
+            identity=identity.as_dict(),
+        )
+        storage._conn.commit()
+        standard_fingerprint = resolve_kb_bound_chunks(storage, kb_id)[
+            "binding_snapshot_fingerprint"
+        ]
+        standard = build_kb_index(
+            storage=storage,
+            kb_id=kb_id,
+            expected_binding_snapshot_fingerprint=standard_fingerprint,
+            embedding_identity_key=identity.embedding_identity_key,
+            identity=identity,
+            config=config,
+        )
+        build_l0(site_db, str(ready))
+
+        legacy_kb = "classic-published"
+        old_index = None
+        if native_replacement is None:
+            manager.create_kb(
+                kb_id=legacy_kb,
+                name="Classic",
+                kb_mode="manual",
+                embedding_provider="local",
+                embedding_model="example",
+                embedding_dimension=3,
+            )
+            old_id = f"{legacy_kb}:{PDF}:0"
+            storage._conn.execute(
+                "INSERT INTO rag_chunks (chunk_id, kb_id, file_url, chunk_index, content, token_count, created_at) "
+                "VALUES (?, ?, ?, 0, ?, 10, ?)",
+                (old_id, legacy_kb, PDF, text, "2026-11-01T12:00:00Z"),
+            )
+            old_path = tmp_path / "standard" / "classic.faiss"
+            old_store = VectorStore(dimension=3, config=config, index_path=str(old_path))
+            old_store.add_vectors(
+                np.array([[1.0, 0.0, 0.0]], dtype="float32"),
+                [{"file_url": PDF, "chunk_id": old_id, "content": text, "filename": "primer.pdf"}],
+            )
+            old_store.save_index()
+            storage._conn.execute(
+                "UPDATE rag_knowledge_bases SET index_path = ? WHERE kb_id = ?",
+                (str(old_path), legacy_kb),
+            )
+            storage._conn.commit()
+            old_index = storage.create_kb_index_version(
+                kb_id=legacy_kb,
+                embedding_provider="local",
+                embedding_model="example",
+                embedding_dimension=3,
+                index_type="Flat",
+                chunk_count=1,
+                status="ready",
+                artifact_path=str(old_path),
+            )
+
+        def published_bytes():
+            return {
+                path.relative_to(tmp_path): hashlib.sha256(path.read_bytes()).hexdigest()
+                for directory in (ready, tmp_path / "standard")
+                for path in directory.rglob("*")
+                if path.is_file()
+            }
+
+        before = published_bytes()
+        fingerprint = get_builder_source_fingerprint(db_path=site_db, kb_id=None)
+        retriever = object.__new__(RAGRetriever)
+        retriever.storage, retriever.kb_manager = storage, manager
+        retriever._vector_store_cache, retriever._index_source_cache = {}, {}
+
+        def standard_refs(*, legacy=False):
+            hits = retriever._retrieve_from_kb(
+                legacy_kb if legacy else kb_id, np.array([1.0, 0.0, 0.0]), 1, 0.9
+            )
+            [citation], [block] = _serialize_citations(hits)
+            expected_index = old_index if legacy else standard
+            assert expected_index is not None
+            assert hits[0]["metadata"]["index_version_id"] == expected_index["index_version_id"]
+            for result in (citation, block):
+                assert result["file_url"] == PDF and result["quote"] == text
+            return citation, block
+
+        def project_after(cursor):
+            return apply_material_projection(
+                {
+                    "schema_version": 1,
+                    "target": "china",
+                    "events": materials.material_projection_page(cursor, **opts),
+                },
+                storage_factory=lambda: Storage(site_db, data_root=site),
+            )["material_revision"]
+
+        [oldref] = search_sections("kingfisher", output_dir=ready)
+        assert "original_version" not in oldref
+        assert all("original_version" not in result for result in standard_refs())
+        if native_replacement is None:
+            assert all("original_version" not in item for item in standard_refs(legacy=True))
+        materials.observe_report_page(
+            root,
+            _source(PAGE, page),
+            {PDF: {"status": "fetched", **_source(PDF, body)}},
+            **opts,
+            apply=True,
+        )
+        after = project_after(0)
+        [ref] = search_sections("kingfisher", output_dir=ready)
+        assert ref["original_version"] == {
+            "content_version_id": body["content_version_id"],
+            "raw_sha256": body["raw_sha256"],
+            "markdown_sha256": checksum,
+        }
+        assert all(
+            result["original_version"] == ref["original_version"] for result in standard_refs()
+        )
+        # A vector hit using a different complete text cannot borrow the same chunk's provenance.
+        store = retriever._get_vector_store(kb_id)
+        store.metadata[0]["content"] = "A different section published under the same chunk ID."
+        [altered] = retriever._retrieve_from_kb(kb_id, np.array([1.0, 0.0, 0.0]), 1, 0.9)
+        assert "original_version" not in altered["metadata"]
+        store.metadata[0]["content"] = text
+        if native_replacement is None:
+            assert all(
+                item["original_version"] == ref["original_version"]
+                for item in standard_refs(legacy=True)
+            )
+            classic = retriever._get_vector_store(legacy_kb)
+            for field, invalid in (
+                ("file_url", PAGE),
+                ("chunk_id", f"{legacy_kb}:{PDF}:99"),
+                ("content", "Unrelated hit text"),
+            ):
+                original = classic.metadata[0][field]
+                classic.metadata[0][field] = invalid
+                [altered] = retriever._retrieve_from_kb(
+                    legacy_kb, np.array([1.0, 0.0, 0.0]), 1, 0.9
+                )
+                assert "original_version" not in altered["metadata"]
+                classic.metadata[0][field] = original
+            raw_path = site / f'{body["raw_sha256"]}.original'
+            raw_path.write_bytes(_pdf(b"not the exact original"))
+            assert all("original_version" not in item for item in standard_refs(legacy=True))
+            raw_path.write_bytes(raw_body)
+            set_markdown = (
+                "UPDATE catalog_items SET markdown_content = ?, bilingual_metadata_json = "
+                "jsonb_set(bilingual_metadata_json::jsonb, '{hub_enrichment,markdown_sha256}', "
+                "to_jsonb(?::text))::text WHERE file_url = ?"
+            )
+            longer_markdown = f"{text} Another paragraph."
+            for markdown, digest in (
+                (longer_markdown, checksum),
+                (longer_markdown, hashlib.sha256(longer_markdown.encode()).hexdigest()),
+            ):
+                storage._conn.execute(set_markdown, (markdown, digest, PDF))
+                storage._conn.commit()
+                assert all("original_version" not in item for item in standard_refs(legacy=True))
+            storage._conn.execute(set_markdown, (text, checksum, PDF))
+            for cut_from, has_version in (
+                ("2026-01-01T12:00:00Z", False),
+                ("2026-11-01T12:00:00Z", True),
+            ):
+                storage._conn.execute(
+                    "UPDATE rag_chunks SET created_at = ? WHERE chunk_id = ?", (cut_from, old_id)
+                )
+                storage._conn.commit()
+                assert all(
+                    ("original_version" in item) is has_version
+                    for item in standard_refs(legacy=True)
+                )
+            assert all(
+                item["original_version"] == ref["original_version"]
+                for item in standard_refs(legacy=True)
+            )
+        if native_replacement is not None:
+            from unittest.mock import patch
+
+            from ai_actuarial import capacity
+            from ai_actuarial.local_collection_target_worker import _normalize_item, _write_item
+            from tests.test_local_collection_target_worker import _item
+
+            if not native_replacement:
+                storage._conn.execute(
+                    "UPDATE report_material_binding_evidence SET multiple_versions = TRUE WHERE url = ?",
+                    (PDF,),
+                )
+                storage._conn.commit()
+                [ambiguous] = search_sections("kingfisher", output_dir=ready)
+                assert "original_version" not in ambiguous
+            new_raw, new_text = (
+                _pdf(b"replacement original"),
+                "A marmot is unique to the replacement text.",
+            )
+            replacement = _ingest(db, root, PDF, new_raw, markdown=new_text)
+            materials.observe_report_page(
+                root,
+                _source(PAGE, page),
+                {PDF: {"status": "fetched", **_source(PDF, replacement)}},
+                **opts,
+                apply=True,
+            )
+            target = _normalize_item(
+                _item(PDF, new_raw, new_text, version=replacement["content_version_id"]),
+                "china",
+                ["AI", "Pricing", "Other"],
+            )
+            with patch.object(capacity, "ensure_capacity", lambda **_: None):
+                ack, needs_chunks = _write_item(storage, None, target, site, [])
+            assert needs_chunks and ack["status"] == "written"
+            project_after(after)
+            current = storage.get_file_with_catalog(PDF)
+            assert (current["sha256"], current["markdown_content"]) == (
+                replacement["raw_sha256"],
+                new_text,
+            )
+            assert ack["content_version_id"] == replacement["content_version_id"]
+            for original, contents in ((body, text), (replacement, new_text)):
+                assert (
+                    materials.read_report_artifact(
+                        root, original["content_version_id"], original["raw_sha256"], **opts
+                    )["markdown"]
+                    == contents
+                )
+            [historical] = search_sections("kingfisher", output_dir=ready)
+            expected = ref["original_version"] if native_replacement else None
+            assert [
+                result.get("original_version") for result in (historical, *standard_refs())
+            ] == [expected] * 3
+            frozen = storage._conn.execute(
+                "SELECT payload FROM report_chunk_versions WHERE chunk_set_id = ?",
+                (chunk["chunk_set_id"],),
+            ).fetchone()
+            assert (frozen[0] if frozen else None) == expected
+            store.metadata[0]["content"] = "A different section after the original was replaced."
+            [altered] = retriever._retrieve_from_kb(kb_id, np.array([1.0, 0.0, 0.0]), 1, 0.9)
+            assert "original_version" not in altered["metadata"]
+            assert (
+                resolve_kb_bound_chunks(storage, kb_id)["binding_snapshot_fingerprint"]
+                == standard_fingerprint
+            )
+            assert published_bytes() == before
+            return
+        v2 = _ingest(db, root, PDF, _pdf(b"different V2 with the same Markdown"), markdown=text)
+        materials.observe_report_page(
+            root,
+            _source(PAGE, page),
+            {PDF: {"status": "fetched", **_source(PDF, v2)}},
+            **opts,
+            apply=True,
+        )
+        project_after(after)
+        [uncertain] = search_sections("kingfisher", output_dir=ready)
+        assert "original_version" not in uncertain
+        assert all("original_version" not in result for result in standard_refs())
+        assert all("original_version" not in result for result in standard_refs(legacy=True))
+        assert get_builder_source_fingerprint(db_path=site_db, kb_id=None) == fingerprint
+        assert (
+            resolve_kb_bound_chunks(storage, kb_id)["binding_snapshot_fingerprint"]
+            == standard_fingerprint
+        )
+        assert published_bytes() == before
+        assert (
+            storage._conn.execute("SELECT COUNT(*) FROM report_chunk_versions").fetchone()[0] == 0
+        )
+    finally:
+        storage.close()
+
+
+@pytest.mark.parametrize("wrong_side", [False, True])
+def test_local_identity_conflict_excludes_its_date_and_recovers_only_with_exact_original(
+    tmp_path, monkeypatch, wrong_side
+):
+    from contextlib import closing
+    from pathlib import Path
+
+    from ai_actuarial import capacity
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.local_collection_target_worker import _normalize_item, _write_item
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_local_collection_target_worker import _item
+
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **kwargs: None)
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site = tmp_path / "hub", tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    intro_time, body_time = "2026-12-01T12:00:00Z", "2026-05-15T12:00:00Z"
+    intro_raw, pdf, text = _page(), _pdf(b"exact body"), "Known body Markdown"
+    intro = _ingest(db, root, PAGE, intro_raw)
+    body = _ingest(db, root, PDF, pdf, markdown=text)
+    version = body["content_version_id"]
+    _serve(site_db, site, PAGE, intro_raw, intro, intro_time, "Introduction")
+
+    def write(identity, raw=pdf, url=PDF):
+        item = _normalize_item(
+            _item(url, raw, text, version=identity), "china", ["AI", "Pricing", "Other"]
+        )
+        with closing(Storage(site_db, data_root=site)) as storage:
+            return _write_item(storage, None, item, site, [])[0]
+
+    def project(events):
+        return apply_material_projection(
+            {"schema_version": 1, "target": "china", "events": events},
+            storage_factory=lambda: Storage(site_db, data_root=site),
+        )
+
+    def original():
+        with closing(Storage(site_db, data_root=site)) as storage:
+            return storage.get_file_with_catalog(PDF)
+
+    def by_url(view="materials"):
+        rows = list_files(db_path=site_db, query=parse_file_list_query({"view": view}))
+        return {row["url"]: row for row in rows["files"]}
+
+    _serve(site_db, site, PDF, pdf, body, body_time, text)
+    with closing(Storage(site_db, data_root=site)) as storage:
+        if wrong_side:
+            storage._conn.execute(
+                "UPDATE report_material_versions SET version_id = 99977 WHERE url = ?", (PDF,)
+            )
+        storage._conn.execute(
+            "UPDATE catalog_items SET bilingual_metadata_json = ? WHERE file_url = ?",
+            ('{"hub_enrichment":{"content_version_id":99977}}', PDF),
+        )
+    if wrong_side:
+        with pytest.raises(ValueError, match="conflicting Hub version"):
+            write(version)
+        assert original()["bilingual_metadata"]["hub_enrichment"]["content_version_id"] == 99977
+    materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **opts,
+        apply=True,
+    )
+    events = materials.material_projection_page(0, **opts)
+    assert project(events)["conflicts"][0]["observed_version"] == "99977"
+    assert get_file_detail(db_path=site_db, url=PAGE)["material_links"][0]["status"] == "pending"
+    assert by_url()[PAGE]["material_first_seen"] == intro_time
+    assert by_url("files")[PDF]["first_seen"] == body_time
+
+    if wrong_side:
+        local = Path(original()["local_path"])
+        local.write_bytes(b"corrupt old local copy")
+        with pytest.raises(ValueError, match="conflicting Hub version"):
+            write(version)
+        assert original()["bilingual_metadata"]["hub_enrichment"]["content_version_id"] == 99977
+        local.write_bytes(pdf)
+
+    with pytest.raises(ValueError, match="Hub version"):
+        write(version, _pdf(b"different raw original"))
+    with pytest.raises(ValueError, match="Hub version"):
+        write(version, url=PDF + "?different-url")
+    assert original()["sha256"] == body["raw_sha256"]
+    ack = write(version)
+    assert ack["status"] == "written" and ack["metadata_only"]
+    assert project([]) == {"schema_version": 1, "target": "china", "material_revision": 1}
+    assert project(events)["material_revision"] == 1
+    assert project([]).get("conflicts") is None
+    assert get_file_detail(db_path=site_db, url=PAGE)["material_links"][0]["url"] == PDF
+    assert original()["first_seen"] == body_time and original()["markdown_content"] == text
+    assert by_url()[PDF]["material_first_seen"] == (intro_time if wrong_side else body_time)
+    assert write(version)["status"] == "already_current"
+    if wrong_side:
+        assert materials.observe_report_page(
+            root,
+            _source(PAGE, intro),
+            {PDF: {"status": "fetched", **_source(PDF, body), "provenance": "new exact receipt"}},
+            **opts,
+            apply=True,
+        )["changed"]
+        assert project(materials.material_projection_page(1, **opts))["material_revision"] == 2
+        assert by_url()[PDF]["material_first_seen"] == intro_time
+        revised_raw = _pdf(b"verified V2 with the same Markdown")
+        revised = _ingest(db, root, PDF, revised_raw, markdown=text)
+        assert write(revised["content_version_id"], revised_raw)["status"] == "written"
+        assert by_url()[PAGE]["material_first_seen"] == intro_time
+
+
+def test_native_original_can_arrive_after_conflicting_local_claim(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from ai_actuarial import capacity
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.local_collection_target_worker import _normalize_item, _write_item
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_local_collection_target_worker import _item
+
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **kwargs: None)
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site = tmp_path / "hub", tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    intro_bytes, body_bytes = _page(), _pdf(b"true original")
+    intro = _ingest(db, root, PAGE, intro_bytes)
+    body = _ingest(db, root, PDF, body_bytes)
+    wrong_url, wrong_bytes = PDF.replace("primer", "unrelated"), _pdf(b"wrong identity")
+    _serve(site_db, site, PAGE, intro_bytes, intro, "2026-12-01T12:00:00Z", "Introduction")
+    materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **opts,
+        apply=True,
+    )
+
+    def write(url, raw):
+        item = _normalize_item(
+            _item(url, raw, "original Markdown", version=body["content_version_id"]),
+            "china",
+            ["AI", "Pricing", "Other"],
+        )
+        with closing(Storage(site_db, data_root=site)) as storage:
+            ack, _ = _write_item(storage, None, item, site, [])
+        assert ack["status"] == "written"
+
+    def project(events):
+        return apply_material_projection(
+            {"schema_version": 1, "target": "china", "events": events},
+            storage_factory=lambda: Storage(site_db, data_root=site),
+        )
+
+    write(wrong_url, wrong_bytes)
+    assert (
+        project(materials.material_projection_page(0, **opts))["conflicts"][0]["observed_url"]
+        == wrong_url
+    )
+    assert get_file_detail(db_path=site_db, url=PAGE)["material_links"][0]["status"] == "pending"
+    write(PDF, body_bytes)
+    assert project([]) == {"schema_version": 1, "target": "china", "material_revision": 1}
+    rows = list_files(db_path=site_db, query=parse_file_list_query({"view": "materials"}))
+    assert {row["url"] for row in rows["files"]} == {PDF, wrong_url}
+    assert get_file_detail(db_path=site_db, url=PAGE)["material_links"][0]["url"] == PDF
+    assert get_file_detail(db_path=site_db, url=wrong_url).get("material_links") is None
+    with closing(Storage(site_db, data_root=site)) as storage:
+        independent = storage.get_file_with_catalog(wrong_url)
+        assert independent["sha256"] == hashlib.sha256(wrong_bytes).hexdigest()
+        assert independent["markdown_content"] == "original Markdown"
+
+
+@pytest.mark.parametrize("wrong_field", ["url", "sha", "version"])
+def test_published_citations_reject_projected_identity_conflicts(
+    tmp_path, monkeypatch, wrong_field
+):
+    from contextlib import closing
+    from pathlib import Path
+
+    import numpy as np
+
+    from ai_actuarial import capacity
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.agentic_rag import ready_data_tools as ready_tools
+    from ai_actuarial.agentic_rag.ready_data_builder import build_l0
+    from ai_actuarial.api.services.chat import _serialize_agentic_evidence, _serialize_citations
+    from ai_actuarial.chatbot.retrieval import RAGRetriever
+    from ai_actuarial.local_collection_target_worker import _normalize_item, _write_item
+    from ai_actuarial.rag.config import RAGConfig
+    from ai_actuarial.rag.kb_index import build_kb_index, resolve_kb_bound_chunks
+    from ai_actuarial.rag.knowledge_base import KnowledgeBaseManager
+    from ai_actuarial.report_material_site import apply_material_projection, read_chunk_versions
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_issue_238_kb_index_ready import _identity
+    from tests.test_local_collection_target_worker import _item
+
+    root, site = tmp_path / "hub", tmp_path / "site"
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    site_db = postgres_url_for_path(site / "db")
+    intro_raw, true_raw = _page(), _pdf(b"correct report bytes")
+    intro = _ingest(db, root, PAGE, intro_raw)
+    body = _ingest(db, root, PDF, true_raw, markdown="Official body")
+    _serve(site_db, site, PAGE, intro_raw, intro, "2026-12-01T12:00:00Z", "Intro")
+    version = body["content_version_id"]
+    url = PDF.replace("primer", "unrelated") if wrong_field == "url" else PDF
+    raw = _pdf(b"unrelated original preserved separately") if wrong_field == "sha" else true_raw
+    claim_id = version + 100000 if wrong_field == "version" else version
+    text = "An isolated kingfisher phrase belongs to the native citation."
+    checksum = hashlib.sha256(text.encode()).hexdigest()
+    sha = hashlib.sha256(raw).hexdigest()
+    initial_proof = {"content_version_id": claim_id, "raw_sha256": sha, "markdown_sha256": checksum}
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_: None)
+
+    with closing(Storage(site_db, data_root=site)) as storage:
+
+        def write(file_url, data, markdown, version_id):
+            normalized = _normalize_item(
+                _item(file_url, data, markdown, version=version_id),
+                "china",
+                ["AI", "Pricing", "Other"],
+            )
+            assert _write_item(storage, None, normalized, site, [])[0]["status"] == "written"
+
+        write(url, raw, text, claim_id)
+        archived_path = Path(storage.get_file_with_catalog(url)["local_path"])
+        profile = storage.create_chunk_profile(name="review", chunk_size=100, chunk_overlap=10)
+        chunk = storage.get_or_create_file_chunk_set(
+            file_url=url, profile_id=profile["profile_id"], markdown_hash=checksum
+        )
+        storage.replace_global_chunks(
+            chunk_set_id=chunk["chunk_set_id"], chunks=[{"content": text, "token_count": 9}]
+        )
+        [source] = storage.list_chunks_for_embedding([chunk["chunk_set_id"]])
+        chunk_id = source["chunk_id"]
+        exact = (url, chunk_id, text)
+        identity = _identity()
+        standard_dir, ready = tmp_path / "standard", tmp_path / "ready"
+        config = RAGConfig(embedding_provider="local", data_dir=str(standard_dir))
+        manager = object.__new__(KnowledgeBaseManager)
+        manager.storage, manager.config, manager.embedding_generator = storage, config, None
+        manager._ensure_rag_tables()
+        kb_id = "published-standard"
+        manager.create_kb(
+            kb_id=kb_id,
+            name="Standard citation",
+            kb_mode="manual",
+            chunk_profile_id=profile["profile_id"],
+            embedding_provider=identity.provider,
+            embedding_model=identity.model,
+            embedding_dimension=identity.dimension,
+            embedding_identity_key=identity.embedding_identity_key,
+        )
+        manager.add_files_to_kb(kb_id, [url])
+        storage.bind_chunk_set_to_kb(
+            kb_id=kb_id, file_url=url, chunk_set_id=chunk["chunk_set_id"], binding_mode="pin"
+        )
+        storage.batch_upsert_chunk_embeddings(
+            [{"chunk_id": chunk_id, "vector": [1.0, 0.0, 0.0]}], identity=identity.as_dict()
+        )
+        legacy_id = f"{kb_id}:{url}:0"
+        storage._conn.execute(
+            "INSERT INTO rag_chunks (chunk_id, kb_id, file_url, chunk_index, content, token_count, created_at) "
+            "VALUES (?, ?, ?, 0, ?, 9, ?)",
+            (legacy_id, kb_id, url, text, "2026-12-01T12:00:00Z"),
+        )
+        storage._conn.commit()
+        fingerprint = resolve_kb_bound_chunks(storage, kb_id)["binding_snapshot_fingerprint"]
+        build_kb_index(
+            storage=storage,
+            kb_id=kb_id,
+            expected_binding_snapshot_fingerprint=fingerprint,
+            embedding_identity_key=identity.embedding_identity_key,
+            identity=identity,
+            config=config,
+        )
+        build_l0(site_db, str(ready), profile="regulation" if wrong_field == "sha" else "general")
+
+        def hashes():
+            return {
+                path.relative_to(tmp_path): hashlib.sha256(path.read_bytes()).hexdigest()
+                for directory in (standard_dir, ready)
+                for path in directory.rglob("*")
+                if path.is_file()
+            }
+
+        published = hashes()
+        retriever = object.__new__(RAGRetriever)
+        retriever.storage, retriever.kb_manager = storage, manager
+        retriever._vector_store_cache, retriever._index_source_cache = {}, {}
+        vector_store = retriever._get_vector_store(kb_id)
+
+        def standard():
+            return retriever._retrieve_from_kb(kb_id, np.array([1.0, 0.0, 0.0]), 1, 0.9)
+
+        def citations():
+            (hit,) = standard()
+            (ready_hit,) = ready_tools.search_sections("kingfisher", output_dir=ready)
+            assert (hit["metadata"]["file_url"], hit["content"]) == (url, text)
+            assert (ready_hit["file_url"], ready_hit["text_snippet"]) == (url, text)
+            standard_citations, standard_blocks = _serialize_citations([hit])
+            ready_citations, ready_blocks = _serialize_agentic_evidence([ready_hit], kb_id=kb_id)
+            version_facts = [
+                row.get("original_version")
+                for row in [*standard_citations, *standard_blocks, *ready_citations, *ready_blocks]
+            ]
+            vector_store.metadata[0]["chunk_id"] = legacy_id
+            try:
+                legacy_version = standard()[0]["metadata"].get("original_version")
+            finally:
+                vector_store.metadata[0]["chunk_id"] = chunk_id
+            return version_facts + [
+                legacy_version,
+                read_chunk_versions(site_db, [exact]).get(exact),
+            ]
+
+        assert citations() == [initial_proof] * 6
+        if wrong_field == "url":
+            ready_data = ready_tools._load_ready_data(ready)
+            [saved_section] = ready_data["sections"]
+            for vector_edit, ready_edit in (
+                (
+                    {"content": "A different kingfisher fragment."},
+                    {"text": "A different kingfisher fragment."},
+                ),
+                ({"file_url": PAGE}, {"file_url": PAGE}),
+                (
+                    {"original_version": {**initial_proof, "raw_sha256": "b" * 64}},
+                    {"original_version": {**initial_proof, "raw_sha256": "b" * 64}},
+                ),
+            ):
+                with monkeypatch.context() as modified:
+                    for field, value in vector_edit.items():
+                        modified.setitem(vector_store.metadata[0], field, value)
+                    modified.setattr(
+                        ready_tools,
+                        "_load_ready_data",
+                        lambda _: {**ready_data, "sections": [{**saved_section, **ready_edit}]},
+                    )
+                    [changed_vector] = standard()
+                    [changed_ready] = ready_tools.search_sections("kingfisher", output_dir=ready)
+                    assert "original_version" not in changed_vector["metadata"]
+                    assert "original_version" not in changed_ready
+            assert citations() == [initial_proof] * 6
+        materials.observe_report_page(
+            root,
+            _source(PAGE, intro),
+            {PDF: {"status": "fetched", **_source(PDF, body)}},
+            **opts,
+            apply=True,
+        )
+        events = materials.material_projection_page(0, **opts)
+
+        def project(events):
+            return apply_material_projection(
+                {"schema_version": 1, "target": "china", "events": events},
+                storage_factory=lambda: Storage(site_db, data_root=site),
+            )
+
+        conflict = project(events)
+        assert conflict["conflicts"][0]["reason"] == "local_version_conflict"
+        active = citations()
+        write(PDF, true_raw, "Official body", version)
+        assert not project(events).get("conflicts")
+        fixed = citations()
+        assert active == fixed == [None] * 6
+        assert hashes() == published
+        assert (
+            resolve_kb_bound_chunks(storage, kb_id)["binding_snapshot_fingerprint"] == fingerprint
+        )
+        assert archived_path.read_bytes() == raw
+        current = storage.get_file_with_catalog(PDF)
+        assert (current["sha256"], current["markdown_content"]) == (
+            body["raw_sha256"],
+            "Official body",
+        )
+        correct = storage.get_or_create_file_chunk_set(
+            file_url=PDF,
+            profile_id=profile["profile_id"],
+            markdown_hash=hashlib.sha256(b"Official body").hexdigest(),
+        )
+        storage.replace_global_chunks(
+            chunk_set_id=correct["chunk_set_id"],
+            chunks=[{"content": "Official body", "token_count": 2}],
+        )
+        [correct_chunk] = storage.list_chunks_for_embedding([correct["chunk_set_id"]])
+        key = (PDF, correct_chunk["chunk_id"], "Official body")
+        assert read_chunk_versions(site_db, [key])[key]["content_version_id"] == version
+        assert not read_chunk_versions(
+            site_db,
+            [
+                (PDF, correct_chunk["chunk_id"], "Wrong text"),
+                (PAGE, correct_chunk["chunk_id"], key[2]),
+            ],
+        )
+
+
+@pytest.mark.parametrize("placement", ["relative", "fallback", "missing", "wrong_bytes", "outside"])
+def test_material_original_uses_preview_path_and_checks_sha(tmp_path, monkeypatch, placement):
+    from contextlib import closing
+    from pathlib import Path
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.routers.files_write import router as files_router
+    from ai_actuarial.api.routers.read import router as read_router
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    root, site = tmp_path / "hub", tmp_path / "site"
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    site_db = postgres_url_for_path(site / "db")
+    html, raw = _page(), _pdf(b"exact archived report")
+    intro, body = _ingest(db, root, PAGE, html), _ingest(db, root, PDF, raw)
+    dates = ("2026-05-15T12:00:00Z", "2026-12-01T12:00:00Z")
+    _serve(site_db, site, PAGE, html, intro, dates[1], "Introduction only")
+    _serve(site_db, site, PDF, raw, body, dates[0], "Body only", version=False)
+    local_config = tmp_path / "sites.yaml"
+    local_config.write_text("paths:\n  download_dir: data/archive/files\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(local_config))
+    monkeypatch.setenv("DATA_DIR", str(site))
+    download_dir = site / "archive" / "files"
+    download_dir.mkdir(parents=True)
+    physical = download_dir / "primer.pdf"
+    relative = "primer.pdf" if placement == "fallback" else "files/primer.pdf"
+    if placement == "outside":
+        physical = site / "outside.pdf"
+        relative = str(physical)
+    if placement != "missing":
+        physical.write_bytes(_pdf(b"other PDF") if placement == "wrong_bytes" else raw)
+    with closing(Storage(site_db, data_root=site)) as storage:
+        Path(storage.get_file_with_catalog(PDF)["local_path"]).unlink()
+        storage._conn.execute(
+            "UPDATE files SET local_path = ?, original_filename = 'primer.pdf' WHERE url = ?",
+            (relative, PDF),
+        )
+        storage._conn.commit()
+    materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **opts,
+        apply=True,
+    )
+    projection = apply_material_projection(
+        {
+            "schema_version": 1,
+            "target": "china",
+            "events": materials.material_projection_page(0, **opts),
+        },
+        storage_factory=lambda: Storage(site_db, data_root=site),
+    )
+    app = FastAPI()
+    app.include_router(read_router, prefix="/api")
+    app.include_router(files_router, prefix="/api")
+    app.state.db_path = site_db
+    with TestClient(app) as client:
+        preview = client.get("/api/rag/files/preview/raw", params={"file_url": PDF})
+        assert preview.status_code == {"missing": 404, "outside": 403}.get(placement, 200)
+        result = client.get("/api/files", params={"view": "materials"}).json()
+        detail = client.get("/api/files/detail", params={"url": PAGE}).json()["file"]
+        assert client.get("/api/files").json()["total"] == 2
+    readable = placement in {"relative", "fallback"}
+    [entry] = result["files"]
+    assert (entry["url"], entry["material_first_seen"]) == (
+        (PDF, dates[0]) if readable else (PAGE, dates[1])
+    )
+    [link] = detail["material_links"]
+    assert (link["status"], link["url"]) == (
+        ("confirmed", PDF) if readable else ("unavailable", None)
+    )
+    assert bool(projection.get("pending_bindings")) is not readable
+    if readable:
+        assert preview.content == raw
+    with closing(Storage(site_db, data_root=site)) as storage:
+        assert storage.get_file_with_catalog(PDF)["first_seen"] == dates[0]
+
+
+@pytest.mark.parametrize(
+    ("pdf_tag", "anchor_tag", "source_language", "expected_language", "role", "status"),
+    [
+        ("es-ES", None, True, "es", "translation", "confirmed"),
+        ("en-US", None, True, "en", "primary", "confirmed"),
+        ("es-ES", "en-GB", True, "es", "unclassified", "pending"),
+        ("en-US", "es", True, "en", "unclassified", "pending"),
+        ("es-ES", "es", True, "es", "translation", "confirmed"),
+        (None, None, False, "", "primary", "confirmed"),
+    ],
+)
+def test_pdf_catalog_language_guides_roles_without_guessing(
+    tmp_path, pdf_tag, anchor_tag, source_language, expected_language, role, status
+):
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    raw = _pdf(b"exact same report title", language=pdf_tag)
+    page_raw = _page(links=[(PDF, TITLE)])
+    if anchor_tag:
+        page_raw = page_raw.replace(b"<a href=", f'<a hreflang="{anchor_tag}" href='.encode())
+    if not source_language:
+        page_raw = page_raw.replace(b' lang="en"', b"")
+    page = _ingest(db, tmp_path, PAGE, page_raw)
+    body = _ingest(db, tmp_path, PDF, raw)
+    source = _source(PAGE, page)
+    fetches = {PDF: {"status": "fetched", **_source(PDF, body)}}
+    preview = materials.observe_report_page(tmp_path, source, fetches, **opts)
+    applied = materials.observe_report_page(tmp_path, source, fetches, **opts, apply=True)
+    assert preview["links"] == applied["links"]
+    [edge] = applied["links"]
+    assert (edge["language"], edge["role"], edge["status"]) == (expected_language, role, status)
+    if status == "pending":
+        assert edge["reason"] == "language_conflict"
+        assert edge["anchor_language"] == anchor_tag.partition("-")[0]
+    assert edge["target_version_id"] == body["content_version_id"]
+    assert edge["target_sha256"] == body["raw_sha256"]
+    assert edge.get("pdf_language") == (expected_language if pdf_tag else None)
+    [event] = materials.material_projection_page(0, **opts)
+    assert len(event["members"]) == (2 if role == "primary" else 0)
+    assert not materials.observe_report_page(tmp_path, source, fetches, **opts, apply=True)[
+        "changed"
+    ]
+
+
+@pytest.mark.parametrize("other_version", [True, False])
+def test_replaced_legacy_version_date_requires_exact_unambiguous_evidence(tmp_path, other_version):
+    from contextlib import closing
+
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site = tmp_path / "hub", tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    intro_bytes, v2_bytes, v3_bytes = _page(), _pdf(b"second edition"), _pdf(b"third edition")
+    if other_version:
+        _ingest(db, root, PDF, _pdf(b"first edition"))
+    v2 = _ingest(db, root, PDF, v2_bytes)
+    intro = _ingest(db, root, PAGE, intro_bytes)
+    _serve(site_db, site, PAGE, intro_bytes, intro, "2026-12-01T12:00:00Z", "Introduction")
+    legacy_date = "2026-05-15T12:00:00Z"
+    _serve(site_db, site, PDF, v2_bytes, v2, legacy_date, "Second edition")
+    with closing(Storage(site_db, data_root=site)) as storage:
+        # A metadata-only acknowledgement recorded the exact identity before projection, with no date.
+        storage._conn.execute(
+            "UPDATE report_material_versions SET first_seen = NULL WHERE url = ?", (PDF,)
+        )
+    materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, v2)}},
+        **opts,
+        apply=True,
+    )
+    events = materials.material_projection_page(0, **opts)
+    v3 = _ingest(db, root, PDF, v3_bytes)
+    _serve(site_db, site, PDF, v3_bytes, v3, legacy_date, "Third edition")
+    assert (
+        apply_material_projection(
+            {"schema_version": 1, "target": "china", "events": events},
+            storage_factory=lambda: Storage(site_db, data_root=site),
+        )["material_revision"]
+        == 1
+    )
+    rows = list_files(db_path=site_db, query=parse_file_list_query({"view": "materials"}))
+    assert next(row for row in rows["files"] if row["url"] == PAGE)["material_first_seen"] == (
+        "2026-12-01T12:00:00Z" if other_version else legacy_date
+    )
+    with closing(Storage(site_db, data_root=site)) as storage:
+        assert storage._conn.execute(
+            "SELECT version_id, first_seen FROM report_material_versions WHERE url = ? AND sha256 = ?",
+            (PDF, v2["raw_sha256"]),
+        ).fetchone() == [v2["content_version_id"], None if other_version else legacy_date]
+
+
+@pytest.mark.parametrize(
+    ("history", "overseas_clock"),
+    [
+        ("shared", "same"),
+        ("unshared", "same"),
+        ("no_blob", "same"),
+        ("shared", "imported"),
+        ("shared", "equivalent_offset"),
+        ("shared", "later_microsecond"),
+        ("unshared", "missing"),
+        ("unshared", "invalid"),
+    ],
+)
+@pytest.mark.parametrize("replace_before_sync", [False, True])
+def test_migrated_sites_require_url_local_evidence_of_the_version_date(
+    tmp_path, monkeypatch, history, overseas_clock, replace_before_sync
+):
+    from contextlib import closing
+
+    from ai_actuarial import postgres
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import uninitialized_postgres_url_for_path
+
+    hub_db = _database(tmp_path, "hub-db")
+    root = tmp_path / "hub"
+    options = {"database_url": hub_db, "schema": _schema(hub_db)}
+    hub.apply_content_hub_schema(hub_db, schema=options["schema"])
+    first, current, later = (
+        _pdf(b"only the old official URL had this original"),
+        _pdf(b"new exact official original"),
+        _pdf(b"new unrelated version before the projection"),
+    )
+    mirror = PDF.replace("primer.pdf", "mirror.pdf")
+    intro_raw = _page()
+    intro = _ingest(hub_db, root, PAGE, intro_raw)
+    body = _ingest(hub_db, root, PDF, current)
+    _ingest(hub_db, root, mirror, current)
+    relation = materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **options,
+        apply=True,
+    )
+    assert relation["links"][0]["status"] == "confirmed"
+    assert relation["links"][0]["target_multiple_versions"] is False
+    events = materials.material_projection_page(0, **options)
+
+    config = tmp_path / "sites.yaml"
+    config.write_text("paths:\n  download_dir: data/files\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(config))
+    intro_date = "2026-12-01T12:00:00Z"
+
+    def put(storage, url, raw, date, *, blob=True):
+        digest = hashlib.sha256(raw).hexdigest()
+        path = storage.data_root / "files" / digest
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        mime = "text/html" if url == PAGE else "application/pdf"
+        with monkeypatch.context() as clock:
+            clock.setattr(storage, "now", lambda: date)
+            if blob:
+                storage.upsert_blob(digest, str(path), len(raw), mime)
+            storage.upsert_file(
+                url,
+                digest,
+                TITLE,
+                "soa",
+                PAGE,
+                path.name,
+                str(path),
+                len(raw),
+                mime,
+                None,
+                None,
+                None,
+            )
+
+    overseas_first_seen = "2026-10-16T07:58:53.250729+08:00"
+    overseas_last_seen = {
+        "same": overseas_first_seen,
+        "imported": "2026-05-16T00:45:05.655005+00:00",
+        "equivalent_offset": "2026-10-15T23:58:53.250729+00:00",
+        "later_microsecond": "2026-10-16T07:58:53.250730+08:00",
+        "missing": None,
+        "invalid": "unknown crawl time",
+    }[overseas_clock]
+    for target, original_date in (
+        ("china", "2026-05-01T12:00:00Z"),
+        ("overseas", overseas_first_seen),
+    ):
+        site = tmp_path / target
+        site_db = uninitialized_postgres_url_for_path(site / "db")
+        with monkeypatch.context() as old_release:
+            old_release.setattr(postgres, "POSTGRES_SCHEMA_VERSION", 8)
+            with closing(Storage(site_db, data_root=site)) as storage:
+                if target == "overseas" or history == "shared":
+                    put(storage, mirror, current, "2026-04-01T12:00:00Z")
+                if target == "china":
+                    put(storage, PDF, first, original_date, blob=history != "no_blob")
+                    put(storage, PDF, current, "2026-10-01T12:00:00Z", blob=history != "no_blob")
+                else:
+                    put(storage, PDF, current, original_date)
+                    if overseas_clock == "later_microsecond":
+                        put(storage, PDF, current, overseas_last_seen)
+                    else:
+                        storage._conn.execute(
+                            "UPDATE files SET last_seen = ? WHERE url = ?",
+                            (overseas_last_seen, PDF),
+                        )
+                    assert storage.get_file_by_url(PDF)["last_seen"] == overseas_last_seen
+                put(storage, PAGE, intro_raw, intro_date, blob=False)
+                assert not storage._conn.table_exists("report_material_url_changes")
+                assert storage.get_file_by_url(PDF)["first_seen"] == original_date
+
+        postgres.initialize_postgresql_schema(site_db)
+        with closing(Storage(site_db, data_root=site)) as storage:
+            if replace_before_sync:
+                storage.upsert_catalog_item(
+                    {
+                        "url": PDF,
+                        "sha256": body["raw_sha256"],
+                        "category": "AI",
+                        "bilingual_metadata": {
+                            "hub_enrichment": {"content_version_id": body["content_version_id"]},
+                        },
+                    }
+                )
+                put(storage, PDF, later, "2026-12-02T12:00:00Z")
+            for _ in range(2):
+                state = apply_material_projection(
+                    {"schema_version": 1, "target": target, "events": events},
+                    storage_factory=lambda: Storage(site_db, data_root=site),
+                )
+                assert state["material_revision"] == 1 and not state.get("conflicts")
+            assert storage.get_file_by_url(PDF)["first_seen"] == original_date
+            assert (site / "files" / body["raw_sha256"]).read_bytes() == current
+            date = (
+                original_date
+                if target == "overseas"
+                and overseas_clock in {"same", "imported", "equivalent_offset"}
+                else None
+            )
+            assert storage._conn.execute(
+                "SELECT version_id, first_seen FROM report_material_versions WHERE url = ? AND sha256 = ?",
+                (PDF, body["raw_sha256"]),
+            ).fetchone() == [body["content_version_id"], date]
+            visible, _ = storage.query_files_with_catalog(material_view=True)
+            representative = PAGE if replace_before_sync else PDF
+            assert next(row for row in visible if row["url"] == representative)[
+                "material_first_seen"
+            ] == (date or intro_date)

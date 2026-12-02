@@ -1,3 +1,9 @@
+interface OriginalVersion {
+  content_version_id: number;
+  raw_sha256: string;
+  markdown_sha256: string;
+}
+
 export interface Conversation {
   id: string;
   conversation_id?: string;
@@ -34,6 +40,7 @@ export interface Citation {
   file_url?: string;
   file_detail_url?: string;
   file_preview_url?: string;
+  original_version?: OriginalVersion;
 }
 
 export interface RetrievedBlock {
@@ -54,6 +61,7 @@ export interface RetrievedBlock {
   file_url?: string;
   file_detail_url?: string;
   file_preview_url?: string;
+  original_version?: OriginalVersion;
 }
 
 export interface AgenticToolTraceEntry {

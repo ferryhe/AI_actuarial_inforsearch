@@ -2039,6 +2039,10 @@ class Storage:
                 if not self._schema_only
                 else None
             )
+            if old and old[0] != sha256 and self._conn.table_exists("report_material_versions"):
+                from ai_actuarial.report_material_site import preserve_replaced_site_version
+
+                preserve_replaced_site_version(self, url, old[0], sha256)
             ts = self.now()
             self._conn.execute(
                 """
@@ -3174,6 +3178,8 @@ class Storage:
         published_time_before: str | None = None,
         snapshot_id: str = "",
         exclude_urls: Iterable[str] = (),
+        material_view: bool = False,
+        allow_material_markdown: bool = True,
     ) -> tuple[list[dict], int]:
         """Query files with catalog information, filtering and pagination.
 
@@ -3333,12 +3339,42 @@ class Storage:
         filters.extend(published_filters)
         params.extend(published_params)
 
-        # Avoid empty WHERE which causes SQLite "incomplete input"
-        where_clause = " AND ".join(filters) if filters else "1=1"
+        material_view = bool(
+            material_view and not snapshot_id and not include_deleted and not self._schema_only
+        )
+        if material_view:
+            from ai_actuarial.report_material_site import (
+                INTRODUCTION_MARKDOWN,
+                MATERIAL_KEY,
+                MATERIAL_SORT_TIME,
+                MEMBER_BINDINGS,
+                VISIBLE,
+                site_report_member_readable,
+            )
 
         # Get total count
+        count_value = "COUNT(*)"
+        if material_view:
+            join_clause = catalog_join_clause + MEMBER_BINDINGS
+            count_value = f"COUNT(DISTINCT {MATERIAL_KEY})"
+            members = self._conn.execute(
+                f"SELECT f.url, f.local_path, f.sha256, {INTRODUCTION_MARKDOWN} "
+                f"FROM files f {join_clause} "
+                f"WHERE {VISIBLE} AND EXISTS (SELECT 1 FROM report_material_members expected "
+                "WHERE expected.url = f.url AND expected.sha256 = f.sha256)",
+                (allow_material_markdown,),
+            ).fetchall()
+            unreadable = [
+                url
+                for url, path, sha, markdown in members
+                if not site_report_member_readable(self, path, sha, markdown)
+            ]
+            if unreadable:
+                filters.append("NOT (f.url = ANY(?))")
+                params.append(unreadable)
+        where_clause = " AND ".join(filters) if filters else "1=1"
         count_query = f"""
-            SELECT COUNT(*)
+            SELECT {count_value}
             FROM {from_clause}
             {join_clause}
             WHERE {where_clause}
@@ -3352,8 +3388,8 @@ class Storage:
             join_clause = catalog_join_clause
 
         order_clause = f"{order_column} {order_dir.upper()}"
-        query_sql = f"""
-            SELECT {snapshot_url}, f.sha256, f.title, f.source_site, f.source_page_url,
+        select_fields = f"""
+                   {snapshot_url}, f.sha256, f.title, f.source_site, f.source_page_url,
                    {snapshot_original_filename}, f.local_path, f.bytes, f.content_type,
                    f.last_modified, f.etag, f.published_time, {snapshot_first_seen},
                    f.last_seen, f.crawl_time, f.deleted_at,
@@ -3366,12 +3402,56 @@ class Storage:
                    c.markdown_source, c.markdown_updated_at,
                    c.rag_chunk_count, c.rag_indexed_at,
                    c.bilingual_metadata_json
-            FROM {from_clause}
-            {join_clause}
-            WHERE {where_clause}
-            ORDER BY {order_clause}
-            LIMIT ? OFFSET ?
         """
+        if material_view:
+            group_sort = (
+                "ai_julianday(r.material_first_seen)"
+                if order_by == "first_seen"
+                else "r.sort_value"
+            )
+            query_sql = f"""
+                WITH intake_history AS (
+                    SELECT {MATERIAL_KEY} AS material_key, {MATERIAL_SORT_TIME} AS first_seen
+                    FROM files f {join_clause}
+                    WHERE {VISIBLE}
+                    UNION ALL
+                    SELECT 'hub:' || m.material_id::text, v.first_seen
+                    FROM report_material_versions v
+                    JOIN report_material_members m ON m.version_id = v.version_id
+                        AND m.url = v.url AND m.sha256 = v.sha256
+                    JOIN report_material_binding_evidence evidence ON evidence.version_id = v.version_id
+                        AND evidence.url = v.url AND evidence.sha256 = v.sha256
+                        AND evidence.status = 'bound'
+                ), earliest AS (
+                    SELECT DISTINCT ON (material_key) material_key, first_seen
+                    FROM intake_history
+                    ORDER BY material_key, ai_julianday(first_seen) ASC NULLS LAST, first_seen
+                ), ranked AS (
+                    SELECT {select_fields}, {MATERIAL_KEY} AS material_key,
+                           e.first_seen AS material_first_seen, {order_column} AS sort_value,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY {MATERIAL_KEY}
+                               ORDER BY CASE rm.role WHEN 'body' THEN 0
+                                             WHEN 'introduction' THEN 1 ELSE 2 END,
+                                        f.url
+                           ) AS choice
+                    FROM {from_clause} {join_clause}
+                    LEFT JOIN earliest e ON e.material_key = {MATERIAL_KEY}
+                    WHERE {where_clause}
+                )
+                SELECT * FROM ranked r WHERE r.choice = 1
+                ORDER BY {group_sort} {order_dir.upper()} NULLS LAST, r.material_key
+                LIMIT ? OFFSET ?
+            """
+        else:
+            query_sql = f"""
+                SELECT {select_fields}
+                FROM {from_clause}
+                {join_clause}
+                WHERE {where_clause}
+                ORDER BY {order_clause}
+                LIMIT ? OFFSET ?
+            """
         cur = self._conn.execute(query_sql, tuple(params + [limit, offset]))
 
         files = []
@@ -3403,6 +3483,9 @@ class Storage:
                 "rag_indexed_at": row[23],
                 "bilingual_metadata": self._decode_bilingual_metadata(row[24]),
             }
+            if material_view:
+                file_dict["material_key"] = row[25]
+                file_dict["material_first_seen"] = row[26]
             files.append(self._project_source(file_dict))
 
         return files, total
@@ -4157,6 +4240,25 @@ class Storage:
                 explicit_deletion=True,
             )
 
+    def record_hub_file_version(
+        self, url: str, version_id: int, sha256: str, previous: dict | None, *, received=True
+    ) -> None:
+        from ai_actuarial.report_material_site import record_site_version
+
+        with self.transaction(immediate=True):
+            self._lock_postgres_key("file", url)
+            current = self.get_file_with_catalog(url)
+            if not current or current["sha256"] != sha256:
+                raise ValueError("site original changed before Hub version readback")
+            # Only a new URL or a replacement of its original records an arrival.
+            first_seen = None
+            if received:
+                if not previous:
+                    first_seen = current["first_seen"]
+                elif previous["sha256"] != sha256:
+                    first_seen = current["last_seen"]
+            record_site_version(self, current, version_id, first_seen=first_seen)
+
     def get_file_with_catalog(self, url: str) -> dict | None:
         """Get file details with catalog information.
 
@@ -4880,6 +4982,16 @@ class Storage:
                 now,
             ),
         )
+        if not self._schema_only and self._conn.table_exists("report_chunk_versions"):
+            from ai_actuarial.report_material_site import chunk_source_version
+
+            local = self.get_file_with_catalog(file_url)
+            proof = chunk_source_version(self, local, markdown_hash)
+            if proof:
+                self._conn.execute(
+                    "INSERT INTO report_chunk_versions (chunk_set_id, payload) VALUES (?, CAST(? AS jsonb))",
+                    (chunk_set_id, json.dumps(proof)),
+                )
         self._maybe_commit()
         return {
             "chunk_set_id": chunk_set_id,

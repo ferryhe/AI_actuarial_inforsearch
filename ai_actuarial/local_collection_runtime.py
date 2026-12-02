@@ -56,6 +56,14 @@ from ai_actuarial.content_hub import (
 )
 from ai_actuarial.crawler import Crawler
 from ai_actuarial.postgres import DatabaseConfig
+from ai_actuarial.report_materials import (
+    backfill_materials,
+    material_projection_page,
+    observe_report_page,
+    parse_report_links,
+    read_report_artifact,
+    report_link_base,
+)
 from ai_actuarial.security import resolve_safe_http_url
 from ai_actuarial.source_portal_daily import is_generic_material_label
 from ai_actuarial.source_portals import (
@@ -63,6 +71,7 @@ from ai_actuarial.source_portals import (
     SOURCE_PORTALS,
     SOURCE_PORTALS_BY_KEY,
     SOURCE_PORTALS_BY_URL,
+    canonical_collection_host,
     source_portal_cards,
     source_portal_for_observation,
 )
@@ -575,11 +584,14 @@ class _LinkParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.links: list[tuple[str, str]] = []
+        self.base_href: str | None = None
         self._href: str | None = None
         self._text: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() == "a":
+        if tag == "base" and self.base_href is None:
+            self.base_href = next((value or "" for key, value in attrs if key == "href"), None)
+        elif tag == "a":
             self._href = next(
                 (value for key, value in attrs if key.lower() == "href" and value), None
             )
@@ -978,15 +990,7 @@ def _canonical_url(value: str) -> str:
         or parsed.password
     ):
         raise RuntimeErrorSafe("discovered URL is not a safe HTTP(S) URL")
-    host = parsed.hostname.lower().rstrip(".")
-    if host in {
-        "www.actuaries.org",
-        "www.actuaries.org.uk",
-        "www.actuarios.org",
-        "www.actuary.org",
-        "www.ordineattuari.it",
-    }:
-        host = host.removeprefix("www.")
+    host = canonical_collection_host(parsed.hostname)
     port = parsed.port
     netloc = (
         host
@@ -1659,8 +1663,9 @@ def _wp_html_links(
 ) -> None:
     parser = _LinkParser()
     parser.feed(html_body)
+    link_base = report_link_base(referrer, parser.base_href)
     for href, label in parser.links:
-        candidate = _canonical_http_link(referrer, href)
+        candidate = _canonical_http_link(link_base, href)
         if candidate is None:
             continue
         if _looks_site_document(candidate, label, site):
@@ -2615,6 +2620,7 @@ def _capture(
         site_state["visited"] = []
         site_state["cursor"] = 0
         site_state["retry_queue"] = []
+        site_state.pop("material_round", None)
     if not site_state.get("queue"):
         site_state["queue"] = initial_frontier or _initial_frontier(site)
         site_state["visited"] = []
@@ -2628,6 +2634,16 @@ def _capture(
     request_limit = int(request_limit)
     if not 1 <= request_limit <= maximum:
         raise RuntimeErrorSafe(f"request limit for {site.site_id} must be between 1 and {maximum}")
+    if record_portals:
+        round_key = site_state.setdefault(
+            "material_round",
+            hashlib.sha256(f"{site.site_id}|{time.time_ns()}".encode()).hexdigest(),
+        )
+        material_round = state.setdefault("report_capture_rounds", {}).setdefault(
+            round_key, {"site": site.site_id, "pages": {}, "fetches": {}, "finished": False}
+        )
+    else:
+        material_round = None
     if initial_frontier is None:
         _repair_saved_frontier(site, site_state)
     # A previous partial/budget result describes that attempt only.
@@ -2802,6 +2818,8 @@ def _capture(
             site_state["visited"] = sorted(visited)
     queued_urls = {_queue_identity(row) for row in queue if isinstance(row, dict)}
     _prioritize_pending_documents(site, queue, cursor)
+    if record_portals and initial_frontier is None:
+        _queue_report_recheck(site, state, queue, cursor, queued_urls, visited, frontier=round_key)
 
     if site.site_id == "caa" and any(
         str(row.get("kind") or "").startswith("caa_") or row.get("kind") == "json_post"
@@ -2858,11 +2876,15 @@ def _capture(
         queued_before = set(queued_urls)
         is_article = False
         article_title = ""
+        capture_order = None
         try:
             if crawler.site_attempts >= crawler.site_budget:
                 raise RequestBudgetExceeded(
                     f"site reached its {crawler.site_budget}-request limit; cursor retained"
                 )
+            if material_round is not None:
+                capture_order = material_round.get("capture_order", 0) + 1
+                material_round["capture_order"] = capture_order
             if item.get("kind") == "document":
                 from ai_actuarial.capacity import ensure_capacity
 
@@ -2881,6 +2903,15 @@ def _capture(
                         "download exceeded size limit or failed streamed digest check"
                     )
                 kind = _detect_kind(raw, headers.get("content-type", ""), final_url)
+                if material_round is not None:
+                    material_round["fetches"][url] = {
+                        "status": "response_not_accepted",
+                        "capture_order": capture_order,
+                        "actual_type": kind,
+                        "url": _canonical_url(final_url),
+                        "response_url": final_url,
+                        "observed_sha256": digest,
+                    }
                 conac_mirror = _is_conac_pdf_redirect(site.site_id, url, final_url, kind)
                 article_url = url if conac_mirror else final_url
                 if (not conac_mirror and not _allowed_host(final_url, site)) or not (
@@ -2894,6 +2925,8 @@ def _capture(
                     raise RuntimeErrorSafe(
                         "document redirect left the approved source host or matched an exclusion"
                     )
+                if (item.get("expected_pdf") or item.get("embedded_pdf")) and kind != "pdf":
+                    raise RuntimeErrorSafe("declared PDF link returned a non-PDF response")
                 if kind not in {"pdf", "docx", "pptx", "xlsx", "office_ole", "text"}:
                     raise RuntimeErrorSafe("document link returned a non-document response")
                 artifact = _persist_cas(data_root, raw, digest)
@@ -2914,6 +2947,10 @@ def _capture(
                     "source_page": str(item.get("referrer") or ""),
                     "discovery_metadata": item.get("discovery_metadata") or {},
                 }
+                if material_round is not None:
+                    material_round["fetches"][url].update(
+                        status="fetched", url=record["url"], sha256=digest
+                    )
                 key = _file_key(record["url"], digest)
                 prior = state["articles"].get(key)
                 if prior:
@@ -3110,6 +3147,7 @@ def _capture(
                 )
                 parser = _SoaAiReportsParser() if report_directory else _LinkParser()
                 parser.feed(body.decode("utf-8", errors="replace"))
+                link_base = report_link_base(final_url, parser.base_href)
                 portal = SOURCE_PORTALS_BY_URL.get(url)
                 if item.get("kind") == "page" and portal is not None:
                     captured_at = dt.datetime.now(TIME_ZONE)
@@ -3167,11 +3205,27 @@ def _capture(
                         if identity not in queued_urls:
                             queue.append(query_item)
                             queued_urls.add(identity)
-                links = (
+                links = list(
                     parser.report_links
                     if isinstance(parser, _SoaAiReportsParser)
                     else [(href, label, "") for href, label in parser.links]
                 )
+                pdf_titles = {}
+                if item.get("kind") == "page" and re.search(
+                    rb"application/pdf|\bdownload\s*=|<(?:object|iframe|embed)\b", body, re.I
+                ):
+                    _, _, valid_page, pdf_links = parse_report_links(
+                        body,
+                        _canonical_url(final_url),
+                        normalize_url=_canonical_url,
+                        pdf_downloads_only=True,
+                    )
+                    if valid_page:
+                        for link in pdf_links:
+                            target = _canonical_http_link(link_base, link["target_url"])
+                            if target is not None:
+                                pdf_titles.setdefault(target, link["anchor"])
+                        links.extend((target, title, "") for target, title in pdf_titles.items())
                 for href, label, date_hint in links:
                     if (item.get("discovery_metadata") or {}).get("operator_exact_url"):
                         break
@@ -3198,30 +3252,42 @@ def _capture(
                         if period_hint
                         else {}
                     )
-                    candidate = _canonical_http_link(final_url, href)
+                    candidate = _canonical_http_link(link_base, href)
                     if candidate is None:
                         continue
                     if (
                         not _allowed_host(candidate, site)
                         or not _allowed_path(candidate, site)
                         or candidate in visited
+                        or any(
+                            token in urlsplit(candidate).path.lower()
+                            for token in ("/private-files/", "/member-only/")
+                        )
                     ):
                         continue
+                    expected_pdf = candidate in pdf_titles
+                    if expected_pdf:
+                        label = pdf_titles[candidate] or label
                     if candidate in queued_urls:
-                        if period_hint:
+                        if period_hint or expected_pdf:
                             for pending in queue[cursor + 1 :]:
-                                if _queue_identity(pending) == candidate:
+                                if _queue_identity(pending) != candidate:
+                                    continue
+                                if period_hint:
                                     pending_metadata = pending.setdefault("discovery_metadata", {})
                                     if not pending_metadata.get("date_hint"):
                                         pending_metadata.update(period_metadata)
-                                    break
+                                if expected_pdf and pending.get("kind") in {"page", "document"}:
+                                    if pending["kind"] == "page":
+                                        pending.update(
+                                            kind="document",
+                                            title=label or pending.get("title", ""),
+                                            referrer=final_url,
+                                        )
+                                    pending["expected_pdf"] = True
+                                break
                         continue
-                    if any(
-                        token in urlsplit(candidate).path.lower()
-                        for token in ("/private-files/", "/member-only/")
-                    ):
-                        continue
-                    if _looks_site_document(candidate, label, site):
+                    if expected_pdf or _looks_site_document(candidate, label, site):
                         if site.site_id == "iaa" and not _site_candidate_allowed(
                             site, candidate, label
                         ):
@@ -3233,6 +3299,7 @@ def _capture(
                                 "depth": int(item.get("depth") or 0) + 1,
                                 "referrer": final_url,
                                 "title": label,
+                                **({"expected_pdf": True} if expected_pdf else {}),
                                 **(
                                     {"discovery_metadata": dict(period_metadata)}
                                     if period_hint
@@ -3315,6 +3382,12 @@ def _capture(
                                 "discovery_metadata": item.get("discovery_metadata") or {},
                             }
                             key = _file_key(record["url"], raw_sha)
+                            if material_round is not None:
+                                material_round["pages"][key] = {
+                                    "url": record["url"],
+                                    "sha256": raw_sha,
+                                    "capture_order": capture_order,
+                                }
                             if key not in state["articles"]:
                                 state["articles"][key] = {
                                     **record,
@@ -3359,6 +3432,14 @@ def _capture(
             break
         except Exception as exc:
             errors.append(f"{url}: {type(exc).__name__}: {exc}")
+            if material_round is not None and item.get("kind") == "document":
+                prior_fetch = material_round["fetches"].get(url, {})
+                if prior_fetch.get("capture_order") != capture_order:
+                    material_round["fetches"][url] = {
+                        "status": "retrieval_failed",
+                        "retrieval_error": f"{type(exc).__name__}: {exc}"[:500],
+                        "capture_order": capture_order,
+                    }
             if isinstance(item, dict):
                 item["last_error"] = str(exc)[:500]
                 item["attempts"] = int(item.get("attempts") or 0) + 1
@@ -3390,6 +3471,10 @@ def _capture(
         _atomic_json(_state_path_for_data(state), state)
     if cursor >= len(queue) and not site_state.get("retry_queue"):
         site_state["completed_frontier"] = True
+        if material_round is not None:
+            material_round["finished"] = True
+    if material_round is not None and _ACTIVE_STATE_PATH is not None:
+        _atomic_json(_state_path_for_data(state), state)
     file_types = {"html": 0, "pdf": 0, "other": 0}
     file_ids = set()
     for article in downloads:
@@ -4862,6 +4947,224 @@ def _stream_target(
             "approved_categories": _load_category_keys(),
         },
     )
+
+
+def _queue_report_recheck(site, state, queue, cursor, queued_urls, visited, *, frontier=None):
+    for round_state in state.get("report_capture_rounds", {}).values():
+        if round_state["site"] != site.site_id:
+            continue
+        for pending in round_state.get("waiting", {}).values():
+            candidates = pending["candidates"]
+            if not candidates or (
+                pending.get("scheduled") == candidates
+                and pending.get("scheduled_frontier") == frontier
+            ):
+                continue
+            url = pending["page"]["url"]
+            identity = _canonical_url(url)
+            if identity in visited:
+                continue
+            if identity in queued_urls:
+                index = next(
+                    (
+                        i
+                        for i, row in enumerate(queue[cursor:], cursor)
+                        if isinstance(row, dict)
+                        and row.get("kind") == "page"
+                        and _queue_identity(row) == identity
+                    ),
+                    None,
+                )
+                if index is None:
+                    continue
+                page = queue.pop(index)
+                page["depth"] = max(1, int(page.get("depth") or 0))
+            else:
+                insertion = []
+                _enqueue_url(
+                    site,
+                    insertion,
+                    queued_urls,
+                    url,
+                    title=pending["title"],
+                    referrer=url,
+                    kind="page",
+                )
+                if not insertion:
+                    continue
+                page = insertion[0]
+            queue.insert(cursor, page)
+            pending["scheduled"] = dict(candidates)
+            pending["scheduled_frontier"] = frontier
+            return
+
+
+def _unpaired_report_fetch(fetch, provenance):
+    return {
+        "status": "source_recheck_required",
+        "url": fetch["url"],
+        "actual_type": fetch.get("actual_type"),
+        "observed_sha256": fetch["sha256"],
+        "provenance": provenance,
+    }
+
+
+def _persist_report_observations(state, config, hub, site_id):
+    rounds = state.get("report_capture_rounds", {})
+    incoming = {
+        url: (key, fetch)
+        for key, observation in rounds.items()
+        if observation["site"] == site_id
+        for url, fetch in observation["fetches"].items()
+        if fetch["status"] == "fetched"
+    }
+    checked = {}
+    waiting_sources = {
+        identity: pending
+        for observation in rounds.values()
+        if observation["site"] == site_id
+        for identity, pending in observation.get("waiting", {}).items()
+    }
+    for observation in rounds.values():
+        if observation["site"] != site_id:
+            continue
+        for page_key, page in list(observation["pages"].items()):
+            fetches = {}
+            page_order = page.get("capture_order")
+            for url, fetch in observation["fetches"].items():
+                fetch_order = fetch.get("capture_order")
+                if (
+                    type(page_order) is int
+                    and type(fetch_order) is int
+                    and page_order < fetch_order
+                ):
+                    fetches[url] = fetch
+                elif fetch["status"] == "fetched":
+                    fetches[url] = _unpaired_report_fetch(fetch, "unpaired_frontier_fetch")
+            result = observe_report_page(
+                config["data_root"],
+                page,
+                fetches,
+                database_url=hub,
+                live=True,
+                capture_finished=observation["finished"],
+                normalize_url=_canonical_url,
+            )
+            if result["page_status"] != "verified":
+                continue
+            links = result["links"]
+            identity = _file_key(page["url"], page["sha256"])
+            paired = checked.setdefault(identity, set())
+            paired.update(
+                _canonical_url(link["target_url"])
+                for link in links
+                if (link["target_version_id"] is not None and link["status"] != "unavailable")
+                or (link["reason"] == "returned_html" and link["observed_sha256"])
+            )
+            if not observation["finished"] or any(
+                link["reason"] == "awaiting_hub_version" for link in links
+            ):
+                continue
+            waiting = {
+                _canonical_url(link["target_url"])
+                for link in links
+                if link["status"] in {"missing", "unavailable"}
+                or link["reason"]
+                in {"version_unproven", "source_recheck_required", "retrieval_failed"}
+            } - paired
+            if waiting:
+                pending = waiting_sources.get(identity)
+                if pending is None:
+                    pending = {
+                        "page": page,
+                        "title": links[0]["page_title"],
+                        "targets": [],
+                        "candidates": {},
+                    }
+                    observation.setdefault("waiting", {})[identity] = pending
+                    waiting_sources[identity] = pending
+                pending["targets"] = sorted(set(pending["targets"]) | waiting)
+                pending["candidates"].update(
+                    {
+                        url: fetches[url]
+                        for url in waiting
+                        if fetches.get(url, {}).get("status")
+                        in {"source_recheck_required", "retrieval_failed"}
+                    }
+                )
+            observation["pages"].pop(page_key)
+        if observation["finished"] and not observation["pages"]:
+            observation["fetches"].clear()
+
+    rechecks = 0
+    for key, observation in list(rounds.items()):
+        waiting = observation.get("waiting", {})
+        for identity, pending in list(waiting.items()):
+            targets = set(pending["targets"]) - checked.get(identity, set())
+            if not targets:
+                waiting.pop(identity)
+                continue
+            pending["targets"] = sorted(targets)
+            candidates = pending["candidates"]
+            for target in set(candidates) - targets:
+                candidates.pop(target)
+            changed = {}
+            for target in targets & incoming.keys():
+                capture, fetch = incoming[target]
+                if capture == key:
+                    continue
+                candidate = _unpaired_report_fetch(fetch, "independent_discovery")
+                if candidates.get(target) != candidate:
+                    changed[target] = candidate
+            if changed:
+                observe_report_page(
+                    config["data_root"],
+                    pending["page"],
+                    changed,
+                    database_url=hub,
+                    apply=True,
+                    normalize_url=_canonical_url,
+                )
+                candidates.update(changed)
+                rechecks += len(changed)
+        if observation["finished"] and not observation["pages"] and not waiting:
+            rounds.pop(key)
+    if _ACTIVE_STATE_PATH is not None:
+        _atomic_json(_state_path_for_data(state), state)
+    return rechecks
+
+
+def _sync_report_materials(config, hub):
+    if not material_projection_page(0, database_url=hub, limit=1):
+        return {}
+    results = {}
+    for target in ("china", "overseas"):
+        if not ((config.get("targets") or {}).get(target) or {}).get("host"):
+            results[target] = {"error": "target is not configured"}
+            continue
+        payload = {"operation": "sync_report_materials", "schema_version": 1, "target": target}
+        try:
+            reply = _invoke_target_worker(config, target, {**payload, "events": []})
+            revision = reply["material_revision"]
+            if type(revision) is not int or revision < 0:
+                raise RuntimeErrorSafe("target returned an invalid material revision")
+            for _ in range(10):
+                events = material_projection_page(revision, database_url=hub)
+                if not events:
+                    break
+                reply = _invoke_target_worker(config, target, {**payload, "events": events})
+                if reply["material_revision"] != events[-1]["revision"]:
+                    raise RuntimeErrorSafe("target did not confirm all report material revisions")
+                revision = reply["material_revision"]
+            results[target] = {"material_revision": revision}
+            for key in ("conflicts", "pending_bindings"):
+                if reply.get(key):
+                    results[target][key] = reply[key]
+            if material_projection_page(revision, database_url=hub, limit=1):
+                results[target]["pending"] = True
+        except Exception as exc:
+            results[target] = {"error": str(exc)}
+    return results
 
 
 def _stream_source_portals(
@@ -6593,6 +6896,26 @@ def _run_site(
         include_url=process_url,
     )
     state.pop("active_source_portal_daily_run", None)
+    if not preview:
+        try:
+            rechecks = _persist_report_observations(state, config, hub, site_id)
+            if rechecks:
+                evidence.append(
+                    f"Report attachments queued for source re-verification: {rechecks}."
+                )
+            material_sync = _sync_report_materials(config, hub)
+            for target, result in material_sync.items():
+                if result.get("error"):
+                    evidence.append(f"Report relationships pending in {target}: {result['error']}")
+                elif result.get("pending"):
+                    evidence.append(f"Report relationships pending in {target} after bounded sync.")
+                if result.get("conflicts"):
+                    evidence.append(
+                        f"Report relationships need local identity verification in {target}: "
+                        f"{len(result['conflicts'])} conflicts."
+                    )
+        except Exception as exc:
+            evidence.append(f"Report relationships queued for retry: {type(exc).__name__}: {exc}")
     scan_error = None
     if not preview:
         try:
@@ -7357,6 +7680,31 @@ def build_parser() -> argparse.ArgumentParser:
     migrate.add_argument(
         "--json", action="store_true", help="emit machine-readable JSON (the default output format)"
     )
+    materials = sub.add_parser(
+        "backfill-materials", help="preview or apply archived report relationships"
+    )
+    materials.add_argument("--config", type=Path, required=True)
+    materials.add_argument("--after-version", type=int, default=0)
+    materials.add_argument("--limit", type=int, default=100)
+    materials.add_argument(
+        "--evidence", type=Path, help="versioned JSON containing exact archived fetch evidence"
+    )
+    materials.add_argument("--apply", action="store_true")
+    materials.add_argument("--json", action="store_true")
+    sync = sub.add_parser(
+        "sync-materials", help="resume independent report projection on both serving sites"
+    )
+    sync.add_argument("--config", type=Path, required=True)
+    sync.add_argument("--json", action="store_true")
+    artifact = sub.add_parser(
+        "read-material-original", help="verify and retrieve one exact archived original"
+    )
+    artifact.add_argument("--config", type=Path, required=True)
+    artifact.add_argument("--version-id", type=int, required=True)
+    artifact.add_argument("--sha256", required=True)
+    artifact.add_argument("--output-original", type=Path)
+    artifact.add_argument("--output-markdown", type=Path)
+    artifact.add_argument("--json", action="store_true")
     for command in ("plan", "run-daily"):
         item = sub.add_parser(command, help=f"{command} the PR #427 six-site daily schedule")
         item.add_argument("--date", default=dt.datetime.now(TIME_ZONE).date().isoformat())
@@ -7503,6 +7851,41 @@ def main(argv: list[str] | None = None) -> int:
             with _exclusive_lock(Path(config["state_root"]).resolve() / "runtime.lock"):
                 hub = _connection_url(Path(config["hub_connection_file"]).expanduser())
                 output = apply_content_hub_schema(hub)
+        elif args.command in {"backfill-materials", "sync-materials", "read-material-original"}:
+            config = _load_config(args.config.resolve())
+            hub = _connection_url(Path(config["hub_connection_file"]).expanduser())
+            if args.command == "backfill-materials":
+                proof = (
+                    json.loads(args.evidence.read_text(encoding="utf-8-sig"))
+                    if args.evidence
+                    else None
+                )
+                output = backfill_materials(
+                    config["data_root"],
+                    database_url=hub,
+                    after=args.after_version,
+                    limit=args.limit,
+                    evidence=proof,
+                    apply=args.apply,
+                )
+            elif args.command == "sync-materials":
+                output = {"schema_version": 1, "targets": _sync_report_materials(config, hub)}
+            else:
+                output = read_report_artifact(
+                    config["data_root"], args.version_id, args.sha256, database_url=hub
+                )
+                if output is None:
+                    raise RuntimeErrorSafe(
+                        "Hub version and raw hash do not match an archived original"
+                    )
+                raw = output.pop("raw_bytes")
+                if args.output_original and raw is not None:
+                    with args.output_original.open("xb") as stream:
+                        stream.write(raw)
+                if args.output_markdown and output["markdown"] is not None:
+                    with args.output_markdown.open("x", encoding="utf-8", newline="") as stream:
+                        stream.write(output["markdown"])
+                output["schema_version"] = 1
         elif args.command == "plan":
             config = _load_config(args.config.resolve())
             receipts = Path(
@@ -7670,6 +8053,16 @@ def main(argv: list[str] | None = None) -> int:
             backlog = output.get("backlog") or {}
             failed = failed or bool(backlog.get("error") or backlog.get("ready_errors"))
             return 2 if failed else 0
+        if args.command == "sync-materials":
+            if any(row.get("error") for row in output["targets"].values()):
+                return 2
+            return (
+                3
+                if any(
+                    row.get("pending") or row.get("conflicts") for row in output["targets"].values()
+                )
+                else 0
+            )
         if args.command == "resume-daily-projection":
             return 0 if output["sync"]["status"] in {"succeeded", "no_capture"} else 2
         if args.command == "cleanup-targets":
