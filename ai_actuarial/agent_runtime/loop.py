@@ -415,7 +415,7 @@ def _catalog_topic(
     return topic
 
 
-def _publication_topic_request(message: str) -> str:
+def _publication_topic_request(message: str, source: str | None, options: list[dict]) -> str:
     match = re.search(
         r"\b(?:reports?|materials?|files?|documents?|publications?)\s+"
         r"(?:on|about|regarding|related to)\s+(?P<en>[^;!?。！？；\n]+)"
@@ -433,6 +433,22 @@ def _publication_topic_request(message: str) -> str:
             topic[: period.start()],
             flags=re.IGNORECASE,
         )
+    if match["en"] and (
+        suffix := re.search(
+            r"\s+(?:did\s+.+?\s+(?:publish|release)\s+(?:most\s+)?recently"
+            r"|(?:(?:was|were)\s+)?(?:published|released)\s+"
+            r"(?:(?:most\s+)?recently|(?:(?:most\s+)?recently\s+)?by\s+(?P<publisher>.+?)))"
+            r"\s*[,.]?$",
+            topic,
+            re.IGNORECASE,
+        )
+    ):
+        publisher = suffix["publisher"]
+        if (
+            publisher is None
+            or _catalog_topic(publisher, source, options, require_source=True) == ""
+        ):
+            topic = topic[: suffix.start()]
     return topic.strip(" \t,.!?，。！？")
 
 
@@ -1637,7 +1653,9 @@ def run(
                         topic = _catalog_topic((recent_query or "").strip(), source, options)
                         if not topic:
                             topic = _catalog_topic(
-                                _publication_topic_request(date_query), source, options
+                                _publication_topic_request(date_query, source, options),
+                                source,
+                                options,
                             )
                         if topic:
                             args["query"] = topic

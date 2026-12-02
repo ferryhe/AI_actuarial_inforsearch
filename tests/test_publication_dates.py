@@ -3650,6 +3650,31 @@ def test_matching_introduction_date_requires_its_exact_same_language_attachment(
         ),
         ("Show the latest published SOA reports on longevity risk.", "recent", None, "older"),
         (
+            "Which reports on longevity risk did the SOA publish most recently?",
+            "recent",
+            None,
+            "older",
+        ),
+        (
+            "Show the latest reports on longevity risk published by the SOA.",
+            "recent",
+            None,
+            "older",
+        ),
+        ("Which reports on longevity risk were published most recently?", "recent", None, "older"),
+        (
+            "Show the latest SOA reports on credit ratings published by governments.",
+            "recent",
+            None,
+            "older",
+        ),
+        (
+            "Show the latest reports on longevity risk published by the SOA.",
+            "recent",
+            "Longevity Risk",
+            "older",
+        ),
+        (
             "Show the latest published SOA longevity risk reports.",
             "recent",
             "longevity risk",
@@ -3700,7 +3725,7 @@ def test_assistant_recent_reports_use_requested_date_and_keep_source_and_topic(
         _write_original(storage, URL + name, raw, receipt, seen)
     storage._conn.execute(
         "UPDATE catalog_items SET summary = ? WHERE file_url = ?",
-        ("Longevity risk 长寿风险", URL + "older"),
+        ("Longevity risk 长寿风险 and credit ratings published by governments", URL + "older"),
     )
     sync()
     model, _ = scripted(
@@ -3738,12 +3763,21 @@ def test_assistant_recent_reports_use_requested_date_and_keep_source_and_topic(
     intake = any(phrase in message for phrase in ("recently added", "collect most recently"))
     assert bool(args.get("order_by_publication")) is not intake
     topic = next(
-        (name for name in ("longevity risk", "长寿风险") if name in message.casefold()), None
+        (
+            name
+            for name in ("longevity risk", "长寿风险", "credit ratings published by governments")
+            if name in message.casefold()
+        ),
+        None,
     )
     assert result["total"] == (1 if topic else 2)
     assert result["files"][0]["source_url"] == URL + expected
     if topic:
         assert executor == method and args["query"].casefold() == topic
+        if method == "recent" and term:
+            assert args["query"] == term
+    elif executor == "recent":
+        assert "query" not in args
 
 
 @pytest.mark.parametrize("named_source", (False, True))
