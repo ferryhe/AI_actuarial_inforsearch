@@ -92,6 +92,30 @@ test("the weekly reader distinguishes an earlier discovery from a verified versi
   assert.ok(markup.includes("collection-b"));
 });
 
+test("the weekly reader shows IABA attribution and a historical first-seen confirmation", () => {
+  const original = "https://cdn.ymaws.com/www.blackactuaries.org/report.pdf";
+  const meeting = "https://www.blackactuaries.org/mpage/2022MeetingPresentations";
+  const saved = { ...snapshot, metadata: { collection_catalog_week_v1: { material_events: [
+    { url: original, event: "intake", run_id: "original-run", sources: [
+      { parent_url: original, parent_sha256: "a".repeat(64), attribution_url: meeting },
+    ], targets: { china: { status: "acknowledged", material_status: "pending",
+      confirmed_first_seen: { first_seen_local_date: "2026-12-03" } } } },
+  ] } } };
+  for (const [lang, attribution, historical] of [
+    ["en", "Association meeting source", "Previously confirmed first seen"],
+    ["zh", "协会会议来源", "此前已确认本站首见"],
+  ]) {
+    const translate = (key: string) => ({
+      "weekly.catalog_attribution": attribution,
+      "weekly.catalog_confirmed_first_seen": historical,
+    }[key] || key);
+    const markup = renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={saved} lang={lang} t={translate} />);
+    assert.ok(markup.includes(`href="${meeting}"`) && markup.includes(`>${attribution}</a>`));
+    assert.ok(markup.includes(`href="${original}"`) && markup.includes("a".repeat(64)));
+    assert.ok(markup.includes(`weekly.catalog_pending · ${historical} 2026-12-03`));
+  }
+});
+
 test("the weekly reader keeps material-ledger reconciliation separate from verified scopes", () => {
   const common = { site_id: "italy", date_local: "2026-12-04", status: "complete",
     catalog_rule_version: "current", changes: 0 };

@@ -2665,6 +2665,113 @@ def test_catalog_counts_exact_target_first_seen_independently_of_hub_events():
     assert not later["targets"]["overseas"]["material_ids"]
 
 
+def test_weekly_target_intake_preserves_first_confirmed_original_through_a_revision():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    url = ENTRY + "report.pdf"
+    first = "2026-12-03T14:00:00+00:00"
+    revised = "2026-12-08T14:00:00+00:00"
+
+    def ack(target, version, first_seen):
+        return {
+            "status": "acknowledged",
+            "receipt_id": f"{target}:{version}",
+            "material_status": "confirmed",
+            "first_seen": first_seen,
+            "first_seen_local_date": first_seen[:10],
+        }
+
+    def run(version, stamp, event, targets):
+        origin = {"run_id": f"run-{version}", "date_local": stamp[:10], "site_id": "italy"}
+        return {
+            **origin,
+            "observed_at": stamp,
+            "status": "complete",
+            "observation_only": False,
+            "changes": [],
+            "material_events": [
+                {
+                    "origin": {**origin, "observed_at": stamp},
+                    "event": event,
+                    "version_id": version,
+                    "material_id": version,
+                    "relationship_status": "standalone",
+                    "url": url,
+                    "raw_sha256": version * 64,
+                    "targets": targets,
+                }
+            ],
+        }
+
+    a = run("1", first, "intake", {"china": ack("china", "1", first)})
+    b = run(
+        "3",
+        revised,
+        "revision",
+        {"china": ack("china", "3", revised), "overseas": ack("overseas", "3", revised)},
+    )
+    [original] = a["material_events"]
+    [revision] = b["material_events"]
+    pending = {
+        "status": "acknowledged",
+        "material_status": "pending",
+        "receipt_id": "china:1",
+        "original_first_seen": first,
+        "readback_status": "retry",
+    }
+    b["material_events"].append(
+        {**original, "event": "reused", "origin_event": "intake", "targets": {"china": pending}}
+    )
+    receipts = {
+        (a["date_local"], "italy"): {"catalog_runs": [a]},
+        (b["date_local"], "italy"): {"catalog_runs": [b]},
+    }
+    both = flow._catalog_week(dt.date(2026, 12, 9), receipts)
+    assert both["new_material_ids"] == ["1"]
+    assert both["targets"]["china"]["material_ids"] == {
+        "1": {"timing": "other", "receipt_id": "china:1"}
+    }
+    assert both["targets"]["overseas"]["material_ids"] == {
+        "3": {"timing": "other", "receipt_id": "overseas:3"}
+    }
+    merged = next(row for row in both["material_events"] if row["version_id"] == "1")
+    assert merged["targets"]["china"]["material_status"] == "pending"
+    assert merged["targets"]["china"]["confirmed_first_seen"] == {
+        "first_seen": first,
+        "first_seen_local_date": first[:10],
+        "receipt_id": "china:1",
+    }
+    later = flow._catalog_week(dt.date(2026, 12, 13), receipts)
+    assert not later["targets"]["china"]["material_ids"]
+    assert set(later["targets"]["overseas"]["material_ids"]) == {"3"}
+    assert any(row["event"] == "revision" for row in later["material_events"])
+    assert flow._catalog_week(dt.date(2026, 12, 9), dict(reversed(receipts.items()))) == both
+
+    supplement = {
+        **revision,
+        "event": "supplement",
+        "version_id": "4",
+        "raw_sha256": "4" * 64,
+        "url": ENTRY + "introduction/",
+        "targets": {"china": ack("china", "4", revised)},
+    }
+    b["material_events"].append(supplement)
+    with_supplement = flow._catalog_week(dt.date(2026, 12, 13), receipts)
+    assert with_supplement["supplement_versions"] == ["4"]
+    assert not with_supplement["targets"]["china"]["material_ids"]
+
+    revision["targets"]["overseas"] = {"status": "acknowledged", "material_status": "pending"}
+    assert not flow._catalog_week(dt.date(2026, 12, 13), receipts)["targets"]["overseas"][
+        "material_ids"
+    ]
+    revision["targets"]["overseas"] = ack("overseas", "3", revised)
+    original["targets"]["overseas"] = {**pending, "receipt_id": "overseas:1"}
+    assert not flow._catalog_week(dt.date(2026, 12, 13), receipts)["targets"]["overseas"][
+        "material_ids"
+    ]
+
+
 def test_australian_report_requires_official_hero_link_pdf_and_matching_title():
     from ai_actuarial import local_collection_runtime as runtime
     from ai_actuarial import publication_dates, report_materials

@@ -1650,13 +1650,59 @@ def _catalog_week(
     def original_key(event, origin):
         return (origin["run_id"], event["url"], event.get("raw_sha256"))
 
+    def target_proof_key(event, origin):
+        return (*original_key(event, origin), event.get("version_id"), event.get("material_id"))
+
+    def target_confirmed(ack):
+        return ack.get("status") == "acknowledged" and ack.get("material_status") == "confirmed"
+
     def target_first_seen_in_period(targets):
         return any(
-            ack.get("status") == "acknowledged"
-            and ack.get("material_status") == "confirmed"
+            target_confirmed(ack)
             and in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
             for ack in targets.values()
         )
+
+    def target_time(ack, *, confirmed=True):
+        stamp = ack.get("first_seen" if confirmed else "original_first_seen")
+        if _aware_timestamp(stamp):
+            return datetime.fromisoformat(stamp)
+        if confirmed and ack.get("first_seen_local_date"):
+            return datetime.fromisoformat(ack["first_seen_local_date"] + "T00:00:00+00:00")
+        return None
+
+    target_history = {}
+    target_unconfirmed = {}
+
+    def historical_targets(event, origin):
+        key = target_proof_key(event, origin)
+        return {
+            name: proof
+            for name in event.get("targets", {})
+            if (proof := target_history.get((name, key)))
+        }
+
+    def remember_target_evidence(event, origin):
+        if not event.get("material_id") or event.get("relationship_status") == "pending":
+            return
+        key = target_proof_key(event, origin)
+        for name, ack in event.get("targets", {}).items():
+            proof_key = (name, key)
+            if target_confirmed(ack):
+                seen = target_time(ack)
+                prior = target_history.get(proof_key)
+                if seen and (
+                    prior is None
+                    or seen < prior[0]
+                    or (seen == prior[0] and _catalog_target_timing(ack) != "other")
+                ):
+                    target_history[proof_key] = (seen, event, ack)
+            elif ack.get("status") == "acknowledged" and (
+                seen := target_time(ack, confirmed=False)
+            ):
+                prior_seen = target_unconfirmed.get(proof_key)
+                if prior_seen is None or seen < prior_seen:
+                    target_unconfirmed[proof_key] = seen
 
     legacy_followups = {
         original_key(event, event["origin"])
@@ -1681,13 +1727,27 @@ def _catalog_week(
             else {}
         )
         targets = {**prior_targets, **event.get("targets", {})}
+        verified = {}
+        for name, (seen, _, historic_ack) in historical_targets(
+            {**event, "targets": targets}, origin
+        ).items():
+            ack = targets[name]
+            verified[name] = historic_ack
+            if not target_confirmed(ack) or target_time(ack) != seen:
+                targets[name] = {
+                    **ack,
+                    "confirmed_first_seen": {
+                        key: historic_ack.get(key)
+                        for key in ("first_seen", "first_seen_local_date", "receipt_id")
+                    },
+                }
         origin_in_period = in_period(origin["date_local"], observed)
         origin_event = event.get("origin_event") or event["event"]
         report_event = origin_event
         if not origin_in_period:
             if confirmed or (
                 event.get("relationship_status") != "pending"
-                and target_first_seen_in_period(targets)
+                and target_first_seen_in_period(verified)
             ):
                 report_event = "late_confirmation"
             elif (
@@ -1727,15 +1787,15 @@ def _catalog_week(
             default = {"run_id": run["run_id"], "date_local": date_text, "site_id": site_id}
             for event in run.get("material_events", []):
                 origin = event.get("origin") or default
+                remember_target_evidence(event, origin)
                 key = original_key(event, origin)
                 if run["run_id"] == origin["run_id"]:
                     if event.get("lane") in {"changed", "history"}:
                         original_lanes.setdefault(key, event["lane"])
                     if key in legacy_followups:
                         original_events[key] = event
-                if run_in_period or (
-                    event.get("relationship_status") != "pending"
-                    and target_first_seen_in_period(event.get("targets", {}))
+                if run_in_period or target_first_seen_in_period(
+                    {name: proof[2] for name, proof in historical_targets(event, origin).items()}
                 ):
                     record_event(event, origin, origin.get("observed_at") or run.get("observed_at"))
             if not run_in_period:
@@ -1812,6 +1872,7 @@ def _catalog_week(
         origin = event.get("origin")
         if not origin:
             continue
+        remember_target_evidence(event, origin)
         date_text, observed = origin["date_local"], origin["observed_at"]
         origin_in_period = in_period(date_text, observed)
         retried = followup_in_period(event["followup_at"])
@@ -1856,22 +1917,49 @@ def _catalog_week(
         if event["event"] == "intake" and event["origin_in_period"]
     }
     target_intake = {}
+    previous_by_url = {}
+    for (name, key), (seen, _, _) in target_history.items():
+        _, url, digest, version, material = key
+        if str(version).isdigit():
+            previous_by_url.setdefault((name, url), set()).add(
+                (digest, int(version), seen, material)
+            )
+    for (name, key), seen in target_unconfirmed.items():
+        _, url, digest, version, _ = key
+        if (name, key) not in target_history and str(version).isdigit():
+            previous_by_url.setdefault((name, url), set()).add((digest, int(version), seen, None))
+
     for target in ("china", "overseas"):
-        received = {}
-        for event in events:
-            ack = event.get("targets", {}).get(target) or {}
-            if (
-                ack.get("status") == "acknowledged"
-                and ack.get("material_status") == "confirmed"
-                and in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
-                and event.get("relationship_status") != "pending"
-                and event["material_id"] is not None
-            ):
-                key = event["material_id"]
-                timing = _catalog_target_timing(ack)
-                previous = received.get(key)
-                if previous is None or (previous["timing"] == "other" and timing != "other"):
-                    received[key] = {"timing": timing, "receipt_id": ack["receipt_id"]}
+        first_materials = {}
+        known_revisions = set()
+        for (name, _), (seen, event, ack) in target_history.items():
+            if name != target:
+                continue
+            kind = event.get("origin_event") or event["event"]
+            version = str(event.get("version_id"))
+            key = event["material_id"]
+            # A same-URL revision may have a new standalone material ID and inherit the URL date.
+            if kind == "revision" and version.isdigit():
+                predecessors = {
+                    material
+                    for digest, before, first, material in previous_by_url.get(
+                        (name, event["url"]), ()
+                    )
+                    if digest != event.get("raw_sha256") and before < int(version) and first <= seen
+                }
+                if predecessors and key not in predecessors:
+                    known_revisions.add(key)
+            timing = _catalog_target_timing(ack)
+            rank = (seen, kind == "revision", timing == "other")
+            previous = first_materials.get(key)
+            if previous is None or rank < previous[0]:
+                first_materials[key] = (rank, timing, ack)
+        received = {
+            key: {"timing": timing, "receipt_id": ack["receipt_id"]}
+            for key, (_, timing, ack) in first_materials.items()
+            if key not in known_revisions
+            and in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
+        }
         target_intake[target] = {
             "material_ids": received,
             "timing": dict(Counter(row["timing"] for row in received.values())),
@@ -3604,6 +3692,9 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                         if proof.get(field)
                     )
                     lines.append("    - " + " · ".join(details))
+                    if attribution := proof.get("attribution_url"):
+                        label = _text(language, "协会会议来源", "Association meeting source")
+                        lines.append(f"    - [{label}]({attribution})")
                 for target, ack in event.get("targets", {}).items():
                     if ack.get("status") == "unconfigured":
                         continue
@@ -3646,6 +3737,14 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                         state,
                         *filter(None, (*dates, timing, ready, retry, ack.get("receipt_id"))),
                     ]
+                    if past := (ack.get("confirmed_first_seen") or {}).get("first_seen_local_date"):
+                        details.append(
+                            _text(
+                                language,
+                                f"此前已确认本站首见 {past}",
+                                f"Previously confirmed first seen {past}",
+                            )
+                        )
                     target_label = _text(language, *sites.get(target, (target, target)))
                     lines.append(f"    - {target_label} · " + " · ".join(details))
     appendix = []

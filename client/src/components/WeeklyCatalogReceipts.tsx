@@ -27,6 +27,7 @@ interface CatalogOriginal {
   sources?: {
     parent_url?: string | null;
     parent_sha256?: string | null;
+    attribution_url?: string | null;
     scope_id?: string | null;
     run_id?: string | null;
     evidence_kind?: "prior_discovery";
@@ -38,6 +39,7 @@ interface CatalogOriginal {
     timing?: "new" | "backfill" | "other";
     verified_publication_date?: string;
     first_seen_local_date?: string;
+    confirmed_first_seen?: { first_seen_local_date?: string };
     ready_pending?: boolean;
     readback_status?: string;
   }>;
@@ -150,6 +152,9 @@ export function WeeklyCatalogReceipts({
                               {" · "}{sourceLink(source.parent_url)}
                               {source.run_id ? <>{" · "}<code>{source.run_id}</code></> : null}
                               {source.parent_sha256 ? <>{" · "}<code>{source.parent_sha256}</code></> : null}
+                              {source.attribution_url
+                                ? <>{" · "}{sourceLink(source.attribution_url, t("weekly.catalog_attribution"))}</>
+                                : null}
                             </li>
                           ))}
                           {Object.entries(entry.targets || {}).map(([site, target]) => {
@@ -161,6 +166,8 @@ export function WeeklyCatalogReceipts({
                                 {[t(`weekly.catalog_${site}`),
                                   t(`weekly.catalog_${target.status === "unconfigured" ? "unconfigured" : target.material_status === "confirmed" ? "confirmed" : "pending"}`),
                                   target.first_seen_local_date ? `${t("weekly.catalog_first_seen")} ${target.first_seen_local_date}` : null,
+                                  target.confirmed_first_seen?.first_seen_local_date
+                                    ? `${t("weekly.catalog_confirmed_first_seen")} ${target.confirmed_first_seen.first_seen_local_date}` : null,
                                   target.verified_publication_date ? `${t("weekly.catalog_published")} ${target.verified_publication_date}` : null,
                                   target.status === "acknowledged" ? t(`weekly.catalog_timing_${timing}`) : null,
                                   target.ready_pending === true ? t("weekly.catalog_ready_pending")
