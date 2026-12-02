@@ -14,6 +14,7 @@ class RecentArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     source: str | None = Field(default=None, max_length=128)
     window_days: Literal[7] | None = None
+    query: str | None = Field(default=None, min_length=1, max_length=4000)
 
 
 class CatalogArgs(BaseModel):

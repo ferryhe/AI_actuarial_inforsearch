@@ -512,6 +512,19 @@ it("renders catalog and body citations as internal links with versions and nonze
   expect(apiGet).not.toHaveBeenCalled();
 });
 
+it("shows the verified catalog date and leaves the pending date empty for public KB members", async () => {
+  const source = { source_type: "catalog", section_id: "", kb_id: "public", source_version: null, stale: false };
+  apiPost.mockResolvedValue({ ...reply("answer"), citations: [
+    { ...source, file_id: "verified", title: "Verified report", link: "/file-detail?url=verified", source_date: "2026-11-09" },
+    { ...source, file_id: "pending", title: "Pending report", link: "/file-detail?url=pending", source_date: null },
+  ] });
+  show(); question("Show the latest published reports.");
+  expect(await screen.findByRole("link", { name: /Verified report.*2026-11-09/ })).toHaveAttribute("href", "/file-detail?url=verified");
+  const pending = screen.getByRole("link", { name: /Pending report/ });
+  expect(pending).toHaveAttribute("href", "/file-detail?url=pending");
+  expect(pending).not.toHaveTextContent(/\d{4}-\d{2}-\d{2}/);
+});
+
 it("opens an allowed Weekly action without reloading the assistant", async () => {
   apiPost.mockResolvedValue({ ...reply("answer"), answer: "Open [Weekly](/weekly)." });
   show(false); question("How do weekly updates work?");

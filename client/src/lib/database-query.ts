@@ -1,6 +1,6 @@
 export const DATABASE_PAGE_SIZE = 20;
 
-export type SortField = "title" | "source_site" | "last_seen" | "first_seen" | "bytes";
+export type SortField = "title" | "source_site" | "last_seen" | "first_seen" | "bytes" | "publication_date" | "snapshot_order";
 export type SortDir = "asc" | "desc";
 type DatabaseView = "materials" | "files";
 
@@ -24,6 +24,8 @@ const VALID_SORT_FIELDS: readonly SortField[] = [
   "last_seen",
   "first_seen",
   "bytes",
+  "publication_date",
+  "snapshot_order",
 ];
 
 export function parseDatabaseQueryState(search: string): DatabaseQueryState {
@@ -32,20 +34,25 @@ export function parseDatabaseQueryState(search: string): DatabaseQueryState {
   const page = Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : 1;
   const rawOrderBy = params.get("order_by") || "";
   const rawOrderDir = params.get("order_dir") || "";
+  const snapshotId = params.get("snapshot_id") || "";
+  const intakeRange = params.has("first_seen_from") || params.has("first_seen_before");
+  const view = params.get("view") === "files" || snapshotId || intakeRange || params.get("include_deleted") === "true"
+    ? "files"
+    : "materials";
+  const defaultOrderBy = snapshotId ? "snapshot_order" : intakeRange ? "first_seen" : view === "materials" ? "publication_date" : "last_seen";
+  const orderBy = VALID_SORT_FIELDS.includes(rawOrderBy as SortField) && (rawOrderBy !== "snapshot_order" || snapshotId)
+    ? rawOrderBy as SortField
+    : defaultOrderBy;
   return {
     offset: (page - 1) * DATABASE_PAGE_SIZE,
-    view: params.get("view") === "files" || params.has("snapshot_id") || params.has("first_seen_from") || params.has("first_seen_before") || params.get("include_deleted") === "true"
-      ? "files"
-      : "materials",
+    view,
     query: params.get("query") || "",
     source: params.get("source") || "",
     category: params.get("category") || "",
     includeDeleted: params.get("include_deleted") === "true",
-    orderBy: VALID_SORT_FIELDS.includes(rawOrderBy as SortField)
-      ? rawOrderBy as SortField
-      : "last_seen",
-    orderDir: rawOrderDir === "asc" ? "asc" : "desc",
-    snapshotId: params.get("snapshot_id") || "",
+    orderBy,
+    orderDir: rawOrderDir === "asc" || (!rawOrderDir && orderBy === "snapshot_order") ? "asc" : "desc",
+    snapshotId,
     firstSeenFrom: params.get("first_seen_from") || "",
     firstSeenBefore: params.get("first_seen_before") || "",
   };

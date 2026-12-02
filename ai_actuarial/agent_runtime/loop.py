@@ -258,7 +258,7 @@ def _past_seven_days(message: str) -> re.Match[str] | None:
 
 
 _COLLECTION_WORDING = (
-    r"收进|首次收录|新收录|首次采集|首次收集"
+    r"收进|入库|首次收录|新收录|首次采集|首次收集"
     r"|\bfirst[- ](?:seen|collect(?:ed|ion)?|pick(?:ed)? up|ingest(?:ed)?)\b"
     r"|\bnewly (?:collected|ingested)\b"
     r"|\badded (?:to|into) (?:this site's collection|(?:this|the|our|your) collection)\b"
@@ -268,8 +268,46 @@ _COLLECTION_WORDING = (
 def _explicit_first_collection(message: str) -> bool:
     return bool(
         re.search(_COLLECTION_WORDING, message, re.IGNORECASE)
+        or re.search(
+            r"最近收录|\b(?:recently collected|recently added|latest added|new files were added)\b"
+            r"|\b(?:collect(?:ed)?|add(?:ed)?|ingest(?:ed)?)\s+(?:most\s+)?recently\b",
+            message,
+            re.IGNORECASE,
+        )
         or ("收录" in message and not re.search(r"发布|发表|出版", message))
     )
+
+
+def _latest_publications(message: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:最近|最新).{0,12}(?:发表|发布|出版|资料|报告|文件)"
+            r"|\b(?:recently|latest|newest)\s+(?:published|released)\b"
+            r"|\b(?:publish(?:ed)?|release(?:d)?)\s+(?:most\s+)?recently\b"
+            r"|\b(?:most\s+recent|recent|latest|newest)\s+(?:\S+\s+){0,2}"
+            r"(?:material|report|file|document|publication)s?\b",
+            message,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _date_order_request(message: str) -> str:
+    display = re.search(
+        r"(?:(?:\b(?:and|also)\s+|[.!?]\s+)(?:please\s+)?"
+        r"(?:include|show|mention|note|provide|give)\s+|\b(?:along\s+)?with\s+)"
+        r"(?=[^.!?;]*\b(?:dates?|times?|timestamps?|when)\b)"
+        r"|\band\s+when\b"
+        r"|(?:(?:并|同时|也)(?:请)?(?:注明|标注|说明|显示|给出|提供|列出)|附上|附带)"
+        r"(?=[^。！？；]*(?:日期|时间))",
+        message,
+        re.IGNORECASE,
+    )
+    if display:
+        primary = message[: display.start()]
+        if _latest_publications(primary) or _explicit_first_collection(primary):
+            return primary
+    return message
 
 
 def _window_date_field(clause: str) -> str | None:
@@ -332,15 +370,15 @@ def _window_date_field(clause: str) -> str | None:
 
 
 def _catalog_topic(
-    query: str, source: str, options: list[dict], *, require_source: bool = False
+    query: str, source: str | None, options: list[dict], *, require_source: bool = False
 ) -> str | None:
     remainder = query.strip().casefold()
     named = False
     topic = query
-    resource = r"(?:research\s+reports?|reports?|files?|materials?|documents?)"
+    resource = r"(?:research\s+reports?|reports?|files?|materials?|documents?|publications?)"
     from_source = r"\bfrom\s+(?:the\s+)?"
     for option in options:
-        if option.get("source_key") != source:
+        if not source or option.get("source_key") != source:
             continue
         for name in (source, *(option.get("aliases") or ())):
             if isinstance(name, str) and name.strip():
@@ -368,13 +406,52 @@ def _catalog_topic(
     if require_source and not named:
         return None
     if not re.sub(
-        rf"^\s*the\s+|\b(?:latest|newest|recent|most|recently|newly|collected|added|ingested|research|{resource}|studies|study)\b"
-        r"|最新|最近|收录|(?:的\s*)?(?:资料|材料|报告|文件|文档)|研究|\W",
+        rf"^\s*the\s+|\b(?:latest|newest|recent|most|recently|newly|collected|added|ingested|published|released|research|{resource}|studies|study)\b"
+        r"|最新|最近|收录|发布|发表|出版|(?:的\s*)?(?:资料|材料|报告|文件|文档)|研究|\W",
         "",
         remainder,
     ):
         return ""
     return topic
+
+
+def _recent_topic_request(message: str, source: str | None, options: list[dict]) -> str:
+    match = re.search(
+        r"\b(?:reports?|materials?|files?|documents?|publications?)\s+"
+        r"(?:on|about|regarding|related to)\s+(?P<en>[^;!?。！？；\n]+)"
+        r"|(?:关于|有关)\s*(?P<zh>[^,，。！？；\n]+?)\s*(?:的\s*)?(?:研究报告|报告|资料|文件|文档)",
+        message,
+        re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    topic = match["en"] or match["zh"]
+    if period := _past_seven_days(topic):
+        topic = re.sub(
+            r"\s+(?:(?:(?:was|were)\s+)?(?:published|released|"
+            r"(?:(?:first|newly)\s+)?(?:collected|added|ingested))\s+)?"
+            r"(?:in|over|during|within)\s+(?:the\s+)?$",
+            "",
+            topic[: period.start()],
+            flags=re.IGNORECASE,
+        )
+    if match["en"] and (
+        suffix := re.search(
+            r"\s+(?:did\s+.+?\s+(?:publish|release)\s+(?:most\s+)?recently"
+            r"|(?:(?:was|were)\s+)?(?:published|released)\s+"
+            r"(?:(?:most\s+)?recently|(?:(?:most\s+)?recently\s+)?by\s+(?P<publisher>.+?)))"
+            r"\s*[,.]?$",
+            topic,
+            re.IGNORECASE,
+        )
+    ):
+        publisher = suffix["publisher"]
+        if (
+            publisher is None
+            or _catalog_topic(publisher, source, options, require_source=True) == ""
+        ):
+            topic = topic[: suffix.start()]
+    return topic.strip(" \t,.!?，。！？")
 
 
 def _exact_quote_source_date_only(message: str) -> bool:
@@ -609,12 +686,15 @@ def run(
         (clause for clause in re.split(r"[.!?。！？;；\n]", message) if _past_seven_days(clause)),
         "",
     )
-    date_query = window_clause or message
+    date_query = window_clause or _date_order_request(message)
     date_field = _window_date_field(window_clause)
     collection_window = date_field == "first_seen"
     publication_window = date_field == "published_time"
     first_collection = collection_window or (
-        not window_clause and _explicit_first_collection(message)
+        not window_clause and _explicit_first_collection(date_query)
+    )
+    latest_publications = (
+        not window_clause and not first_collection and _latest_publications(date_query)
     )
     skills = registry.descriptions(context.scopes)
     body_topic_tool = next(
@@ -715,6 +795,9 @@ def run(
         prompt_data["instruction"] += (
             " For first-collected files, use resources_updates.recent with the source if named "
             "and window_days=7 for an explicit rolling seven-day first-collection window. "
+            " For the latest materials or recently published materials, use resources_updates.recent "
+            "to select verified original publication date order. For either kind of date request, set "
+            "query to the topic alone if named, with the organization in source if named. "
             "Do not use a document finder to determine first_seen order. "
         )
     if selected_target is not None:
@@ -1455,9 +1538,9 @@ def run(
                 qualified = f"{action['skill_id']}.{action['tool_id']}"
                 if qualified in described_tools:
                     action["tool_id"] = qualified
-            dated_catalog = (
-                collection_window and action["tool_id"] == "resources_updates.catalog_search"
-            )
+            dated_catalog = (collection_window or latest_publications) and action[
+                "tool_id"
+            ] == "resources_updates.catalog_search"
             if (
                 "resources_updates.recent" in described_tools
                 and (
@@ -1491,7 +1574,10 @@ def run(
                 if (
                     source
                     and _catalog_topic(
-                        action["args"]["query"], source, options, require_source=dated_catalog
+                        action["args"]["query"],
+                        source,
+                        options,
+                        require_source=dated_catalog and collection_window,
                     )
                     == ""
                 ):
@@ -1524,15 +1610,29 @@ def run(
                 "resources_updates.recent",
                 "resources_updates.catalog_search",
             }:
+                recent_tool = tool.tool_id == "resources_updates.recent"
+                recent_query = args.pop("query", None) if recent_tool else None
                 if collection_window:
                     args["window_days"] = 7
-                elif tool.tool_id == "resources_updates.recent" and (
-                    not window_clause or publication_window
-                ):
+                elif recent_tool and (not window_clause or publication_window):
                     args["window_days"] = None
                 if publication_window:
                     args["publication_window_days"] = 7
-                if first_collection or publication_window:
+                if latest_publications or (
+                    recent_tool and not window_clause and not first_collection
+                ):
+                    args["order_by_publication"] = True
+                if first_collection and tool.tool_id == "resources_updates.catalog_search":
+                    args["order_by_first_seen"] = True
+                recent_publication = recent_tool and (
+                    publication_window or args.get("order_by_publication")
+                )
+                if (
+                    first_collection
+                    or publication_window
+                    or latest_publications
+                    or (recent_publication and recent_query)
+                ):
                     try:
                         options = source_options() if source_options else []
                         source, excluded_sources = _source_scope(message, options)
@@ -1543,14 +1643,24 @@ def run(
                         args["exclude_sources"] = excluded_sources
                     if source:
                         args["source"] = source
-                        if (
-                            collection_window or publication_window
-                        ) and tool.tool_id == "resources_updates.catalog_search":
+                    if tool.tool_id == "resources_updates.catalog_search" and (
+                        latest_publications or (source and (first_collection or publication_window))
+                    ):
+                        topic = _catalog_topic(
+                            args["query"], source, options, require_source=not latest_publications
+                        )
+                        if topic is not None:
+                            args["query"] = topic
+                    elif recent_tool and (first_collection or recent_publication):
+                        topic = _catalog_topic((recent_query or "").strip(), source, options)
+                        if not topic:
                             topic = _catalog_topic(
-                                args["query"], source, options, require_source=True
+                                _recent_topic_request(date_query, source, options),
+                                source,
+                                options,
                             )
-                            if topic is not None:
-                                args["query"] = topic
+                        if topic:
+                            args["query"] = topic
             if prior_partial is not None:
                 if (
                     repair_steps_left == 0

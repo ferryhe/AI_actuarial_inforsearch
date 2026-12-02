@@ -469,11 +469,8 @@ class AssistantFeature:
                                         else "/file-detail?" + urlencode({"url": url})
                                     ),
                                     source_date=(
-                                        document.publication_date
-                                        if document
-                                        else str(
-                                            item.get("publication_date")
-                                            or item.get("published_time")
+                                        str(
+                                            item.get("publication_date", item.get("published_time"))
                                             or ""
                                         )
                                         or None

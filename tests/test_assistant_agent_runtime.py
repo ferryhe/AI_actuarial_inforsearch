@@ -29,6 +29,9 @@ from ai_actuarial.features.assistant import AssistantFeature
 from ai_actuarial.features.assistant import feature as host
 from ai_actuarial.skills.test_lookup import executors
 from ai_actuarial.skills.test_lookup.manifest import ARGUMENT_MODELS, MANIFEST
+from tests.test_publication_dates import URL as PUBLICATION_URL
+from tests.test_publication_dates import V1_SEEN, V2_SEEN, _write_original
+from tests.test_publication_dates import site_with_dates as site_with_dates
 
 
 def action(**values):
@@ -3802,6 +3805,7 @@ def test_latest_source_uses_recent_catalog_from_finder_or_catalog_search(
                 "source_name_en": source,
                 "first_seen": "2026-11-05",
                 "last_seen": "2026-11-05",
+                "publication_date": "2026-11-05",
             },
             *[
                 {
@@ -3810,6 +3814,7 @@ def test_latest_source_uses_recent_catalog_from_finder_or_catalog_search(
                     "source_name_en": source,
                     "first_seen": f"2026-10-0{day}",
                     "last_seen": f"2026-11-0{day + 5}",
+                    "publication_date": f"2026-09-0{day}",
                 }
                 for day in range(1, 4)
             ],
@@ -3881,11 +3886,22 @@ def test_latest_source_uses_recent_catalog_from_finder_or_catalog_search(
         locale="zh",
         model=model,
     )
-    assert calls[0] == ("recent", {"source": source.lower(), "window_days": None})
+    publication = "最新的" in question
+    assert calls[0] == (
+        "recent",
+        {
+            "source": source.lower(),
+            "window_days": None,
+            **({"order_by_publication": True} if publication else {}),
+        },
+    )
     assert calls[1][0] == "catalog"
     assert calls[1][1]["source"] == source.lower()
     assert "first_seen_from" not in calls[1][1] and "first_seen_before" not in calls[1][1]
-    assert (calls[1][1]["order_by"], calls[1][1]["order_dir"]) == ("first_seen", "desc")
+    assert (calls[1][1]["order_by"], calls[1][1]["order_dir"]) == (
+        "publication_date" if publication else "first_seen",
+        "desc",
+    )
     assert outcome.runtime.availability == "available"
     assert f"— {source}" in outcome.response.answer
     assert "2026-11-05" in outcome.response.answer
@@ -3933,7 +3949,18 @@ def test_catalog_search_keeps_keyword_route_without_one_latest_collected_source(
             {"source_key": source, "aliases": [source]} for source in ("SOA", "CAS")
         ],
     )
-    assert used == [("resources_updates.catalog_search", {"query": "SOA"})]
+    if "最新发布" in message:
+        assert used == [
+            (
+                "resources_updates.recent",
+                {"source": "SOA", "window_days": None, "order_by_publication": True},
+            )
+        ]
+    else:
+        expected = {"query": "SOA"}
+        if "最新收录" in message:
+            expected["order_by_first_seen"] = True
+        assert used == [("resources_updates.catalog_search", expected)]
     assert outcome.kind == "finish"
 
 
@@ -4215,7 +4242,7 @@ def test_recent_first_collection_uses_the_requested_seven_day_window(
                 target="test",
                 apply=True,
             )
-        for url, source, title, first_seen in files:
+        for version, (url, source, title, first_seen) in enumerate(files, 1):
             published_time = "2026-10-01" if collection_dates else lower
             if split_dates:
                 if url == old_url:
@@ -4232,9 +4259,10 @@ def test_recent_first_collection_uses_the_requested_seven_day_window(
             elif case == "added_publication_display":
                 published_time = "2026-11-09" if url == old_url else "2026-10-01"
             filename = url.rsplit("/", 1)[-1]
+            checksum = hashlib.sha256(url.encode()).hexdigest()
             storage.insert_file(
                 url=url,
-                sha256=filename,
+                sha256=checksum,
                 title=title,
                 source_site=source,
                 source_page_url=f"https://{source}/",
@@ -4245,8 +4273,41 @@ def test_recent_first_collection_uses_the_requested_seven_day_window(
             )
             storage._conn.execute(
                 "UPDATE files SET first_seen = ?, last_seen = ?, published_time = ? WHERE url = ?",
-                (first_seen, upper, published_time, url),
+                (first_seen, upper, published_time or "2026-11-10", url),
             )
+            if published_time:
+                day = (
+                    {
+                        old_url: "2026-11-04",
+                        upper_url: "2026-11-11",
+                    }.get(url, published_time[:10])
+                    if publication_case
+                    else published_time[:10]
+                )
+                event = {
+                    "title": title,
+                    "source_version": {"url": url, "sha256": checksum, "version_id": version},
+                    "extraction": {
+                        "kind": "pdf",
+                        "language": "en",
+                        "reason": None,
+                        "evidence": [
+                            {
+                                "value": day,
+                                "precision": "day",
+                                "semantic": "publication",
+                                "scope": "original",
+                                "excerpt": f"Published: {day}",
+                                "location": "page 1",
+                            },
+                        ],
+                    },
+                }
+                storage._conn.execute(
+                    "INSERT INTO original_date_events (revision, version_id, url, sha256, payload, verification) "
+                    "VALUES (?, ?, ?, ?, CAST(? AS jsonb), 'verified')",
+                    (version, version, url, checksum, json.dumps(event)),
+                )
         storage._conn.commit()
     finally:
         storage.close()
@@ -4346,12 +4407,13 @@ def test_recent_first_collection_uses_the_requested_seven_day_window(
             longevity_url,
             old_url,
         ]
-        assert observation["published_time_from"] == lower
-        assert observation["published_time_before"] == upper
+        assert observation["published_time_from"] == "2026-11-04"
+        assert observation["published_time_before"] == "2026-11-11"
         assert "2026-10-31T12:00:00+00:00" in outcome.response.answer
         if question["language"] == "zh" and tool == "recent":
             assert "这段时间发布资料的来源机构" in outcome.response.answer
         assert old_url in outcome.response.answer
+        assert unknown_publication_url not in outcome.response.answer
         return
     expected_files = [] if named_source else list(reversed(soa_samples))
     if case in collection_variants:
@@ -4428,7 +4490,8 @@ def test_recent_first_collection_uses_the_requested_seven_day_window(
     )
 
 
-def test_latest_source_topic_keeps_catalog_search_query(host_fixture):
+@pytest.mark.parametrize("recent", [True, False])
+def test_source_topic_keeps_catalog_search_and_uses_the_requested_order(host_fixture, recent):
     from ai_actuarial.skills.resources_updates import executors as resource_executors
 
     state = host_fixture
@@ -4437,6 +4500,7 @@ def test_latest_source_topic_keeps_catalog_search_query(host_fixture):
     )
     state.monkeypatch.setattr(host.deps, "get_auth_context", lambda request: auth)
     calls = []
+    target_title = "Climate risk study" if recent else "SOA climate risk study"
 
     def query_files_with_catalog(**kwargs):
         calls.append(kwargs)
@@ -4452,12 +4516,12 @@ def test_latest_source_topic_keeps_catalog_search_query(host_fixture):
                     "SOA pension funding",
                     "SOA mortality data",
                     "SOA asset modelling",
-                    "SOA climate risk study",
+                    target_title,
                 ]
             )
         ]
-        if kwargs.get("query"):
-            rows = [row for row in rows if "climate risk" in row["title"].lower()]
+        if query := kwargs.get("query"):
+            rows = [row for row in rows if query.casefold() in row["title"].casefold()]
         return rows[: kwargs.get("limit", 3)], len(rows)
 
     class Facade:
@@ -4487,12 +4551,18 @@ def test_latest_source_topic_keeps_catalog_search_query(host_fixture):
     outcome = state.feature.query(
         request=state.request,
         auth=auth,
-        message="请搜索 SOA 最近关于气候风险的研究报告。",
+        message=(
+            "请搜索 SOA 最近关于气候风险的研究报告。"
+            if recent
+            else "请搜索 SOA 关于气候风险的研究报告。"
+        ),
         locale="zh",
         model=model,
     )
-    assert calls[0]["query"] == "SOA climate risk"
-    assert "SOA climate risk study" in outcome.response.answer
+    assert calls[0]["query"] == ("climate risk" if recent else "SOA climate risk")
+    assert calls[0]["source"] == ("soa" if recent else "")
+    assert calls[0]["order_by"] == ("publication_date" if recent else None)
+    assert target_title in outcome.response.answer
     assert "SOA pension funding" not in outcome.response.answer
     assert outcome.response.citations[0].file_id == "https://example.test/soa-3.pdf"
 
@@ -5555,6 +5625,120 @@ def test_resource_facts_are_grounded_despite_contradictory_model_claim(host_fixt
     if tool_id != "resources_updates.sources":
         assert "2026-10-01" in outcome.response.answer
         assert "revision history is not recorded" in outcome.response.answer
+
+
+@pytest.mark.parametrize(
+    "tool_id", ["resources_updates.recent", "resources_updates.catalog_search"]
+)
+@pytest.mark.parametrize(
+    "locale, message, first",
+    (
+        ("zh", "请列出最近发表的报告，并注明每份报告的首次入库时间。", "new"),
+        ("en", "Show the latest published reports and include their first collection date.", "new"),
+        ("en", "What was published most recently, and when was it first collected?", "new"),
+        ("en", "Show the latest reports with their first collection dates.", "new"),
+        ("zh", "请列出最近入库的报告，并注明每份报告的原始发布日期。", "old"),
+        (
+            "en",
+            "Show the most recently collected reports and include their publication date.",
+            "old",
+        ),
+    ),
+)
+def test_resource_order_and_cards_share_verified_dates_even_when_both_dates_are_requested(
+    site_with_dates, host_fixture, tool_id, locale, message, first
+):
+    from urllib.parse import parse_qs, urlsplit
+
+    from ai_actuarial.assistant.document_research import DocumentResearch, SelectedTarget
+    from ai_actuarial.storage import Storage
+
+    storage, db, capture, sync = site_with_dates
+    urls = {name: PUBLICATION_URL + name for name in ("old", "new", "unknown")}
+    dates = {"old": "2024-11-21", "new": "2026-11-09", "unknown": None}
+    legacy = {"new": "2026-10-17", "unknown": "2026-11-27"}
+    for name, url in urls.items():
+        raw, receipt = capture(url, dates[name] or "Unknown")
+        _write_original(
+            storage, url, raw, receipt, V2_SEEN if name == "old" else V1_SEEN, date=legacy.get(name)
+        )
+    sync()
+    storage._conn.execute(
+        "INSERT INTO rag_knowledge_bases (kb_id, name, embedding_model, chunk_size, chunk_overlap, "
+        "index_type, created_at, updated_at) VALUES ('public', 'Public', 'fixture', 100, 10, 'flat', ?, ?)",
+        (V1_SEEN, V1_SEEN),
+    )
+    for name in legacy:
+        storage._conn.execute(
+            "INSERT INTO rag_kb_files (kb_id, file_url, added_at) VALUES ('public', ?, ?)",
+            (urls[name], V1_SEEN),
+        )
+
+    state = host_fixture
+    state.request.app.state.assistant_public_kb_ids = ["public"]
+    state.monkeypatch.setattr(host.chat, "Storage", lambda _db: Storage(db))
+    auth = AuthContext(
+        {"subject": "reader"}, frozenset({"chat.query", "catalog.read", "files.read"})
+    )
+    state.monkeypatch.setattr(host.deps, "get_auth_context", lambda _: auth)
+    prompts = []
+
+    def model(prompt, _remaining):
+        prompts.append(json.loads(prompt))
+        if len(prompts) == 1:
+            return action(
+                action="call",
+                skill_id="resources_updates",
+                tool_id=tool_id,
+                args=(
+                    {"query": "Artificial Intelligence"}
+                    if tool_id.endswith("catalog_search")
+                    else {}
+                ),
+            )
+        return action(
+            action="finish",
+            answer="Report dates",
+            evidence_ids=prompts[-1]["observations"][0]["evidence_ids"],
+        )
+
+    outcome = state.feature.query(
+        request=state.request, auth=auth, message=message, locale=locale, model=model
+    )
+    assert outcome.runtime.kind == "finish"
+    answer = outcome.response.answer
+    expected_heading = (
+        (
+            "按已核实的原始发布日期"
+            if locale == "zh"
+            else "ordered by verified original publication date"
+        )
+        if first == "new"
+        else ("按系统首次收录时间" if locale == "zh" else "by system first collection date")
+    )
+    assert expected_heading in answer
+    assert all(value in answer for value in (V1_SEEN, V2_SEEN, dates["new"], dates["old"]))
+    publication_label = "原始发布日期" if locale == "zh" else "Original publication date"
+    assert all(f"{publication_label}: {value}" not in answer for value in legacy.values())
+    rows = prompts[-1]["observations"][0]["data"]["files"]
+    assert rows[0]["source_url"] == urls[first]
+
+    cards = outcome.response.citations
+    assert [item.file_id for item in cards] == [row["source_url"] for row in rows]
+    assert {item.file_id: item.source_date for item in cards} == {
+        urls[name]: day for name, day in dates.items()
+    }
+    for item in cards:
+        assert item.source_type == "catalog"
+        assert item.kb_id == (None if item.file_id == urls["old"] else "public")
+        assert parse_qs(urlsplit(item.link).query)["url"] == [item.file_id]
+
+    kb = DocumentResearch(storage, authorized_kbs=lambda: ["public"])
+    for name, stored in legacy.items():
+        assert (
+            kb._document(SelectedTarget(kb_id="public", file_id=urls[name])).publication_date
+            == stored
+        )
 
 
 @pytest.mark.parametrize(

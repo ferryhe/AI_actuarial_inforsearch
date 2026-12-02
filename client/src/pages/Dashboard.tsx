@@ -210,7 +210,7 @@ export default function Dashboard() {
   }, []);
 
   const statCards = useMemo(() => [
-    { icon: FileText, label: t("dashboard.materials"), value: stats?.total_files ?? "-", color: "bg-blue-500/10 text-blue-600 dark:text-blue-400", href: "/database" },
+    { icon: FileText, label: t("dashboard.original_files"), value: stats?.total_files ?? "-", color: "bg-blue-500/10 text-blue-600 dark:text-blue-400", href: "/database?view=files" },
     { icon: Building2, label: t("dashboard.sources"), value: stats?.total_sources ?? "-", color: "bg-violet-500/10 text-violet-600 dark:text-violet-400", href: "/source-portals" },
     { icon: Tags, label: t("dashboard.categories"), value: loading ? "-" : categories.length, color: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400", href: "/categories" },
     { icon: CalendarPlus, label: t("dashboard.this_week_count"), value: loading ? "-" : (weekly?.publicationCount ?? "-"), color: "bg-amber-500/10 text-amber-600 dark:text-amber-400", href: "/weekly" },
@@ -218,6 +218,7 @@ export default function Dashboard() {
 
   const quickActions = [
     { icon: Search, title: t("dashboard.browse_materials"), desc: t("dashboard.browse_materials_desc"), href: "/database", color: "bg-blue-500/10 text-blue-600 dark:text-blue-400" },
+    { icon: CalendarPlus, title: t("dashboard.recent_intake"), desc: t("dashboard.recent_intake_desc"), href: "/database?order_by=first_seen&order_dir=desc", color: "bg-amber-500/10 text-amber-600 dark:text-amber-400" },
     { icon: MessageSquare, title: t("dashboard.ask_agent"), desc: t("dashboard.ask_agent_desc"), href: "/chat", color: "bg-cyan-500/10 text-cyan-600 dark:text-cyan-400" },
   ];
 
@@ -246,7 +247,7 @@ export default function Dashboard() {
 
       <div>
         <h2 className="text-lg font-semibold mb-3">{t("dashboard.start_here")}</h2>
-        <div className="grid sm:grid-cols-2 gap-3 sm:gap-4">
+        <div className="grid md:grid-cols-3 gap-3 sm:gap-4">
           {quickActions.map((action, i) => (
             <QuickAction key={`${action.href}-${action.title}`} {...action} index={i} />
           ))}

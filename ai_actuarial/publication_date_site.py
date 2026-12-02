@@ -497,8 +497,8 @@ def version_date_decision(
     return date_decision(facts, extraction["reason"])
 
 
-def _introduction_body_date(storage, entry, material_id):
-    page_id, page_url, page_sha = _identity(entry["source_version"])
+def _introduction_body_date(storage, page, material_id, *, page_title, page_language):
+    page_id, page_url, page_sha = page
     bodies = storage._conn.execute(
         "SELECT m.version_id, m.url, m.sha256, v.version_id, rb.status "
         "FROM report_material_members m "
@@ -522,19 +522,21 @@ def _introduction_body_date(storage, entry, material_id):
         or not body["extraction"]["language"]
     ):
         return None
-    links = [
-        link
-        for (link,) in storage._conn.execute(
-            "SELECT payload FROM report_attachment_evidence WHERE page_version_id = ? "
-            "AND payload->>'status' = 'confirmed' AND payload->>'role' = 'primary' "
-            "AND payload->>'page_url' = ? AND payload->>'page_sha256' = ?",
-            (page_id, page_url, page_sha),
-        ).fetchall()
-    ]
-    if {link["target_version_id"] for link in links} != {version} or not any(
-        confirmed_report_attachment(link, body)
-        and link["page_language"] == entry["extraction"]["language"]
-        for link in links
+    links = storage._conn.execute(
+        "SELECT target_version_id, payload FROM report_attachment_evidence WHERE page_version_id = ? "
+        "AND payload->>'status' = 'confirmed' AND payload->>'role' = 'primary' "
+        "AND payload->>'page_url' = ? AND payload->>'page_sha256' = ?",
+        (page_id, page_url, page_sha),
+    ).fetchall()
+    if (
+        {target for target, _ in links} != {version}
+        or {link.get("target_version_id") for _, link in links} != {version}
+        or not any(
+            confirmed_report_attachment(link, body)
+            and _title(link.get("page_title") or "") == _title(page_title or "")
+            and (page_language is None or link["page_language"] == page_language)
+            for _, link in links
+        )
     ):
         return None
     local = storage.get_file_with_catalog(url)
@@ -547,29 +549,50 @@ def site_file_date_projection(storage, local, *, material=False):
     if not local.get("local_path") or local.get("deleted_at"):
         return None
     event, status = _latest(storage, url=local["url"], sha256=local["sha256"])
+    if material:
+        introductions = storage._conn.execute(
+            "SELECT m.version_id, m.material_id, v.version_id = m.version_id AND rb.status = 'bound' "
+            "FROM report_material_members m "
+            "LEFT JOIN report_material_versions v USING (version_id, url, sha256) "
+            "LEFT JOIN report_material_binding_evidence rb USING (version_id, url, sha256) "
+            "WHERE (m.url, m.sha256) = (?, ?) AND m.role = 'introduction' LIMIT 2",
+            (local["url"], local["sha256"]),
+        ).fetchall()
+        if introductions:
+            dates = None
+            if len(introductions) == 1:
+                version, material_id, bound = introductions[0]
+                page = (version, local["url"], local["sha256"])
+                language = None
+                if event:
+                    extraction = event["extraction"]
+                    language = extraction["language"]
+                    page_proven = (
+                        status == "verified"
+                        and _identity(event["source_version"]) == page
+                        and extraction["kind"] == "html"
+                        and bool(language)
+                        and extraction["reason"]
+                        not in {"original_title_ambiguous", "original_page_identity_conflict"}
+                        and _title(local.get("title") or "") == _title(event["title"])
+                    )
+                else:
+                    page_proven = not _binding_conflict(storage, *page)
+                if bound and page_proven:
+                    dates = _introduction_body_date(
+                        storage,
+                        page,
+                        material_id,
+                        page_title=local.get("title"),
+                        page_language=language,
+                    )
+            return dates or date_decision([], "material_body_date_unconfirmed")
     if not event:
         if not storage._conn.execute(
             "SELECT 1 FROM original_date_events WHERE url = ? LIMIT 1", (local["url"],)
         ).fetchone():
             return None
         return date_decision([], "local_exact_version_unconfirmed")
-    if material:
-        group = storage._conn.execute(
-            "SELECT material_id, role FROM report_material_members "
-            "WHERE (version_id, url, sha256) = (?, ?, ?)",
-            _identity(event["source_version"]),
-        ).fetchone()
-        if group and group[1] == "introduction":
-            dates = None
-            if (
-                status == "verified"
-                and event["extraction"]["kind"] == "html"
-                and event["extraction"]["reason"]
-                not in {"original_title_ambiguous", "original_page_identity_conflict"}
-                and _title(local.get("title") or "") == _title(event["title"])
-            ):
-                dates = _introduction_body_date(storage, event, group[0])
-            return dates or date_decision([], "material_body_date_unconfirmed")
     if "markdown_content" not in local:
         local = storage.get_file_with_catalog(local["url"])
     return version_date_decision(storage, event, status, local=local, material=material)

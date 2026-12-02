@@ -60,6 +60,7 @@ interface FileItem {
   first_seen: string;
   material_key?: string;
   material_first_seen?: string | null;
+  publication_date?: string | null;
   last_seen: string;
   category: string | null;
   keywords: unknown;
@@ -97,7 +98,6 @@ const fadeUp = {
 };
 
 function formatDate(dateStr: string, lang: string): string {
-  if (!dateStr) return "-";
   const d = new Date(dateStr);
   if (Number.isNaN(d.getTime())) return dateStr;
   return new Intl.DateTimeFormat(lang === "zh" ? "zh-CN" : "en-US", {
@@ -105,6 +105,16 @@ function formatDate(dateStr: string, lang: string): string {
     day: "numeric",
     year: "numeric",
   }).format(d);
+}
+
+function formatPublicationDate(value: string, lang: string): string {
+  const isoDate = value.length === 4 ? value + "-01-01" : value.length === 7 ? value + "-01" : value;
+  return new Intl.DateTimeFormat(lang === "zh" ? "zh-CN" : "en-US", {
+    year: "numeric",
+    month: value.length >= 7 ? "short" : undefined,
+    day: value.length === 10 ? "numeric" : undefined,
+    timeZone: "UTC",
+  }).format(new Date(isoDate + "T00:00:00Z"));
 }
 
 interface CachedFilesEntry {
@@ -635,6 +645,10 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
   const activeFilterCount = [source, category, canDeleteFiles && includeDeleted ? "y" : ""].filter(Boolean).length;
   const selectableVisibleUrls = canDeleteFiles ? files.filter((file) => !file.deleted_at).map((file) => file.url) : [];
   const allVisibleSelected = selectableVisibleUrls.length > 0 && selectableVisibleUrls.every((url) => selectedUrls.includes(url));
+  const dateField = orderBy === "first_seen" || orderBy === "last_seen" || orderBy === "publication_date"
+    ? orderBy
+    : view === "materials" ? "publication_date" : "first_seen";
+  const dateLabel = t(dateField === "publication_date" ? "db.publication_date" : dateField === "last_seen" ? "db.last_seen" : "db.first_seen");
 
   return (
     <div className="space-y-6">
@@ -654,6 +668,8 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
                 setSelectedUrls([]);
                 setIncludeDeleted(false);
                 setOffset(0);
+                if (view === "materials" && orderBy === "publication_date") setOrderBy("last_seen");
+                if (view === "files" && orderBy === "last_seen") setOrderBy("publication_date");
                 setView(view === "materials" ? "files" : "materials");
               }}
               className="min-h-[48px] rounded-lg border border-border bg-card px-3 py-2 text-xs font-medium hover:bg-muted"
@@ -700,13 +716,13 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
         </div>
       </motion.div>
 
-      {initialState.snapshotId && initialState.firstSeenFrom && initialState.firstSeenBefore && (
+      {initialState.firstSeenFrom && initialState.firstSeenBefore && (
         <div
           className="rounded-xl border border-primary/20 bg-primary/5 px-4 py-3 text-sm break-words [overflow-wrap:anywhere]"
-          data-testid="weekly-period-context"
+          data-testid={initialState.snapshotId ? "weekly-period-context" : "intake-period-context"}
           title={formatWeeklyPeriodUtcTitle(initialState.firstSeenFrom, initialState.firstSeenBefore)}
         >
-          {t("db.weekly_period_context")
+          {t(initialState.snapshotId ? "db.weekly_period_context" : "db.intake_period_context")
             .replace("{snapshot}", initialState.snapshotId)
             .replace("{start}", formatWeeklyDateTime(initialState.firstSeenFrom, lang))
             .replace("{end}", formatWeeklyDateTime(initialState.firstSeenBefore, lang))}
@@ -842,6 +858,9 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
               className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-border bg-card text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
               data-testid="select-sort"
             >
+              {initialState.snapshotId && <option value="snapshot_order:asc">{t("db.snapshot_order")}</option>}
+              {!initialState.snapshotId && <option value="publication_date:desc">{t("db.sort_publication_newest")}</option>}
+              {!initialState.snapshotId && <option value="publication_date:asc">{t("db.sort_publication_oldest")}</option>}
               <option value="last_seen:desc">{t("db.sort_date_newest")}</option>
               <option value="last_seen:asc">{t("db.sort_date_oldest")}</option>
               <option value="first_seen:desc">{t("db.sort_first_seen_newest")}</option>
@@ -926,8 +945,8 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
             <button onClick={() => handleSort("source_site")} className="flex items-center gap-1 hover:text-foreground transition-colors text-left" data-testid="sort-source_site">
               {t("table.source")} <SortIcon field="source_site" />
             </button>
-            <button onClick={() => handleSort("first_seen")} className="flex items-center gap-1 hover:text-foreground transition-colors text-left" data-testid="sort-first-seen">
-              {t("db.first_seen")} <SortIcon field="first_seen" />
+            <button onClick={() => handleSort(dateField)} className="flex items-center gap-1 hover:text-foreground transition-colors text-left" data-testid={"sort-" + dateField.replace("_", "-")}>
+              {dateLabel} <SortIcon field={dateField} />
             </button>
             <span>{t("table.actions")}</span>
           </div>
@@ -938,7 +957,13 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
             const isDeleted = !!file.deleted_at;
             const isSelected = selectedUrls.includes(file.url);
             const displayName = getCanonicalDisplayName({ ...file, title: metadata.title }, t("dashboard.untitled_material"));
-            const displayDate = "material_first_seen" in file ? (file.material_first_seen ?? "") : file.first_seen;
+            const dateValue = dateField === "publication_date" ? file.publication_date
+              : dateField === "last_seen" ? file.last_seen
+              : "material_first_seen" in file ? file.material_first_seen : file.first_seen;
+            const displayDate = dateValue
+              ? dateField === "publication_date" ? formatPublicationDate(dateValue, lang) : formatDate(dateValue, lang)
+              : t(dateField === "publication_date" ? "db.publication_date_unknown" : "db.date_unknown");
+            const dateContent = dateValue ? <time dateTime={dateValue} title={dateValue}>{displayDate}</time> : displayDate;
             const categoryText = normalizePublicCategory(metadata.category)
               .split(";")
               .map((name) => categoryDisplayName(name.trim(), lang))
@@ -1020,9 +1045,9 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
                   {(lang === "zh" ? file.source_name_zh : file.source_name_en) || (lang === "zh" ? "来源待确认" : "Source pending confirmation")}
                 </span>
 
-                <time className="text-xs text-muted-foreground hidden lg:flex items-center" dateTime={file.first_seen} title={file.first_seen} data-testid={`text-date-${i}`}>
-                  {formatDate(displayDate, lang)}
-                </time>
+                <span className="text-xs text-muted-foreground hidden lg:flex items-center" data-testid={`text-date-${i}`}>
+                  {dateContent}
+                </span>
 
                 <div className="hidden lg:flex items-center gap-1.5 justify-end">
                   <button
@@ -1091,9 +1116,9 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
                   <span className="min-w-0 truncate text-xs text-muted-foreground" data-testid={`text-source-mobile-${i}`}>
                     {(lang === "zh" ? file.source_name_zh : file.source_name_en) || (lang === "zh" ? "来源待确认" : "Source pending confirmation")}
                   </span>
-                  <time className="shrink-0 text-xs text-muted-foreground" dateTime={file.first_seen} title={file.first_seen}>
-                    {formatDate(displayDate, lang)}
-                  </time>
+                  <span className="shrink-0 text-xs text-muted-foreground" data-testid={`text-date-mobile-${i}`}>
+                    {dateValue ? <>{dateLabel} · {dateContent}</> : displayDate}
+                  </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 lg:hidden mt-2 pl-6">
                   <button

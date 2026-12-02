@@ -2537,7 +2537,7 @@ class Storage:
         "source_site": "f.source_site",
         "bytes": "f.bytes",
         "first_seen": "f.first_seen",
-        "published_time": "ai_julianday(f.published_time)",
+        "publication_date": "f.url",
         "last_seen": "f.last_seen",
         "crawl_time": "f.crawl_time",
     }
@@ -2836,8 +2836,6 @@ class Storage:
         exclude_urls: Iterable[str] = (),
         first_seen_from: str | None = None,
         first_seen_before: str | None = None,
-        published_time_from: str | None = None,
-        published_time_before: str | None = None,
         source: str = "",
         exclude_source: str = "",
         exclude_sources: Iterable[str] = (),
@@ -2849,11 +2847,6 @@ class Storage:
         where = "f.local_path IS NOT NULL AND f.local_path != '' AND f.deleted_at IS NULL"
         where += f" AND {exclusion}" if exclusion else ""
         filters, params = _timestamp_filters("f.first_seen", first_seen_from, first_seen_before)
-        published_filters, published_params = _timestamp_filters(
-            "f.published_time", published_time_from, published_time_before
-        )
-        filters.extend(published_filters)
-        params.extend(published_params)
         if source:
             key, _ = resolve_bookmark(self._conn, source)
             if not key:
@@ -3176,9 +3169,9 @@ class Storage:
     def query_files_with_catalog(
         self,
         *,
-        limit: int = 20,
+        limit: int | None = 20,
         offset: int = 0,
-        order_by: str = "last_seen",
+        order_by: str | None = None,
         order_dir: str = "desc",
         query: str = "",
         search_markdown_content: bool = True,
@@ -3195,6 +3188,7 @@ class Storage:
         exclude_urls: Iterable[str] = (),
         material_view: bool = False,
         allow_material_markdown: bool = True,
+        include_publication_date: bool = False,
     ) -> tuple[list[dict], int]:
         """Query files with catalog information, filtering and pagination.
 
@@ -3212,17 +3206,25 @@ class Storage:
             include_deleted: Whether to include deleted files
             first_seen_from: Inclusive first-seen RFC3339 boundary
             first_seen_before: Exclusive first-seen RFC3339 boundary
-            published_time_from: Inclusive publication RFC3339 boundary
-            published_time_before: Exclusive publication RFC3339 boundary
+            published_time_from: Inclusive UTC-date boundary for verified day-precision publication
+            published_time_before: Exclusive UTC-date boundary for verified day-precision publication
             snapshot_id: Restrict rows to immutable weekly snapshot membership
 
         Returns:
             Tuple of (list of file dicts, total count)
         """
-        # Validate and map order_by column using class-level mapping
+        snapshot_id = str(snapshot_id or "").strip()
+        material_view = bool(
+            material_view and not snapshot_id and not include_deleted and not self._schema_only
+        )
+        if order_by is None:
+            order_by = "publication_date" if material_view else "last_seen"
         if order_by not in self._QUERY_ORDER_COLUMN_MAP:
-            order_by = "last_seen"  # default
-        order_column = self._QUERY_ORDER_COLUMN_MAP[order_by]
+            if order_by != "snapshot_order" or not snapshot_id:
+                order_by = "last_seen"
+        order_column = (
+            "m.ordinal" if order_by == "snapshot_order" else self._QUERY_ORDER_COLUMN_MAP[order_by]
+        )
         if order_by == "source_site" and not self._schema_only:
             order_column = (
                 f"(SELECT s.name_en FROM canonical_sources s WHERE s.source_key = {source_sql()})"
@@ -3238,7 +3240,6 @@ class Storage:
         # When not including deleted files, only show files with valid local_path
         # When including deleted files, show all (deleted files have local_path cleared)
         params = []
-        snapshot_id = str(snapshot_id or "").strip()
         from_clause = "files f"
         snapshot_original_filename = "f.original_filename"
         snapshot_first_seen = "f.first_seen"
@@ -3348,15 +3349,10 @@ class Storage:
         )
         filters.extend(window_filters)
         params.extend(window_params)
-        published_filters, published_params = _timestamp_filters(
-            "f.published_time", published_time_from, published_time_before
-        )
-        filters.extend(published_filters)
-        params.extend(published_params)
-
-        material_view = bool(
-            material_view and not snapshot_id and not include_deleted and not self._schema_only
-        )
+        publication_window = published_time_from is not None or published_time_before is not None
+        publication_order = order_by == "publication_date"
+        publication_query = publication_order or publication_window
+        introduction_urls = set()
         if material_view:
             from ai_actuarial.report_material_site import (
                 INTRODUCTION_MARKDOWN,
@@ -3373,36 +3369,43 @@ class Storage:
             join_clause = catalog_join_clause + MEMBER_BINDINGS
             count_value = f"COUNT(DISTINCT {MATERIAL_KEY})"
             members = self._conn.execute(
-                f"SELECT f.url, f.local_path, f.sha256, {INTRODUCTION_MARKDOWN} "
+                f"SELECT f.url, f.local_path, f.sha256, {INTRODUCTION_MARKDOWN}, rm.role "
                 f"FROM files f {join_clause} "
                 f"WHERE {VISIBLE} AND EXISTS (SELECT 1 FROM report_material_members expected "
-                "WHERE expected.url = f.url AND expected.sha256 = f.sha256)",
+                "WHERE expected.url = f.url AND expected.sha256 = f.sha256) "
+                "ORDER BY f.url",
                 (allow_material_markdown,),
             ).fetchall()
-            unreadable = [
-                url
-                for url, path, sha, markdown in members
-                if not site_report_member_readable(self, path, sha, markdown)
-            ]
+            unreadable = []
+            for url, path, sha, markdown, role in members:
+                if not site_report_member_readable(self, path, sha, markdown):
+                    unreadable.append(url)
+                elif role == "introduction":
+                    introduction_urls.add(url)
             if unreadable:
                 filters.append("NOT (f.url = ANY(?))")
                 params.append(unreadable)
         where_clause = " AND ".join(filters) if filters else "1=1"
-        count_query = f"""
-            SELECT {count_value}
-            FROM {from_clause}
-            {join_clause}
-            WHERE {where_clause}
-        """
-        cur = self._conn.execute(count_query, tuple(params))
-        total = cur.fetchone()[0]
+        total = 0
+        if not publication_query:
+            count_query = f"""
+                SELECT {count_value}
+                FROM {from_clause}
+                {join_clause}
+                WHERE {where_clause}
+            """
+            total = self._conn.execute(count_query, tuple(params)).fetchone()[0]
 
         # Get files with catalog data using validated column mapping
         # Always use LEFT JOIN to return category columns even if not filtering
         if not join_clause:
             join_clause = catalog_join_clause
 
-        order_clause = f"{order_column} {order_dir.upper()}"
+        direction = order_dir.upper()
+        order_clause = f"{order_column} {direction}, {snapshot_url}"
+        if publication_order:
+            order_clause = snapshot_url
+        pagination = "" if publication_query else "LIMIT ? OFFSET ?"
         select_fields = f"""
                    {snapshot_url}, f.sha256, f.title, f.source_site, f.source_page_url,
                    {snapshot_original_filename}, f.local_path, f.bytes, f.content_type,
@@ -3419,11 +3422,13 @@ class Storage:
                    c.bilingual_metadata_json
         """
         if material_view:
-            group_sort = (
-                "ai_julianday(r.material_first_seen)"
-                if order_by == "first_seen"
-                else "r.sort_value"
-            )
+            group_order = f"r.sort_value {direction} NULLS LAST, r.material_key"
+            if order_by == "first_seen":
+                group_order = (
+                    f"ai_julianday(r.material_first_seen) {direction} NULLS LAST, r.material_key"
+                )
+            elif publication_order:
+                group_order = "r.material_key"
             query_sql = f"""
                 WITH intake_history AS (
                     SELECT {MATERIAL_KEY} AS material_key, {MATERIAL_SORT_TIME} AS first_seen
@@ -3455,8 +3460,8 @@ class Storage:
                     WHERE {where_clause}
                 )
                 SELECT * FROM ranked r WHERE r.choice = 1
-                ORDER BY {group_sort} {order_dir.upper()} NULLS LAST, r.material_key
-                LIMIT ? OFFSET ?
+                ORDER BY {group_order}
+                {pagination}
             """
         else:
             query_sql = f"""
@@ -3465,9 +3470,11 @@ class Storage:
                 {join_clause}
                 WHERE {where_clause}
                 ORDER BY {order_clause}
-                LIMIT ? OFFSET ?
+                {pagination}
             """
-        cur = self._conn.execute(query_sql, tuple(params + [limit, offset]))
+        if pagination:
+            params.extend([limit, offset])
+        cur = self._conn.execute(query_sql, tuple(params))
 
         files = []
         for row in cur.fetchall():
@@ -3490,20 +3497,70 @@ class Storage:
                 "deleted_at": row[15],
                 "category": row[16],
                 "summary": row[17],
-                "keywords": self._decode_public_keywords(row[18]),
+                "keywords": row[18],
                 "has_markdown": bool(row[19]),
                 "markdown_source": row[20],
                 "markdown_updated_at": row[21],
                 "rag_chunk_count": row[22] or 0,
                 "rag_indexed_at": row[23],
-                "bilingual_metadata": self._decode_bilingual_metadata(row[24]),
+                "bilingual_metadata": row[24],
             }
             if material_view:
                 file_dict["material_key"] = row[25]
                 file_dict["material_first_seen"] = row[26]
-            files.append(self._project_source(file_dict))
+            files.append(file_dict)
 
-        return files, total
+        if publication_query or material_view or include_publication_date:
+            from .publication_date_site import site_file_date_projection
+
+            date_urls = set()
+            if files and not self._schema_only and self._conn.table_exists("original_date_events"):
+                date_urls = {
+                    url
+                    for (url,) in self._conn.execute(
+                        "SELECT DISTINCT url FROM original_date_events WHERE url = ANY(?)",
+                        (list({row["url"] for row in files}),),
+                    ).fetchall()
+                } | introduction_urls
+            for row in files:
+                dates = (
+                    site_file_date_projection(self, row, material=material_view)
+                    if row["url"] in date_urls
+                    else None
+                )
+                publication = dates["publication"] if dates else {}
+                row["publication_date"] = (
+                    publication.get("value") if publication.get("status") == "verified" else None
+                )
+                if dates:
+                    row["date_evidence"] = dates
+                    if material_view:
+                        row["published_time"] = row["publication_date"]
+
+        if publication_window:
+            start = self._parse_iso_to_utc(published_time_from)
+            end = self._parse_iso_to_utc(published_time_before)
+            files = [
+                row
+                for row in files
+                if (value := row["publication_date"])
+                and len(value) == 10
+                and (start is None or start.date().isoformat() <= value)
+                and (end is None or value < end.date().isoformat())
+            ]
+        if publication_order:
+            dated = [row for row in files if row["publication_date"]]
+            # ISO year, year-month and day strings compare in calendar order without padding.
+            dated.sort(key=lambda row: row["publication_date"], reverse=direction == "DESC")
+            files = dated + [row for row in files if not row["publication_date"]]
+        if publication_query:
+            total = len(files)
+            files = files[offset : offset + limit if limit is not None else None]
+
+        for row in files:
+            row["keywords"] = self._decode_public_keywords(row["keywords"])
+            row["bilingual_metadata"] = self._decode_bilingual_metadata(row["bilingual_metadata"])
+        return [self._project_source(row) for row in files], total
 
     @staticmethod
     def _decode_public_keywords(raw: object) -> list[str]:
