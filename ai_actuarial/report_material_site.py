@@ -44,8 +44,10 @@ INTRODUCTION_MARKDOWN = """
     THEN jsonb_build_array(c.markdown_content, NULLIF(c.bilingual_metadata_json, '')::jsonb
         #>> '{hub_enrichment,markdown_sha256}') END
 """
+# An unchanged URL timestamp can date its current bytes. An existing shared blob
+# cannot tell which bytes this URL carried before a later legacy write.
 LEGACY_URL_FIRST_SEEN = f"""
-    CASE WHEN NOT {_URL_REPLACED} AND NOT EXISTS (
+    CASE WHEN f.first_seen = f.last_seen AND NOT {_URL_REPLACED} AND NOT EXISTS (
         SELECT 1 FROM report_material_versions previous WHERE previous.url = f.url
         AND previous.sha256 <> f.sha256
     ) AND NOT EXISTS (

@@ -175,6 +175,8 @@ def _serve(db, root, url, raw, receipt, time, markdown, *, version=True):
         )
         storage.update_file_markdown(url, markdown, "test")
         storage._conn.execute("UPDATE files SET first_seen = ? WHERE url = ?", (time, url))
+        if previous is None:
+            storage._conn.execute("UPDATE files SET last_seen = ? WHERE url = ?", (time, url))
         if version:
             storage.record_hub_file_version(
                 url, receipt["content_version_id"], receipt["raw_sha256"], previous
@@ -2517,6 +2519,8 @@ def test_same_url_legacy_replacement_does_not_inherit_the_url_date(tmp_path, mon
             assert ack["status"] == "written"
             assert needs_chunks is (mode != "metadata_refresh")
             assert ack.get("metadata_only", False) is (mode == "metadata_refresh")
+        elif mode == "same":
+            storage.update_file_markdown(PDF, "New Markdown", "test")
         else:
             _serve(site_db, site, PDF, raw_v2, v2, old_date, "New Markdown", version=False)
             if mode == "fresh":
@@ -3574,3 +3578,125 @@ def test_replaced_legacy_version_date_requires_exact_unambiguous_evidence(tmp_pa
             "SELECT version_id, first_seen FROM report_material_versions WHERE url = ? AND sha256 = ?",
             (PDF, v2["raw_sha256"]),
         ).fetchone() == [v2["content_version_id"], None if other_version else legacy_date]
+
+
+@pytest.mark.parametrize("history", ["shared", "unshared", "no_blob"])
+@pytest.mark.parametrize("replace_before_sync", [False, True])
+def test_migrated_sites_require_url_local_evidence_of_the_version_date(
+    tmp_path, monkeypatch, history, replace_before_sync
+):
+    from contextlib import closing
+
+    from ai_actuarial import postgres
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import uninitialized_postgres_url_for_path
+
+    hub_db = _database(tmp_path, "hub-db")
+    root = tmp_path / "hub"
+    options = {"database_url": hub_db, "schema": _schema(hub_db)}
+    hub.apply_content_hub_schema(hub_db, schema=options["schema"])
+    first, current, later = (
+        _pdf(b"only the old official URL had this original"),
+        _pdf(b"new exact official original"),
+        _pdf(b"new unrelated version before the projection"),
+    )
+    mirror = PDF.replace("primer.pdf", "mirror.pdf")
+    intro_raw = _page()
+    intro = _ingest(hub_db, root, PAGE, intro_raw)
+    body = _ingest(hub_db, root, PDF, current)
+    _ingest(hub_db, root, mirror, current)
+    relation = materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {PDF: {"status": "fetched", **_source(PDF, body)}},
+        **options,
+        apply=True,
+    )
+    assert relation["links"][0]["status"] == "confirmed"
+    assert relation["links"][0]["target_multiple_versions"] is False
+    events = materials.material_projection_page(0, **options)
+
+    config = tmp_path / "sites.yaml"
+    config.write_text("paths:\n  download_dir: data/files\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_PATH", str(config))
+    intro_date = "2026-12-01T12:00:00Z"
+
+    def put(storage, url, raw, date, *, blob=True):
+        digest = hashlib.sha256(raw).hexdigest()
+        path = storage.data_root / "files" / digest
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        mime = "text/html" if url == PAGE else "application/pdf"
+        with monkeypatch.context() as clock:
+            clock.setattr(storage, "now", lambda: date)
+            if blob:
+                storage.upsert_blob(digest, str(path), len(raw), mime)
+            storage.upsert_file(
+                url,
+                digest,
+                TITLE,
+                "soa",
+                PAGE,
+                path.name,
+                str(path),
+                len(raw),
+                mime,
+                None,
+                None,
+                None,
+            )
+
+    for target, original_date in (
+        ("china", "2026-05-01T12:00:00Z"),
+        ("overseas", "2026-10-15T12:00:00Z"),
+    ):
+        site = tmp_path / target
+        site_db = uninitialized_postgres_url_for_path(site / "db")
+        with monkeypatch.context() as old_release:
+            old_release.setattr(postgres, "POSTGRES_SCHEMA_VERSION", 8)
+            with closing(Storage(site_db, data_root=site)) as storage:
+                if target == "overseas" or history == "shared":
+                    put(storage, mirror, current, "2026-04-01T12:00:00Z")
+                if target == "china":
+                    put(storage, PDF, first, original_date, blob=history != "no_blob")
+                    put(storage, PDF, current, "2026-10-01T12:00:00Z", blob=history != "no_blob")
+                else:
+                    put(storage, PDF, current, original_date)
+                put(storage, PAGE, intro_raw, intro_date, blob=False)
+                assert not storage._conn.table_exists("report_material_url_changes")
+                assert storage.get_file_by_url(PDF)["first_seen"] == original_date
+
+        postgres.initialize_postgresql_schema(site_db)
+        with closing(Storage(site_db, data_root=site)) as storage:
+            if replace_before_sync:
+                storage.upsert_catalog_item(
+                    {
+                        "url": PDF,
+                        "sha256": body["raw_sha256"],
+                        "category": "AI",
+                        "bilingual_metadata": {
+                            "hub_enrichment": {"content_version_id": body["content_version_id"]},
+                        },
+                    }
+                )
+                put(storage, PDF, later, "2026-12-02T12:00:00Z")
+            for _ in range(2):
+                state = apply_material_projection(
+                    {"schema_version": 1, "target": target, "events": events},
+                    storage_factory=lambda: Storage(site_db, data_root=site),
+                )
+                assert state["material_revision"] == 1 and not state.get("conflicts")
+            assert storage.get_file_by_url(PDF)["first_seen"] == original_date
+            assert (site / "files" / body["raw_sha256"]).read_bytes() == current
+            date = original_date if target == "overseas" else None
+            assert storage._conn.execute(
+                "SELECT version_id, first_seen FROM report_material_versions WHERE url = ? AND sha256 = ?",
+                (PDF, body["raw_sha256"]),
+            ).fetchone() == [body["content_version_id"], date]
+            visible, _ = storage.query_files_with_catalog(material_view=True)
+            representative = PAGE if replace_before_sync else PDF
+            assert next(row for row in visible if row["url"] == representative)[
+                "material_first_seen"
+            ] == (date or intro_date)
