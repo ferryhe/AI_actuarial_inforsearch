@@ -415,6 +415,27 @@ def _catalog_topic(
     return topic
 
 
+def _publication_topic_request(message: str) -> str:
+    match = re.search(
+        r"\b(?:reports?|materials?|files?|documents?|publications?)\s+"
+        r"(?:on|about|regarding|related to)\s+(?P<en>[^;!?。！？；\n]+)"
+        r"|(?:关于|有关)\s*(?P<zh>[^,，。！？；\n]+?)\s*(?:的\s*)?(?:研究报告|报告|资料|文件|文档)",
+        message,
+        re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    topic = match["en"] or match["zh"]
+    if period := _past_seven_days(topic):
+        topic = re.sub(
+            r"\s+(?:(?:published|released)\s+)?(?:in|over|during|within)\s+(?:the\s+)?$",
+            "",
+            topic[: period.start()],
+            flags=re.IGNORECASE,
+        )
+    return topic.strip(" \t,.!?，。！？")
+
+
 def _exact_quote_source_date_only(message: str) -> bool:
     query = message.strip().casefold()
     return bool(
@@ -757,7 +778,8 @@ def run(
             " For first-collected files, use resources_updates.recent with the source if named "
             "and window_days=7 for an explicit rolling seven-day first-collection window. "
             " For the latest materials or recently published materials, use resources_updates.recent; "
-            "the site selects verified original publication date order. "
+            "the site selects verified original publication date order. For a topic-specific publication "
+            "list, set query to the topic alone, with the organization in source if named. "
             "Do not use a document finder to determine first_seen order. "
         )
     if selected_target is not None:
@@ -1570,23 +1592,29 @@ def run(
                 "resources_updates.recent",
                 "resources_updates.catalog_search",
             }:
+                recent_tool = tool.tool_id == "resources_updates.recent"
+                recent_query = args.pop("query", None) if recent_tool else None
                 if collection_window:
                     args["window_days"] = 7
-                elif tool.tool_id == "resources_updates.recent" and (
-                    not window_clause or publication_window
-                ):
+                elif recent_tool and (not window_clause or publication_window):
                     args["window_days"] = None
                 if publication_window:
                     args["publication_window_days"] = 7
                 if latest_publications or (
-                    tool.tool_id == "resources_updates.recent"
-                    and not window_clause
-                    and not first_collection
+                    recent_tool and not window_clause and not first_collection
                 ):
                     args["order_by_publication"] = True
                 if first_collection and tool.tool_id == "resources_updates.catalog_search":
                     args["order_by_first_seen"] = True
-                if first_collection or publication_window or latest_publications:
+                recent_publication = recent_tool and (
+                    publication_window or args.get("order_by_publication")
+                )
+                if (
+                    first_collection
+                    or publication_window
+                    or latest_publications
+                    or (recent_publication and recent_query)
+                ):
                     try:
                         options = source_options() if source_options else []
                         source, excluded_sources = _source_scope(message, options)
@@ -1604,6 +1632,14 @@ def run(
                             args["query"], source, options, require_source=not latest_publications
                         )
                         if topic is not None:
+                            args["query"] = topic
+                    elif recent_publication:
+                        topic = _catalog_topic((recent_query or "").strip(), source, options)
+                        if not topic:
+                            topic = _catalog_topic(
+                                _publication_topic_request(date_query), source, options
+                            )
+                        if topic:
                             args["query"] = topic
             if prior_partial is not None:
                 if (

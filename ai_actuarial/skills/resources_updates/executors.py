@@ -67,6 +67,9 @@ def recent(facade, args):
     window = _date_window(args)
     publication_window = "published_time_from" in window
     publication = publication_window or args.get("order_by_publication")
+    topic_filter = {}
+    if publication and (query := args.get("query")):
+        topic_filter = {"query": query, "search_markdown_content": False}
     rows, total = facade.storage.query_files_with_catalog(
         limit=None if publication_window else 3,
         order_by="publication_date" if publication else "first_seen",
@@ -75,6 +78,7 @@ def recent(facade, args):
         exclude_urls=SOURCE_PORTAL_URLS,
         material_view=bool(publication),
         include_publication_date=True,
+        **topic_filter,
         **exclusion,
         **window,
     )

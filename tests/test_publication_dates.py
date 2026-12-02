@@ -3648,6 +3648,20 @@ def test_matching_introduction_date_requires_its_exact_same_language_attachment(
             "Longevity risk",
             "older",
         ),
+        ("Show the latest published SOA reports on longevity risk.", "recent", None, "older"),
+        (
+            "Show the latest published SOA longevity risk reports.",
+            "recent",
+            "longevity risk",
+            "older",
+        ),
+        (
+            "Show the latest SOA longevity risk research reports.",
+            "recent",
+            "longevity risk",
+            "older",
+        ),
+        ("请列出最新发布的 SOA 关于长寿风险的研究报告。", "recent", None, "older"),
         ("Show the latest reports.", "recent", None, "newer"),
         ("Which reports were published most recently?", "recent", None, "newer"),
         ("Show me the most recent reports.", "recent", None, "newer"),
@@ -3686,7 +3700,7 @@ def test_assistant_recent_reports_use_requested_date_and_keep_source_and_topic(
         _write_original(storage, URL + name, raw, receipt, seen)
     storage._conn.execute(
         "UPDATE catalog_items SET summary = ? WHERE file_url = ?",
-        ("Longevity risk", URL + "older"),
+        ("Longevity risk 长寿风险", URL + "older"),
     )
     sync()
     model, _ = scripted(
@@ -3694,7 +3708,10 @@ def test_assistant_recent_reports_use_requested_date_and_keep_source_and_topic(
             action="call",
             skill_id="resources_updates",
             tool_id="resources_updates." + method,
-            args={"query": term} if term else {},
+            args={
+                **({"source": "SOA"} if method == "recent" and "SOA" in message else {}),
+                **({"query": term} if term else {}),
+            },
         )
     )
     calls = []
@@ -3707,7 +3724,7 @@ def test_assistant_recent_reports_use_requested_date_and_keep_source_and_topic(
 
     run(
         message=message,
-        locale="en",
+        locale="zh" if "长寿风险" in message else "en",
         registry=Registry((MANIFEST,), frozenset(tool.executor for tool in MANIFEST.tools)),
         context=RunContext(
             principal="reader", scopes=frozenset({"chat.query", "catalog.read", "files.read"})
@@ -3720,11 +3737,13 @@ def test_assistant_recent_reports_use_requested_date_and_keep_source_and_topic(
     assert args.get("source") == ("soa" if "SOA" in message else None)
     intake = any(phrase in message for phrase in ("recently added", "collect most recently"))
     assert bool(args.get("order_by_publication")) is not intake
-    topic = term is not None and "longevity risk" in term.casefold()
+    topic = next(
+        (name for name in ("longevity risk", "长寿风险") if name in message.casefold()), None
+    )
     assert result["total"] == (1 if topic else 2)
     assert result["files"][0]["source_url"] == URL + expected
     if topic:
-        assert executor == "catalog_search" and args["query"].casefold() == "longevity risk"
+        assert executor == method and args["query"].casefold() == topic
 
 
 @pytest.mark.parametrize("named_source", (False, True))
