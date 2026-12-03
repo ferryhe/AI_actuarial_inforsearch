@@ -14,7 +14,12 @@ beforeEach(() => { window.scrollTo = vi.fn(); apiGet.mockImplementation((url: st
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 it("labels the real Database search and filter controls with no axe violations", async () => {
+  localStorage.setItem("lang", "en");
   const user = userEvent.setup(); const { container } = render(<Layout><DatabasePage /></Layout>);
+  expect(screen.getByTestId("input-search")).toHaveAccessibleName("Search materials");
+  await user.click(screen.getByTestId("toggle-lang"));
+  expect(screen.getByTestId("input-search")).toHaveAccessibleName("搜索资料");
+  await user.click(screen.getByTestId("toggle-lang"));
   await user.click(screen.getByTestId("button-toggle-filters"));
   for (const id of ["input-search", "select-source", "select-category"]) {
     const control = screen.getByTestId(id) as HTMLInputElement;
