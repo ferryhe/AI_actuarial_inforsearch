@@ -140,6 +140,9 @@ it("keeps the direction across date fields and displays the selected secondary s
   await user.click(menu);
   await user.click(screen.getByTestId("button-sort-last_seen"));
   expect(menu).toHaveTextContent("Last seen");
+  expect(menu).toHaveAccessibleName("Other sorting: Last seen");
+  expect(screen.getByTestId("button-sort-last_seen")).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByTestId("button-sort-title")).toHaveAttribute("aria-pressed", "false");
   expect(menu).toHaveFocus();
   expect(screen.getByTestId("button-sort-direction")).toHaveTextContent("Oldest first");
   await user.click(menu);

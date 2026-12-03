@@ -717,10 +717,10 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
                 </button>
               ))}
               <details ref={sortMenuRef}>
-                <summary className="min-h-[44px] cursor-pointer rounded-lg border border-border bg-card px-3 py-2 text-sm" aria-label={t("db.other_sort")}>{orderBy in sortLabels ? sortLabels[orderBy as keyof typeof sortLabels] + " ▾" : "⋯"}</summary>
+                <summary className="min-h-[44px] cursor-pointer rounded-lg border border-border bg-card px-3 py-2 text-sm" aria-label={orderBy in sortLabels ? `${t("db.other_sort")}: ${sortLabels[orderBy as keyof typeof sortLabels]}` : t("db.other_sort")}>{orderBy in sortLabels ? sortLabels[orderBy as keyof typeof sortLabels] + " ▾" : "⋯"}</summary>
                 <div className="absolute right-0 z-20 mt-1 min-w-[160px] rounded-lg border border-border bg-card p-2 shadow-lg">
                   {(["last_seen", "title", "source_site", "bytes"] as const).map((field) => (
-                    <button key={field} type="button" data-testid={"button-sort-" + field}
+                    <button key={field} type="button" data-testid={"button-sort-" + field} aria-pressed={orderBy === field}
                       className="block min-h-[44px] w-full rounded px-3 text-left text-sm hover:bg-muted"
                       onClick={() => chooseSort(field)}>
                       {sortLabels[field]}
