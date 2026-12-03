@@ -9,6 +9,9 @@ interface CatalogRound {
   status: "complete" | "pending";
   changes: number;
   history_remaining?: number | null;
+  changed_remaining?: number;
+  retry_remaining?: number;
+  collection_progress?: { changed: { finished: number }; history: { finished: number } };
   change_details?: { change: string; url: string; title?: string; parent_url?: string }[];
   scope_details?: { scope_id: string; status: string; url: string; resume_url?: string }[];
   material_ledger?: { status: "pending" | "complete" | "unknown"; event_count: number | null; followup_count: number };
@@ -96,6 +99,15 @@ export function WeeklyCatalogReceipts({
                   {" · "}
                   {t("weekly.catalog_history").replace("{count}", String(round.history_remaining ?? t("weekly.catalog_unknown")))}
                 </p>
+                {round.collection_progress ? (
+                  <p className="text-xs text-muted-foreground">
+                    {t("weekly.catalog_progress")
+                      .replace("{priority}", String(round.collection_progress.changed.finished))
+                      .replace("{history}", String(round.collection_progress.history.finished))
+                      .replace("{waiting}", String(round.changed_remaining))
+                      .replace("{retry}", String(round.retry_remaining))}
+                  </p>
+                ) : null}
                 <p className="text-xs [overflow-wrap:anywhere]">{t("weekly.catalog_run")} <code>{round.run_id}</code></p>
                 {round.material_ledger?.status === "pending" ? (
                   <p className="text-xs text-muted-foreground">

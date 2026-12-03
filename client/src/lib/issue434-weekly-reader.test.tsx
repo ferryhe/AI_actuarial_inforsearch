@@ -140,6 +140,25 @@ test("the weekly reader keeps material-ledger reconciliation separate from verif
   }
 });
 
+test("only collection rounds with measured priority and retry progress show those counts", () => {
+  const common = { site_id: "soa", date_local: "2026-12-02", status: "complete", changes: 0 };
+  const saved = { ...snapshot, metadata: { collection_catalog_week_v1: { rounds: [
+    { ...common, run_id: "archived" },
+    { ...common, run_id: "measured", changed_remaining: 1, retry_remaining: 2,
+      collection_progress: { changed: { finished: 2 }, history: { finished: 5 } } },
+  ] } } };
+  for (const [lang, translation, expected] of [
+    ["en", "{priority} done, {history} historical, {waiting} waiting, {retry} retries",
+      "2 done, 5 historical, 1 waiting, 2 retries"],
+    ["zh", "增量 {priority}、历史 {history}、待办 {waiting}、重试 {retry}", "增量 2、历史 5、待办 1、重试 2"],
+  ]) {
+    const markup = renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={saved} lang={lang}
+      t={(key) => key === "weekly.catalog_progress" ? translation : key} />);
+    assert.equal(markup.split(expected).length - 1, 1);
+    assert.ok(markup.includes("archived"));
+  }
+});
+
 test("a verified-only historical week never fills empty recommendations from the archive", async () => {
   const data = await loadLatestWeeklyDashboard(async <T,>(url: string): Promise<T> => {
     if (url.endsWith("/latest")) return { summary: snapshot } as T;

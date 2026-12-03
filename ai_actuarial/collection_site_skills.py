@@ -74,7 +74,10 @@ SITE_SKILLS: dict[str, tuple[str, tuple[Scope, ...]]] = {
     ),
     "soa-ai-topic-landing": (
         "en",
-        (Scope("https://www.soa.org/programs/ai-resources/", SOA_REPORTS + "|" + SOA_PDF, BODY),),
+        (
+            Scope("https://www.soa.org/programs/ai-resources/", SOA_REPORTS + "|" + SOA_PDF, BODY),
+            SOA_BULLETIN,
+        ),
     ),
     "soa-ai-bulletin-focused": (
         "en,zh",

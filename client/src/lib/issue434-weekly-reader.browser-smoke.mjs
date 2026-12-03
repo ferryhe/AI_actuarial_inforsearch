@@ -13,6 +13,11 @@ try {
     const count = mode === "empty" ? 0 : 7;
     const snapshot = { id: "weekly-fixture", period_start: "2026-10-19T00:00:00Z", period_end: "2026-10-26T00:00:00Z", generated_at: "2026-10-26T00:00:00Z", status: "published", file_count: count, metadata: {} };
     const earlier = { ...snapshot, id: "weekly-earlier", period_start: "2026-10-12T00:00:00Z", period_end: "2026-10-19T00:00:00Z", file_count: 1 };
+    if (mode === "ai") snapshot.metadata = { collection_catalog_week_v1: { rounds: [{
+      site_id: "soa", date_local: "2026-10-20", run_id: "fixture-catalog-current", status: "complete",
+      changes: 2, history_remaining: 1200, changed_remaining: 1, retry_remaining: 2,
+      collection_progress: { changed: { finished: 2 }, history: { finished: 5 } },
+    }] } };
     const earlierFile = { url: "https://example.org/earlier-archive", title: "Earlier archive record", first_seen: earlier.period_start };
     const files = Array.from({ length: count }, (_, i) => ({ url: `https://example.org/study-${i}`, title: `Study ${i}`, summary: mode === "legacy_long" && i === 0 ? longSummary : `Source case study ${i}.`, first_seen: "2026-10-20T00:00:00Z", category: i % 2 ? "Risk" : "Insurance", bilingual_metadata: {
       en: { title: `Study ${i}`, summary: mode === "legacy_long" && i === 0 ? longSummary : `Source case study ${i}.`, category: i % 2 ? "Risk" : "Insurance", keywords: ["Insurance AI"] },
@@ -70,6 +75,10 @@ try {
       const detail = page.getByTestId("weekly-detail");
       const intake = detail.getByTestId("weekly-intake-toggle");
       const rows = detail.getByTestId("weekly-intake-row");
+      await detail.getByTestId("weekly-catalog-toggle").click();
+      const catalog = await detail.getByTestId("weekly-catalog-round").innerText();
+      assert.ok(catalog.includes(lang === "zh" ? "增量完成 2 项（待办 1 项）" : "Priority items finished: 2 (1 pending)"));
+      assert.ok(catalog.includes(lang === "zh" ? "待重试 2 项" : "Retries pending: 2"));
       await intake.click();
       await rows.first().waitFor();
       for (const tab of [earlierTab, latestTab]) {
@@ -80,6 +89,7 @@ try {
         assert.equal(await intake.count(), 1);
         assert.equal(await rows.count(), 0);
         if (tab === earlierTab) {
+          assert.equal(await detail.getByTestId("weekly-catalog-toggle").count(), 0);
           await intake.click();
           assert.equal(await rows.innerText(), earlierFile.title);
         }

@@ -6,13 +6,13 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
+from ai_actuarial.publication_dates import NEW_PUBLICATION_MAX_AGE_DAYS
 from ai_actuarial.shared_runtime import coerce_bool, parse_int_clamped
 from ai_actuarial.storage import Storage
 
 _RFC3339_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})$"
 )
-NEW_PUBLICATION_MAX_AGE_DAYS = 30
 _EASTERN_TIME = ZoneInfo("America/New_York")
 WEEKLY_UPDATE_FILE_FIELDS: tuple[str, ...] = (
     "url",

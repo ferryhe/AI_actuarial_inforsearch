@@ -2898,3 +2898,366 @@ def test_catalog_backlog_counts_dynamic_attachment_retries_once():
         inventory, status, None, capture_state={"queue": [first, child], "cursor": 2}
     )
     assert resolved["history_remaining"] == resolved["known_history_remaining"] == 0
+
+
+def test_report_priority_uses_verified_original_date_and_preserves_first_inventory():
+    day = dt.date(2026, 12, 2)
+    assert catalog.catalog_intake_lane("history", {"status": "pending"}, day) == "history"
+    assert catalog.catalog_intake_lane("changed", {"status": "pending"}, day) == "changed"
+    assert (
+        catalog.catalog_intake_lane("history", {"status": "verified", "value": "2026-11-22"}, day)
+        == "changed"
+    )
+    assert (
+        catalog.catalog_intake_lane("changed", {"status": "verified", "value": "2024-04"}, day)
+        == "history"
+    )
+    assert (
+        catalog.catalog_intake_lane(
+            "changed",
+            {"status": "verified", "value": "2026-11-22"},
+            day,
+            attachment=True,
+        )
+        == "history"
+    )
+
+
+def test_large_legacy_frontier_promotes_the_tail_body_and_still_advances_history(
+    tmp_path, monkeypatch
+):
+    import hashlib
+    from io import BytesIO
+
+    from pypdf import PdfWriter
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.SITES["soa-ai-bulletin-focused"]
+    root = "https://www.soa.org/resources/research-reports/2026/"
+    page = root + "new/"
+    pdf = root + "body.pdf"
+    extra = root + "appendix.pdf"
+    history = [root + f"history-{i:04d}.pdf" for i in range(1205)] + [pdf]
+    seen = []
+
+    class PressureCrawler:
+        site_budget = 30
+        site_attempts = 2  # the catalog and its robots check reached the source first
+        request_ceiling = None
+        catalog_request_kind = "article"
+
+        def send(self, url):
+            cap = self.request_ceiling if self.request_ceiling is not None else self.site_budget
+            if self.site_attempts >= cap:
+                raise runtime.RequestBudgetExceeded("fixture HTTP cap")
+            self.site_attempts += 1
+            seen.append(url)
+
+        def _request(self, url, **kwargs):
+            self.send(url)
+            return (
+                f'<html lang="en"><head><link rel="canonical" href="{url}"></head>'
+                "<main><h1>Artificial Intelligence in Actuarial Practice</h1>"
+                "<p>Published November 30, 2026</p>"
+                "<p>This report presents the methods and results of a substantial actuarial "
+                "research study of model validation for several lines of business.</p>"
+                f'<a href="{extra}">Supplement</a><a href="{pdf}">Download the full report</a>'
+                "</main></html>".encode(),
+                {"content-type": "text/html"},
+                url,
+            )
+
+        def _download_file(self, url, output, **kwargs):
+            self.send(url)
+            writer = PdfWriter()
+            writer.add_blank_page(width=300, height=300)
+            writer.add_metadata({"/Subject": url})
+            output_data = BytesIO()
+            writer.write(output_data)
+            raw = output_data.getvalue()
+            fixture = tmp_path / "download"
+            fixture.write_bytes(raw)
+            return (
+                fixture,
+                {"content-type": "application/pdf"},
+                url,
+                hashlib.sha256(raw).hexdigest(),
+                len(raw),
+            )
+
+    def row(url, lane, kind="document"):
+        return {
+            "url": url,
+            "title": "Artificial Intelligence in Actuarial Practice",
+            "kind": kind,
+            "referrer": root,
+            "depth": 1,
+            "discovery_metadata": {"catalog_lane": lane, "catalog_generation": "baseline"},
+        }
+
+    queue = [row(url, "history") for url in history] + [row(page, "changed", "page")]
+    queue[-2].update(attempts=2, last_error="previous HTTP timeout")
+    frontier = {"queue": queue}
+    state = {
+        "schema_version": 1,
+        "articles": {},
+        "target_acks": {},
+        "sites": {site.site_id: {"catalog_frontier": frontier}},
+    }
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr("ai_actuarial.capacity.ensure_capacity", lambda **kwargs: None)
+    crawler = PressureCrawler()
+    run = runtime._capture(
+        site,
+        state,
+        crawler,
+        tmp_path,
+        frontier,
+        initial_frontier=queue,
+        preserve_budget=True,
+        intake_day=dt.date(2026, 12, 2),
+        history_reserve=5,
+    )
+    assert seen[:2] == [page, pdf] and seen.count(pdf) == 1
+    assert extra not in seen
+    assert seen[2:7] == history[:5]
+    assert crawler.site_attempts == 30
+    assert run["collection_progress"]["history"]["finished"] > 0
+    promoted = queue[1]
+    assert promoted["discovery_metadata"]["catalog_generation"] == "baseline"
+    assert promoted["discovery_metadata"]["catalog_attachment_sources"][0]["parent_url"] == page
+    assert run["collection_progress"]["changed"]["retries"] == 1
+
+    # Repeat with a fresh process and continuing additions. The next history row
+    # must come from the saved suffix, while a new introduction/body pair wins again.
+    next_pdf = root + "body-2.pdf"
+    next_page = root + "new-2/"
+    state = runtime._load_state(tmp_path / "state.json")
+    frontier = state["sites"][site.site_id]["catalog_frontier"]
+    first_cursor = frontier["history_progress"]["finished"]
+    before = set(seen)
+    seen.clear()
+    pdf = next_pdf
+    frontier["queue"].append(row(next_page, "changed", "page"))
+    run = runtime._capture(
+        site,
+        state,
+        PressureCrawler(),
+        tmp_path,
+        frontier,
+        initial_frontier=frontier["queue"],
+        preserve_budget=True,
+        intake_day=dt.date(2026, 12, 3),
+        history_reserve=5,
+    )
+    assert seen[:2] == [next_page, next_pdf] and seen.count(next_pdf) == 1
+    assert set(seen).isdisjoint(before)
+    assert frontier["history_progress"]["finished"] > first_cursor
+    assert run["collection_progress"]["history"]["requests"] >= 5
+
+    seen.clear()
+    changed = [row(root + f"changed-{i}.pdf", "changed") for i in range(32)]
+    untouched_history = history[-10:-1]
+    saturated = changed + [row(url, "history") for url in untouched_history]
+    run = runtime._capture(
+        site,
+        {"articles": {}},
+        PressureCrawler(),
+        tmp_path,
+        {"queue": saturated},
+        initial_frontier=saturated,
+        preserve_budget=True,
+        intake_day=dt.date(2026, 12, 4),
+        history_reserve=5,
+    )
+    assert seen[:23] == [item["url"] for item in changed[:23]]
+    assert seen[23:] == untouched_history[:5]
+    assert run["collection_progress"]["history"]["requests"] == 5
+
+
+def test_soa_shared_bulletin_reuses_the_designated_owners_exact_receipt(tmp_path, monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial.collection_site_skills import SOA_BULLETIN
+
+    owner, follower = "soa-ai-bulletin-focused", "soa"
+    ordinary_scope = catalog.Scope(
+        "https://www.soa.org/research/topics/collection-fixture/", r"^/globalassets/"
+    )
+    monkeypatch.setitem(runtime.SITE_SKILLS, owner, ("en", (SOA_BULLETIN, ordinary_scope)))
+    monkeypatch.setitem(runtime.SITE_SKILLS, follower, ("en", (SOA_BULLETIN,)))
+    sends = []
+    unavailable = True
+
+    def request(crawler, url, **kwargs):
+        crawler._account_http(url)
+        sends.append(url)
+        if unavailable:
+            raise RuntimeError("HTTP 503")
+        raw = body(("/globalassets/assets/files/research/report.pdf", "Verified bulletin entry"))
+        return raw, {"content-type": "text/html"}, url
+
+    monkeypatch.setattr(runtime._BudgetCrawler, "_request", request)
+    config = {"state_root": str(tmp_path), "data_root": str(tmp_path / "data"), "targets": {}}
+    state_path = runtime._state_path(config)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+
+    def run(site, day):
+        state = runtime._load_state(state_path)
+        receipt = runtime._run_site(site, day, config, state, None, observe_only=True)
+        return receipt["catalog_runs"][-1]
+
+    waiting = run(follower, "2026-12-02")
+    assert waiting["status"] == "pending" and waiting["request_count"] == 0
+    assert waiting["scopes"][0]["required_observation_owner"] == owner
+    failed = run(owner, "2026-12-02")
+    assert failed["status"] == "pending"
+    assert all(scope["observation_run_id"] == failed["run_id"] for scope in failed["scopes"])
+    assert "snapshot_id" not in failed["scopes"][0]
+    old_receipt = tmp_path / "receipts" / "2026-12-02" / f"{owner}.json"
+    old_bytes = old_receipt.read_bytes()
+    unavailable = False
+    original = run(owner, "2026-12-07")
+    replay = run(follower, "2026-12-07")
+    expected_reads = [SOA_BULLETIN.url, ordinary_scope.url] * 2
+    assert sends == expected_reads
+    assert replay["request_count"] == 0 and replay["status"] == "complete"
+    own_scope, non_shared = original["scopes"]
+    [scope] = replay["scopes"]
+    assert own_scope["observation_owner"] == scope["observation_owner"] == owner
+    assert own_scope["observation_run_id"] == scope["observation_run_id"] == original["run_id"]
+    assert (
+        own_scope["observation_snapshot_id"]
+        == scope["observation_snapshot_id"]
+        == original["run_id"]
+    )
+    assert own_scope["observation_execution_id"] == scope["observation_execution_id"]
+    assert scope["observation_execution_id"] == original["catalog_execution_id"]
+    assert own_scope["observation_sha256"] == scope["observation_sha256"]
+    assert non_shared["observation_run_id"] == failed["run_id"]
+    assert old_receipt.read_bytes() == old_bytes
+    assert scope["reused_prior_execution"]
+    assert scope["observation_at"] == original["observed_at"]
+    later = run(follower, "2026-12-08")
+    assert sends == expected_reads
+    assert later["status"] == "pending" and later["request_count"] == 0
+    assert later["scopes"][0]["required_observation_owner"] == owner
+    assert "observation_at" not in later["scopes"][0]
+    assert later["scopes"][0]["last_complete"] == scope["snapshot_id"]
+    assert runtime._load_receipts(tmp_path / "receipts")[("2026-12-08", follower)]
+
+
+def test_indirect_bulletin_discovery_keeps_old_and_current_sources_while_waiting(
+    tmp_path, monkeypatch
+):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial.collection_site_skills import SOA_BULLETIN
+    from tests.test_source_portal_daily import _processed
+
+    site_id = "soa-ai-topic-landing"
+    seed = runtime.SITE_SKILLS[site_id][1][0].url
+    older_source = "https://www.soa.org/resources/research-reports/2024/previous/"
+    sent = []
+
+    def request(crawler, url, **_kwargs):
+        crawler._account_http(url)
+        sent.append(url)
+        return body((SOA_BULLETIN.url, "Research Bulletin")), {"content-type": "text/html"}, url
+
+    monkeypatch.setattr(runtime._BudgetCrawler, "_request", request)
+    monkeypatch.setattr(runtime, "_process_articles", lambda *_args, **_kwargs: _processed())
+    monkeypatch.setattr(runtime, "_write_catalog_source_sightings", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(runtime, "_catalog_material_events", lambda *_args, **_kwargs: [])
+    config = {"state_root": str(tmp_path), "data_root": str(tmp_path / "data"), "targets": {}}
+    state_path = runtime._state_path(config)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    state = runtime._load_state(state_path)
+    old = {
+        "url": SOA_BULLETIN.url,
+        "kind": "page",
+        "depth": 1,
+        "referrer": older_source,
+        "title": "Prior bulletin link",
+        "attempts": 1,
+        "last_error": "HTTP 503",
+    }
+    state["sites"][site_id] = {
+        "cursor": 1,
+        "queue": [
+            {**old, "attempts": 0},
+            old,
+            {
+                **old,
+                "url": SOA_BULLETIN.url.rstrip("/"),
+                "referrer": SOA_BULLETIN.url,
+                "depth": 0,
+                "attempts": 2,
+                "last_error": "Prior direct read failed",
+            },
+        ],
+        "catalog_frontier": {"cursor": 0, "queue": [], "retry_queue": [old]},
+    }
+    for day in ("2026-12-02", "2026-12-03"):
+        receipt = runtime._run_site(site_id, day, config, state, None)["catalog_runs"][-1]
+        assert receipt["request_count"] == 1
+        assert [scope["url"] for scope in receipt["scopes"]] == [seed, SOA_BULLETIN.url]
+        shared = receipt["scopes"][1]
+        assert shared["status"] == "pending"
+        assert shared["required_observation_owner"] == "soa-ai-bulletin-focused"
+        assert not shared.get("observation_run_id")
+        by_parent = {row["parent_url"]: row for row in shared["discovery_sources"]}
+        assert set(by_parent) == {older_source, seed}
+        assert by_parent[seed]["parent_sha256"]
+        assert by_parent[seed]["source_site"] == site_id
+        assert by_parent[older_source]["source"] == "legacy_discovery_cursor"
+        state = runtime._load_state(state_path)
+        site_state = state["sites"][site_id]
+        assert (
+            site_state["cursor"]
+            == site_state["catalog_frontier"]["history_progress"]["legacy_cursor"]
+            == 1
+        )
+        assert not runtime._pending_capture_frontier(site_state["catalog_frontier"])
+        candidate = site_state["catalog"]["candidates"][SOA_BULLETIN.url]
+        assert candidate["attempts"] == 1 and candidate["last_error"] == "HTTP 503"
+        direct = site_state["catalog"]["candidates"][SOA_BULLETIN.url.rstrip("/")]
+        assert direct["attempts"] == 2 and not direct["sources"]
+    assert sent == [seed, seed]
+
+
+def test_old_captured_body_still_has_independent_version_verification_to_resume():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    url, page = ENTRY + "report.pdf", ENTRY + "new-introduction/"
+    candidate = {
+        "lane": "history",
+        "state": "captured",
+        "generation": "legacy",
+        "article_key": "old",
+        "sources": [{"parent_url": ENTRY, "kind": "file", "title": "Old title"}],
+    }
+    inventory = {"candidates": {url: candidate}}
+    pending = {
+        "url": url,
+        "kind": "document",
+        "title": "Report",
+        "referrer": page,
+        "attempts": 2,
+        "last_error": "HTTP Error 404",
+        "discovery_metadata": {
+            "catalog_generation": "legacy",
+            "catalog_lane": "changed",
+            "catalog_primary_body": True,
+            "catalog_attachment_sources": [{"parent_url": page, "parent_sha256": "d" * 64}],
+        },
+    }
+    state = {"queue": [pending], "cursor": 0}
+    runtime._save_catalog_progress(inventory, state)
+    assert candidate["article_key"] == "old"
+    assert [source["parent_url"] for source in candidate["sources"]] == [ENTRY, page]
+    assert runtime._catalog_frontier(inventory, state, {}, "2026-12-03") == [pending]
+    summary = runtime._catalog_run_summary(
+        inventory, {"status": "complete"}, None, capture_state=state
+    )
+    assert summary["changed_remaining"] == summary["retry_remaining"] == 1
+    assert summary["collection_stops"][0]["error"] == "HTTP Error 404"
