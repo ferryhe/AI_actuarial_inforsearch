@@ -42,6 +42,7 @@ import {
   type ArticleInterpretation,
 } from "@/lib/article-interpretation-format";
 import { categoryDisplayName } from "@/lib/category-labels";
+import { formatPublicationDate } from "@/lib/date-format";
 import { hasCompleteLocalizedCatalogMetadata, localizedCatalogMetadata } from "@/lib/bilingual-metadata";
 
 interface FileData {
@@ -59,6 +60,7 @@ interface FileData {
   has_local_original?: boolean;
   crawl_time?: string;
   last_seen?: string;
+  publication_date?: string | null;
   category?: string;
   summary?: string;
   keywords?: string[];
@@ -1086,6 +1088,11 @@ export default function FileDetail() {
               <MetaRow label={t("fv.content_type")} testId="text-content-type">{file.content_type || "-"}</MetaRow>
               <MetaRow label={t("fv.file_size")} testId="text-file-size">{formatBytes(file.bytes)}</MetaRow>
               {file.local_path && <MetaRow label={t("fv.local_path")} testId="text-local-path"><span className="text-xs break-all font-mono">{file.local_path}</span></MetaRow>}
+              <MetaRow label={t("db.publication_date")} testId="text-original-publication-date">
+                {file.publication_date
+                  ? <time dateTime={file.publication_date}>{formatPublicationDate(file.publication_date, lang)}</time>
+                  : t("db.publication_date_unknown")}
+              </MetaRow>
               <MetaRow label={t("fv.collected_date")} testId="text-collected">{formatDate(file.crawl_time || file.last_seen)}</MetaRow>
             </tbody>
           </table>

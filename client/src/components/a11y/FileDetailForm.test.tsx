@@ -14,6 +14,29 @@ vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ permissions: ["catal
 vi.mock("@/hooks/use-theme", () => ({ useTheme: () => ({ theme: "light", toggleTheme: vi.fn() }) }));
 beforeEach(() => { window.scrollTo = vi.fn(); window.history.pushState({}, "", "/file-detail?url=file-smoke"); apiGet.mockImplementation((url) => Promise.resolve(url.includes("/detail") ? { file: { url: "file-smoke", title: "Smoke file", original_filename: "smoke.pdf", source_site: "smoke", content_type: "text/plain", bytes: 12, local_path: "/tmp/smoke.txt", category: "General", summary: "Summary", keywords: ["actuarial"] } } : url.includes("/markdown") ? { markdown: { markdown_content: "text", markdown_source: "manual" } } : url.includes("chunk-sets") ? { chunk_sets: [] } : url.includes("categories") ? { categories: { General: [] } } : url.includes("chunk/profiles") ? { profiles: [{ profile_id: "p", name: "Default" }] } : { tasks: [] })); });
 afterEach(() => { cleanup(); localStorage.removeItem("lang"); });
+it.each([
+  { lang: "en", date: "2024-02", label: "Original publication date", shown: "Feb 2024" },
+  { lang: "zh", date: "2025-01-01", label: "原始发布日期", shown: "2025年1月1日" },
+  { lang: "en", date: "2023", label: "Original publication date", shown: "2023" },
+  { lang: "zh", date: null, label: "原始发布日期", shown: "原始发布日期待核" },
+])("displays the original publication date for $lang and $date independently of collection", async ({ lang, date, label, shown }) => {
+  localStorage.setItem("lang", lang);
+  const getFixture = apiGet.getMockImplementation()!;
+  apiGet.mockImplementation(async (url) => url.includes("/files/detail?")
+    ? { file: { url: "file-smoke", title: "Smoke file", crawl_time: "2026-10-15T19:58:53Z", publication_date: date } }
+    : getFixture(url));
+  render(<Layout><FileDetail /></Layout>);
+  const cell = await screen.findByTestId("text-original-publication-date");
+  expect(within(cell.closest("tr")!).getByText(label)).toBeInTheDocument();
+  expect(cell).toHaveTextContent(shown);
+  if (date) {
+    expect(cell.querySelector("time")).toHaveAttribute("datetime", date);
+  } else {
+    expect(cell.querySelector("time")).toBeNull();
+  }
+  expect(screen.getByTestId("text-collected")).toHaveTextContent("2026");
+});
+
 it("labels real file-detail edit and catalog forms with no axe violations", async () => {
   const user = userEvent.setup(); const { container } = render(<Layout><FileDetail /></Layout>);
   await user.click(await screen.findByTestId("button-edit"));

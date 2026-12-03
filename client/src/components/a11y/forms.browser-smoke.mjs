@@ -136,12 +136,13 @@ try {
   await database.goto(`${process.env.SMOKE_URL || "http://127.0.0.1:5173"}/database`, { waitUntil: "domcontentloaded" });
   const dbSearch = database.getByTestId("input-search"); await dbSearch.waitFor();
   await database.getByTestId("button-toggle-filters").click();
-  for (const id of ["input-search", "button-toggle-filters", "select-source", "select-category", "select-sort"]) { await assertTarget(database, id); assert.equal(await database.getByTestId(id).evaluate((node) => Boolean(node.labels?.[0]?.textContent?.trim() || node.getAttribute("aria-label") || node.textContent?.trim())), true, `${id} lacks a visible label`); }
+  for (const id of ["input-search", "button-toggle-filters", "select-source", "select-category", "button-sort-first_seen", "button-sort-publication_date", "button-sort-direction"]) { await assertTarget(database, id); assert.equal(await database.getByTestId(id).evaluate((node) => Boolean(node.labels?.[0]?.textContent?.trim() || node.getAttribute("aria-label") || node.textContent?.trim())), true, `${id} lacks a visible label`); }
   await dbSearch.focus(); await database.keyboard.press("Tab"); assert.equal(await database.getByTestId("button-toggle-filters").evaluate((node) => document.activeElement === node), true);
   await assertVisibleFocus(database);
+  await database.getByTestId("button-switch-database-view").click();
   for (const id of ["button-export-csv", "button-export-full-csv", "checkbox-include-deleted"]) await assertTarget(database, id);
   const exportInternal = await database.getByTestId("checkbox-export-internal-fields").locator("xpath=parent::label").boundingBox(); assert.ok(exportInternal && exportInternal.width >= 43.9 && exportInternal.height >= 43.9, JSON.stringify(exportInternal));
-  await database.getByTestId("select-source").selectOption("Smoke");
+  await database.getByTestId("select-source").selectOption("smoke");
   await assertTarget(database, "button-clear-filters");
   await dbSearch.fill("smoke");
   for (const id of ["button-clear-search", "input-page-jump", "button-page-jump", "button-select-all-visible", "button-bulk-delete", "checkbox-select-mobile-0", "button-ai-explain-mobile-0", "button-preview-mobile-0", "button-download-mobile-0", "button-prev-page", "button-next-page"]) await assertTarget(database, id);

@@ -9,6 +9,16 @@ export function formatUtcIso(value: string | null | undefined, assumeUtcForNaive
   return parseDateTime(value, assumeUtcForNaive)?.toISOString() ?? null;
 }
 
+export function formatPublicationDate(value: string, lang: string): string {
+  const isoDate = value.length === 4 ? value + "-01-01" : value.length === 7 ? value + "-01" : value;
+  return formatDateTime(isoDate + "T00:00:00Z", lang, {
+    year: "numeric",
+    month: value.length >= 7 ? "short" : undefined,
+    day: value.length === 10 ? "numeric" : undefined,
+    timeZone: "UTC",
+  });
+}
+
 export function formatDateTime(
   value: string | null | undefined,
   lang: string,

@@ -6,7 +6,7 @@ describe("report material browsing", () => {
   it("uses the material view for ordinary browsing and keeps file management explicit", () => {
     const ordinary = parseDatabaseQueryState("");
     expect(buildFilesParams(ordinary).get("view")).toBe("materials");
-    expect(buildFilesParams(ordinary).get("order_by")).toBe("publication_date");
+    expect(buildFilesParams(ordinary).get("order_by")).toBe("first_seen");
     expect(buildFilesParams(ordinary).get("order_dir")).toBe("desc");
     const originals = parseDatabaseQueryState("?view=files&order_by=first_seen");
     expect(buildFilesParams(originals).has("view")).toBe(false);

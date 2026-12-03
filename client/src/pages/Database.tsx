@@ -29,6 +29,7 @@ import { useAuth } from "@/context/AuthContext";
 import { apiGet, apiPost } from "@/lib/api";
 import { categoryDisplayName } from "@/lib/category-labels";
 import { localizedCatalogMetadata } from "@/lib/bilingual-metadata";
+import { formatPublicationDate } from "@/lib/date-format";
 import {
   buildDatabaseLocation,
   buildFilesParams,
@@ -105,16 +106,6 @@ function formatDate(dateStr: string, lang: string): string {
     day: "numeric",
     year: "numeric",
   }).format(d);
-}
-
-function formatPublicationDate(value: string, lang: string): string {
-  const isoDate = value.length === 4 ? value + "-01-01" : value.length === 7 ? value + "-01" : value;
-  return new Intl.DateTimeFormat(lang === "zh" ? "zh-CN" : "en-US", {
-    year: "numeric",
-    month: value.length >= 7 ? "short" : undefined,
-    day: value.length === 10 ? "numeric" : undefined,
-    timeZone: "UTC",
-  }).format(new Date(isoDate + "T00:00:00Z"));
 }
 
 interface CachedFilesEntry {
@@ -310,6 +301,22 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
   const [sources, setSources] = useState<SourceOption[]>(initialCachedMeta?.sources || []);
   const [categories, setCategories] = useState<CategoryOption[]>(initialCachedMeta?.categories || []);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const sortMenuRef = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    function dismiss(event: MouseEvent | KeyboardEvent) {
+      const menu = sortMenuRef.current;
+      if (!menu?.open) return;
+      if (event instanceof KeyboardEvent && event.key === "Escape") {
+        menu.open = false;
+        menu.querySelector("summary")?.focus();
+      } else if (event instanceof MouseEvent && !menu.contains(event.target as Node)) {
+        menu.open = false;
+      }
+    }
+    document.addEventListener("click", dismiss);
+    document.addEventListener("keydown", dismiss);
+    return () => { document.removeEventListener("click", dismiss); document.removeEventListener("keydown", dismiss); };
+  }, []);
   const [selectedUrls, setSelectedUrls] = useState<string[]>([]);
   const [showBulkDeleteModal, setShowBulkDeleteModal] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
@@ -647,36 +654,77 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
   const allVisibleSelected = selectableVisibleUrls.length > 0 && selectableVisibleUrls.every((url) => selectedUrls.includes(url));
   const dateField = orderBy === "first_seen" || orderBy === "last_seen" || orderBy === "publication_date"
     ? orderBy
-    : view === "materials" ? "publication_date" : "first_seen";
+    : "first_seen";
   const dateLabel = t(dateField === "publication_date" ? "db.publication_date" : dateField === "last_seen" ? "db.last_seen" : "db.first_seen");
+
+  const selectedCategory = categories.find((item) => item.name === category);
+  const categoryLabel = category === "__uncategorized__"
+    ? t("db.uncategorized")
+    : selectedCategory ? categoryDisplayName(selectedCategory, lang) : category;
+  const dateSort = orderBy === "first_seen" || orderBy === "publication_date" || orderBy === "last_seen";
+  const sortLabels = {
+    last_seen: t("db.last_seen"),
+    title: t("db.sort_field_title"),
+    source_site: t("db.source"),
+    bytes: t("db.sort_field_size"),
+  };
+  let directionLabel = orderDir === "desc" ? t("db.newest_first") : t("db.oldest_first");
+  if (orderBy === "title" || orderBy === "source_site") {
+    directionLabel = orderDir === "asc" ? t("db.ascending") : t("db.descending");
+  } else if (orderBy === "bytes") {
+    directionLabel = orderDir === "asc" ? t("db.smallest_first") : t("db.largest_first");
+  }
+  function chooseSort(field: SortField) {
+    const nextIsDate = field === "first_seen" || field === "publication_date" || field === "last_seen";
+    if (field !== orderBy && (!dateSort || !nextIsDate)) {
+      setOrderDir(field === "title" || field === "source_site" ? "asc" : "desc");
+    }
+    setOrderBy(field);
+    if (sortMenuRef.current?.open) {
+      sortMenuRef.current.open = false;
+      sortMenuRef.current.querySelector("summary")?.focus();
+    }
+  }
 
   return (
     <div className="space-y-6">
       <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5 }}
-        className="flex items-start justify-between gap-3">
+        className="flex flex-col items-start justify-between gap-3 sm:flex-row">
         <div>
           <h1 className="text-2xl sm:text-3xl font-serif font-bold tracking-tight">
             {t("db.title")}
           </h1>
           <p className="text-muted-foreground mt-1 text-sm">{t("db.subtitle")}</p>
         </div>
-        <div className="flex items-center gap-2 flex-wrap justify-end">
-          {canSwitchView && (
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedUrls([]);
-                setIncludeDeleted(false);
-                setOffset(0);
-                if (view === "materials" && orderBy === "publication_date") setOrderBy("last_seen");
-                if (view === "files" && orderBy === "last_seen") setOrderBy("publication_date");
-                setView(view === "materials" ? "files" : "materials");
-              }}
-              className="min-h-[48px] rounded-lg border border-border bg-card px-3 py-2 text-xs font-medium hover:bg-muted"
-              data-testid="button-switch-database-view"
-            >
-              {t(view === "materials" ? "db.view_originals" : "db.view_materials")}
-            </button>
+        <div className="flex items-center gap-2 flex-wrap justify-start sm:justify-end">
+          {!initialState.snapshotId && (
+            <div className="relative flex flex-wrap items-center gap-1" role="group" aria-label={t("db.sort_by")}>
+              {(["first_seen", "publication_date"] as const).map((field) => (
+                <button key={field} type="button" aria-pressed={orderBy === field}
+                  data-testid={"button-sort-" + field}
+                  onClick={() => chooseSort(field)}
+                  className={cn("min-h-[44px] rounded-lg border px-3 text-sm", orderBy === field ? "border-primary bg-primary/10 text-primary" : "border-border bg-card")}>
+                  {field === "first_seen" ? t("db.first_seen") : t("db.publication_date")}
+                </button>
+              ))}
+              <details ref={sortMenuRef}>
+                <summary className="min-h-[44px] cursor-pointer rounded-lg border border-border bg-card px-3 py-2 text-sm" aria-label={orderBy in sortLabels ? `${t("db.other_sort")}: ${sortLabels[orderBy as keyof typeof sortLabels]}` : t("db.other_sort")}>{orderBy in sortLabels ? sortLabels[orderBy as keyof typeof sortLabels] + " ▾" : "⋯"}</summary>
+                <div className="absolute right-0 z-20 mt-1 min-w-[160px] rounded-lg border border-border bg-card p-2 shadow-lg">
+                  {(["last_seen", "title", "source_site", "bytes"] as const).map((field) => (
+                    <button key={field} type="button" data-testid={"button-sort-" + field} aria-pressed={orderBy === field}
+                      className="block min-h-[44px] w-full rounded px-3 text-left text-sm hover:bg-muted"
+                      onClick={() => chooseSort(field)}>
+                      {sortLabels[field]}
+                    </button>
+                  ))}
+                </div>
+              </details>
+              <button type="button" data-testid="button-sort-direction"
+                onClick={() => setOrderDir(orderDir === "desc" ? "asc" : "desc")}
+                className="min-h-[44px] rounded-lg border border-border bg-card px-3 text-sm">
+                {directionLabel}
+              </button>
+            </div>
           )}
           {canExportFiles && (
             <>
@@ -795,7 +843,7 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
           data-testid="button-toggle-filters"
         >
           <Filter className="w-4 h-4" />
-          {t("db.filters")}
+          {t("db.display_controls")}
           {activeFilterCount > 0 && (
             <span className="ml-1 w-5 h-5 rounded-full bg-primary text-primary-foreground text-xs flex items-center justify-center">
               {activeFilterCount}
@@ -809,7 +857,7 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
           initial={{ opacity: 0, height: 0 }}
           animate={{ opacity: 1, height: "auto" }}
           exit={{ opacity: 0, height: 0 }}
-          className="flex flex-col sm:flex-row gap-3 flex-wrap"
+          className="flex flex-col sm:flex-row gap-3 flex-wrap rounded-xl border border-border bg-card p-4"
         >
           <div className="flex-1 min-w-[160px]">
             <label htmlFor="select-source" className="text-xs font-medium text-muted-foreground mb-1 block">{t("db.source")}</label>
@@ -845,31 +893,34 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
               ))}
             </select>
           </div>
-          <div className="flex-1 min-w-[160px]">
-            <label htmlFor="select-sort" className="text-xs font-medium text-muted-foreground mb-1 block">{t("db.sort_by")}</label>
-            <select
-              id="select-sort"
-              value={`${orderBy}:${orderDir}`}
-              onChange={(e) => {
-                const [f, d] = e.target.value.split(":") as [SortField, SortDir];
-                setOrderBy(f);
-                setOrderDir(d);
-              }}
-              className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-border bg-card text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
-              data-testid="select-sort"
-            >
-              {initialState.snapshotId && <option value="snapshot_order:asc">{t("db.snapshot_order")}</option>}
-              {!initialState.snapshotId && <option value="publication_date:desc">{t("db.sort_publication_newest")}</option>}
-              {!initialState.snapshotId && <option value="publication_date:asc">{t("db.sort_publication_oldest")}</option>}
-              <option value="last_seen:desc">{t("db.sort_date_newest")}</option>
-              <option value="last_seen:asc">{t("db.sort_date_oldest")}</option>
-              <option value="first_seen:desc">{t("db.sort_first_seen_newest")}</option>
-              <option value="first_seen:asc">{t("db.sort_first_seen_oldest")}</option>
-              <option value="title:asc">{t("db.sort_title_az")}</option>
-              <option value="source_site:asc">{t("db.sort_source_az")}</option>
-              <option value="bytes:desc">{t("db.sort_size_largest")}</option>
-            </select>
-          </div>
+          {initialState.snapshotId && (
+            <div className="flex-1 min-w-[160px]">
+              <label htmlFor="snapshot-sort" className="block text-xs font-medium text-muted-foreground">{t("db.sort_by")}</label>
+              <select id="snapshot-sort" data-testid="select-sort" value={`${orderBy}:${orderDir}`}
+                className="min-h-[44px] w-full rounded-lg border border-border bg-card px-3 text-sm"
+                onChange={(e) => { const [field, direction] = e.target.value.split(":") as [SortField, SortDir]; setOrderBy(field); setOrderDir(direction); }}>
+                <option value="snapshot_order:asc">{t("db.snapshot_order")}</option>
+                <option value="last_seen:desc">{t("db.sort_date_newest")}</option><option value="last_seen:asc">{t("db.sort_date_oldest")}</option>
+                <option value="first_seen:desc">{t("db.sort_first_seen_newest")}</option><option value="first_seen:asc">{t("db.sort_first_seen_oldest")}</option>
+                <option value="title:asc">{t("db.sort_title_az")}</option><option value="source_site:asc">{t("db.sort_source_az")}</option><option value="bytes:desc">{t("db.sort_size_largest")}</option>
+              </select>
+            </div>
+          )}
+          {canSwitchView && (
+            <div className="w-full flex flex-wrap items-center gap-2 border-t border-border pt-3">
+              <span className="text-xs font-medium text-muted-foreground">{t("db.display_label")}</span>
+              <div className="inline-flex rounded-lg border border-border bg-card p-1" role="group" aria-label={t("db.display_label")}>
+              {(["materials", "files"] as const).map((target) => (
+                <button key={target} type="button" aria-pressed={view === target}
+                  data-testid={view !== target ? "button-switch-database-view" : undefined}
+                  onClick={() => { if (target !== view) { setSelectedUrls([]); setIncludeDeleted(false); setOffset(0); setView(target); } }}
+                  className={cn("min-h-[44px] rounded-md px-3 text-sm", view === target ? "bg-primary/10 text-primary" : "bg-card text-muted-foreground")}>
+                  {target === "materials" ? (t("db.group_materials")) : (t("db.show_originals"))}
+                </button>
+              ))}
+              </div>
+            </div>
+          )}
           <div className="flex items-end gap-3">
             {canDeleteFiles && (
               <label className="flex min-h-[48px] items-center gap-2 cursor-pointer px-3 py-2 rounded-lg border border-border bg-card text-sm" data-testid="checkbox-include-deleted">
@@ -896,8 +947,9 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
         </motion.div>
       )}
 
-      <div className="text-xs text-muted-foreground">
-        {t("db.showing")} {total > 0 ? offset + 1 : 0}–{Math.min(offset + PAGE_SIZE, total)} {t("db.of")} {total} {t(view === "materials" ? "db.materials" : "db.files")}
+      <div className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
+        <span>{t("db.showing")} {total > 0 ? offset + 1 : 0}–{Math.min(offset + PAGE_SIZE, total)} {t("db.of")} {total} {t(view === "materials" ? "db.materials" : "db.files")}</span>
+        {canSwitchView && <span>{source && (sources.find((item) => item.source_key === source)?.[lang === "zh" ? "source_name_zh" : "source_name_en"] || source)}{source && category ? " · " : ""}{categoryLabel}{(source || category) && " · "}{view === "materials" ? (t("db.grouped_materials")) : (t("db.original_files"))}</span>}
       </div>
 
       {loading ? (

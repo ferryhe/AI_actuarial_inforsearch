@@ -2238,6 +2238,7 @@ def test_original_title_is_verified_independent_of_title_observation_order(
         )
         detail = get_file_detail(db_path=db, url=URL)
         assert (detail["published_time"], detail["first_seen"]) == (expected, seen)
+        assert detail["publication_date"] == expected
         assert detail["date_evidence"]["publication"]["status"] == (
             "verified" if expected else "pending"
         )
