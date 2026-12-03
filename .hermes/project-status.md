@@ -1,3 +1,9 @@
+## 2026-12-03 Local collection and historical-data trial
+
+- The trial used the merged #518–523 code and the local Content Hub. Migrations 0008 and 0009 ran after a verified database backup. Collection and monitoring used isolated run state and receipts.
+- The first Taiwan and Hong Kong catalog receipts failed on PDF paths containing spaces. Replaying their saved deliveries with the path serialization fix produced the original run IDs without another HTTP request. An Australian landing page was linked to an existing PDF with exact version and original-byte evidence.
+- Swiss PDF version 4883 has an unsupported cover-font encoding. The date and relationship readers now leave that file pending and let the batch continue. The scheduled collectors and remote serving databases were outside this local trial.
+
 ## 2026-11-10 Issue #480 — local review passed; Draft PR authorized; live UAT still blocked
 
 - The first fresh local review was completed on the verified gpt-6-sol/high route and requested one AC3/AC4 clarification in T12. TypeSafe's preliminary assessment was ambiguous; controller review of the fixture and runbook confirmed the concrete conflict, so the finding was accepted and the review cycle recorded as changes.

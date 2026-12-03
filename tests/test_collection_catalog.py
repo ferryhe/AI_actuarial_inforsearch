@@ -1461,6 +1461,58 @@ def test_receipt_requires_recorded_scope_set_and_preserves_historic_rule_version
     assert old["catalog_runs"][0]["catalog_rules"] == manifest
 
 
+def test_outbox_replays_pdf_paths_with_spaces_without_changing_inventory_urls(tmp_path):
+    import json
+
+    from ai_actuarial import local_collection_runtime as runtime
+
+    run_id = "a" * 64
+    site = "ashk"
+    url = "https://www.actuaries.org.hk/files/精算%20Handbook 2026.pdf?lang=zh"
+    discovery = {"url": url, "kind": "file", "change": "initial"}
+    run = {
+        "run_id": run_id,
+        "site_id": site,
+        "date_local": "2026-12-03",
+        "observed_at": "2026-12-03T12:00:00+00:00",
+        "status": "complete",
+        "observation_only": True,
+        "scopes": [
+            {
+                "scope_id": "b" * 64,
+                "url": "https://www.actuaries.org.hk/files/",
+                "status": "complete",
+                "observation_owner": site,
+                "observation_run_id": run_id,
+                "snapshot_id": run_id,
+                "page_count": 1,
+                "entry_count": 1,
+            }
+        ],
+        "changes": [],
+        "baseline_discoveries": [discovery],
+        "request_limit": 30,
+        "request_count": 1,
+        "request_breakdown": {"directory": 1},
+    }
+    delivery = {"run": run, "stages": {"catalog": runtime._receipt_stage("succeeded")}}
+    inventory = {"receipt_outbox": {run_id: delivery}}
+    (receipt,) = runtime._flush_catalog_receipts(tmp_path, {}, inventory)
+    (saved_run,) = receipt["catalog_runs"]
+    assert saved_run["baseline_discoveries"][0]["url"] == url.replace(" ", "%20")
+    assert discovery["url"] == url
+    assert not inventory["receipt_outbox"]
+    inventory["receipt_outbox"][run_id] = delivery
+    assert runtime._flush_catalog_receipts(tmp_path, {}, inventory) == [receipt]
+    assert json.loads((tmp_path / run["date_local"] / f"{site}.json").read_text("utf-8")) == receipt
+    for invalid in ("https://bad host/path.pdf", "https://example.org/path\t name.pdf"):
+        run["baseline_discoveries"] = [{**discovery, "url": invalid}]
+        with pytest.raises(ValueError, match="initial catalog discoveries are invalid"):
+            runtime._flush_catalog_receipts(
+                tmp_path / "invalid", {}, {"receipt_outbox": {run_id: delivery}}
+            )
+
+
 def test_planned_run_shares_failed_read_once_and_independent_retry_observes_freshly(
     tmp_path, monkeypatch
 ):

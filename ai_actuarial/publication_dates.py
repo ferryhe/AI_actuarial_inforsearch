@@ -957,7 +957,7 @@ def _pdf_evidence(raw, title, url):
         if page is None:
             return language, [], "pdf_cover_read_failed"
         lines = (page.extract_text() or "").splitlines()
-    except (PyPdfError, OSError, ValueError, IndexError, TypeError, KeyError):
+    except (PyPdfError, OSError, ValueError, LookupError, TypeError):
         return language, [], "pdf_cover_read_failed"
     cover = [(index, _text(line)) for index, line in enumerate(lines, 1) if _title(line)]
     if not cover:
