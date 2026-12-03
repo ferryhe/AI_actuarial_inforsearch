@@ -8103,6 +8103,14 @@ def _retain_soa_bulletin_cursor(inventory, site_id, row):
         candidate.update(attempts=row["attempts"], last_error=row.get("last_error"))
 
 
+def _catalog_legacy_sources(candidate):
+    return [
+        source
+        for source in candidate.get("sources", [])
+        if source.get("source") == "legacy_discovery_cursor"
+    ]
+
+
 def _catalog_run_summary(
     inventory: dict[str, Any],
     observation: dict[str, Any],
@@ -8119,6 +8127,27 @@ def _catalog_run_summary(
     frontier = _pending_capture_frontier(capture_state or {})
     for row in frontier:
         pending.setdefault(row["url"], (_catalog_work_lane(row), bool(row.get("attempts"))))
+    stops = []
+    for row in sorted(
+        {row["url"]: row for row in reversed(frontier)}.values(),
+        key=lambda item: (_catalog_work_lane(item) != "changed", not item.get("last_error")),
+    )[:8]:
+        url = row["url"]
+        stop = {
+            "url": url,
+            "lane": _catalog_work_lane(row),
+            "attempts": row.get("attempts", 0),
+            "error": row.get("last_error"),
+        }
+        parent = row.get("referrer")
+        if not parent or parent == url:
+            parents = {
+                source["parent_url"] for source in _catalog_legacy_sources(candidates.get(url, {}))
+            }
+            parent = next(iter(parents)) if len(parents) == 1 else None
+        if parent and parent != url:
+            stop["parent_url"] = parent
+        stops.append(stop)
     history = sum(lane == "history" for lane, _ in pending.values())
     bulletin_sources = {
         (row["parent_url"], row.get("source_site"), row.get("title")): row
@@ -8171,21 +8200,7 @@ def _catalog_run_summary(
         "changed_remaining": sum(lane == "changed" for lane, _ in pending.values()),
         "retry_remaining": sum(retry for _, retry in pending.values()),
         "history_cursor": (capture_state or {}).get("history_progress"),
-        "collection_stops": [
-            {
-                "url": row["url"],
-                "lane": _catalog_work_lane(row),
-                "attempts": row.get("attempts", 0),
-                "error": row.get("last_error"),
-            }
-            for row in sorted(
-                {row["url"]: row for row in reversed(frontier)}.values(),
-                key=lambda item: (
-                    _catalog_work_lane(item) != "changed",
-                    not item.get("last_error"),
-                ),
-            )[:8]
-        ],
+        "collection_stops": stops,
         "translation_reviews": [
             review
             for review in inventory.get("translation_reviews", {}).values()
@@ -8220,9 +8235,9 @@ def _queue_source_catalog_runs(state, directory, runs):
         for run in day_runs:
             site, run_id = run["site_id"], run["run_id"]
             scopes = run.get("scopes", [])
-            keys = {source_portal_for_observation(site, scope["url"]) for scope in scopes}
-            if not keys:
-                keys = {source_portal_for_observation(site, "")}
+            scope_keys = {source_portal_for_observation(site, scope["url"]) for scope in scopes}
+            if not scope_keys:
+                scope_keys = {source_portal_for_observation(site, "")}
             events = {
                 (event["url"], event.get("raw_sha256")): {
                     **event,
@@ -8241,19 +8256,52 @@ def _queue_source_catalog_runs(state, directory, runs):
             budget_reached = (
                 bool(run.get("request_limit")) and run.get("request_count") == run["request_limit"]
             )
+            stops = run.get("collection_stops", [])
+
+            def portal_for(row):
+                parents = (
+                    [row["parent_url"]]
+                    if row.get("parent_url")
+                    else [
+                        source["parent_url"]
+                        for source in row.get("sources", [])
+                        if source.get("parent_url")
+                    ]
+                )
+                key = source_portal_for_observation(site, row["url"], next(iter(parents), ""))
+                # A generic SOA URL alone cannot establish a new ordinary research projection.
+                if site == "soa" and key == "soa-research-topics" and key not in scope_keys:
+                    if not parents or any(
+                        parent == row["url"]
+                        or not _allowed_host(parent, SITES[site])
+                        or source_portal_for_observation(site, row["url"], parent) != key
+                        for parent in parents
+                    ):
+                        return None
+                return key
+
+            keys = scope_keys | {portal_for(row) for row in (*events.values(), *stops)}
             for key in keys - {None}:
 
                 def attributed(row):
-                    parent = row.get("parent_url") or next(
-                        (
-                            source["parent_url"]
-                            for source in row.get("sources", [])
-                            if source.get("parent_url")
-                        ),
-                        "",
-                    )
-                    return source_portal_for_observation(site, row["url"], parent) == key
+                    return portal_for(row) == key
 
+                card_scopes = [row for row in scopes if attributed(row)]
+                changes = [row for row in run["changes"] if attributed(row)]
+                baseline = "not_recorded"
+                if card_scopes:
+                    baseline = flow._catalog_baseline(
+                        {
+                            **run,
+                            "status": (
+                                "complete"
+                                if all(row["status"] == "complete" for row in card_scopes)
+                                else "pending"
+                            ),
+                            "scopes": card_scopes,
+                            "changes": changes,
+                        }
+                    )
                 originals = [row for row in events.values() if attributed(row)]
                 pending_targets = flow._pending_catalog_targets(originals)
                 unassigned = {
@@ -8277,13 +8325,13 @@ def _queue_source_catalog_runs(state, directory, runs):
                 }
                 scope_stops = {
                     stop["url"]: stop
-                    for row in scopes
-                    if row["status"] == "pending" and attributed(row)
+                    for row in card_scopes
+                    if row["status"] == "pending"
                     for stop in [public_scope_stop(row)]
                 }
                 collection_stops = {
                     row["url"]: public_collection_stop(row, budget_reached=budget_reached)
-                    for row in run.get("collection_stops", [])
+                    for row in stops
                     if attributed(row)
                 }
                 reason = None
@@ -8315,7 +8363,7 @@ def _queue_source_catalog_runs(state, directory, runs):
                     "date_local": day,
                     "observed_at": run["observed_at"],
                     "projected_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                    "baseline": flow._catalog_baseline(run),
+                    "baseline": baseline,
                     "reason": reason,
                     "request_count": run.get("request_count", 0),
                     "request_limit": run.get("request_limit", 0),
@@ -8340,8 +8388,14 @@ def _queue_source_catalog_runs(state, directory, runs):
                             field: row.get(field)
                             for field in ("url", "parent_url", "title", "change", "kind")
                         }
-                        for row in (*run.get("baseline_discoveries", []), *run["changes"])
-                        if attributed(row)
+                        for row in (
+                            *(
+                                row
+                                for row in run.get("baseline_discoveries", [])
+                                if attributed(row)
+                            ),
+                            *changes,
+                        )
                     ],
                     "originals": [
                         {
@@ -9133,6 +9187,11 @@ def _catalog_material_events(
                     "evidence_kind": "prior_discovery",
                 },
             )
+        elif not sources:
+            sources = [
+                {**source, "url": row["url"], "evidence_kind": "prior_discovery"}
+                for source in _catalog_legacy_sources(catalog_row)
+            ]
         reused_in_round = (
             kind in {"intake", "revision", "supplement"}
             and current_run_id
