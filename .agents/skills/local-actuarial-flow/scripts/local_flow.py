@@ -2572,10 +2572,15 @@ def make_report(
     ]
     missing_receipt_sites = missing_runtime_receipts
     if runtime_output is None and collection:
+        recorded_collection_sites = {
+            receipt["site_id"]
+            for receipt in collection
+            if any(not run["observation_only"] for run in receipt.get("catalog_runs", []))
+        }
         missing_receipt_sites = [
             item["site_id"]
             for item in status["plan"]["items"]
-            if item["action"] == "collect" and item["site_id"] not in actual
+            if item["action"] == "collect" and item["site_id"] not in recorded_collection_sites
         ]
     stages = {
         **{stage: _aggregate_count_stage(collection, stage) for stage in COUNT_STAGES},

@@ -2953,6 +2953,240 @@ def test_daily_complete_collect_receipts_ignore_historical_monitor_and_hold(
     assert not (noncollecting & set(report["coverage"]["actual_receipt_sites"]))
 
 
+@pytest.mark.parametrize("iaba_action", ["observe_only", "legacy_monitor"])
+def test_daily_planned_collection_stays_unrecorded_with_only_observation(
+    tmp_path, monkeypatch, capsys, iaba_action
+):
+    import hashlib
+    import json
+    import subprocess
+    import sys
+    from contextlib import closing
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import local_collection_target_worker as worker
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _write_original
+
+    flow = runtime._load_flow_module()
+    day = dt.date(2026, 12, 6)
+    root = tmp_path / "receipts"
+    stamp = f"{day}T11:02:00+00:00"
+    url, raw, markdown = (
+        "https://actuaries.org/paper/fixture/",
+        b"<main>Research</main>",
+        "Research",
+    )
+    sha = hashlib.sha256(raw).hexdigest()
+    request = runtime._catalog_readback_request(
+        {
+            "version_id": "1",
+            "material_id": "1",
+            "url": url,
+            "raw_sha256": sha,
+            "markdown_sha256": hashlib.sha256(markdown.encode()).hexdigest(),
+            "members": ["1"],
+            "standalone": True,
+        }
+    )
+    targets = {}
+    for target in ("china", "overseas"):
+        target_root = tmp_path / target
+        db = postgres_url_for_path(target_root / "site")
+
+        def storage():
+            return Storage(db, data_root=target_root)
+
+        with closing(storage()) as store:
+            _write_original(
+                store,
+                url,
+                raw,
+                {"content_version_id": 1, "raw_sha256": sha},
+                stamp,
+                markdown=markdown,
+            )
+        [confirmed] = worker.read_catalog_material_receipts(
+            {"schema_version": 1, "target": target, "versions": [request]}, storage_factory=storage
+        )["confirmed"]
+        assert (confirmed["material_id"], confirmed["first_seen"]) == ("1", stamp)
+        targets[target] = {
+            "status": "acknowledged",
+            "material_status": "confirmed",
+            "receipt_id": f"{target}:1",
+            "first_seen": confirmed["first_seen"],
+            "first_seen_local_date": str(day),
+        }
+    event = {
+        "event": "intake",
+        "url": url,
+        "version_id": "1",
+        "raw_sha256": sha,
+        "material_id": "1",
+        "relationship_status": "standalone",
+        "targets": targets,
+    }
+    plan = flow.make_plan(day)["items"]
+    assert len(plan) == 6 and all(item["action"] == "collect" for item in plan)
+    assert {item["site_id"] for item in plan} >= {"iaa", "iaba"}
+    for index, item in enumerate(plan, 1):
+        site_id = item["site_id"]
+        if site_id != "iaba":
+            receipt = _write_iaba_intake_receipt(
+                runtime,
+                root,
+                f"{index:064x}",
+                f"{day}T11:00:00+00:00",
+                [event] if site_id == "iaa" else [],
+                dict.fromkeys(targets, int(site_id == "iaa")),
+                site_id=site_id,
+            )
+            if site_id == "iaa":
+                manifest = tmp_path / "run-daily.json"
+                manifest.write_text(
+                    json.dumps({"schema_version": 1, "date_local": str(day), "runs": [receipt]}),
+                    encoding="utf-8",
+                )
+
+    def report(*options, output_format="json"):
+        output = subprocess.check_output(
+            [
+                sys.executable,
+                "-X",
+                "utf8",
+                str(runtime.FLOW_SCRIPT),
+                "report",
+                "--date",
+                str(day),
+                "--receipts",
+                str(root),
+                "--format",
+                output_format,
+                *options,
+            ],
+            encoding="utf-8",
+        )
+        return json.loads(output) if output_format == "json" else output
+
+    before = report()
+    assert before["material_intake"]["status"] == "partial"
+    count = dict.fromkeys(targets, {"new": 0, "backfill": 0, "other": 1})
+    assert before["material_intake"]["targets"] == count
+    before_matched = report("--runtime-output", str(manifest))["material_intake"]
+    assert before_matched["status"] == "complete"
+    if iaba_action == "observe_only":
+        scopes = runtime.SITE_SKILLS["iaba"][1]
+        responses = {
+            scope.url: (
+                (
+                    b"%PDF-1.4\nIsolated IABA catalog fixture\n",
+                    {"content-type": "application/pdf"},
+                )
+                if scope.format == "file"
+                else (
+                    b'<main id="content"><a href="/events/2026-annual-meeting/">Annual Meeting</a></main>',
+                    {"content-type": "text/html"},
+                )
+            )
+            for scope in scopes
+        }
+        requested = []
+
+        def replay(crawler, requested_url, **_options):
+            crawler._account_http(requested_url)
+            requested.append(requested_url)
+            data, headers = responses[requested_url]
+            return data, headers, requested_url
+
+        config = tmp_path / "config.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "state_root": str(tmp_path),
+                    "data_root": str(tmp_path / "data"),
+                    "hub_connection_file": str(tmp_path / "unused"),
+                    "targets": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", None)
+        monkeypatch.setattr(runtime._BudgetCrawler, "_request", replay)
+        assert (
+            runtime.main(
+                [
+                    "run-site",
+                    "--site",
+                    "iaba",
+                    "--date",
+                    str(day),
+                    "--observe-only",
+                    "--config",
+                    str(config),
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        receipt = json.loads(capsys.readouterr().out)
+        assert len(requested) == len(set(requested)) == len(responses) == 3
+        [run] = receipt["catalog_runs"]
+        assert run["status"] == "complete" and run["observation_only"]
+        assert "material_events" not in run
+        assert set(receipt["stages"]) == {"catalog"}
+    else:
+        receipt = runtime._write_receipt(
+            root, str(day), "iaba", {"monitor": runtime._receipt_stage("succeeded")}, [], None
+        )
+        assert set(receipt["stages"]) == {"monitor"}
+
+    path = root / str(day) / "iaba.json"
+    stored = path.read_bytes()
+    after = report()
+    assert after["material_intake"]["sites"]["iaba"]["status"] == "not_recorded"
+    assert after["material_intake"]["targets"] == count
+    assert after["material_intake"]["status"] == "partial"
+    assert after["material_intake"]["target_intake_status"] == dict.fromkeys(targets, "partial")
+    assert after["material_intake"]["has_unrecorded"] is True
+    for stage in flow.COUNT_STAGES:
+        assert (
+            after["stages"][stage]["run_observation_sum"]
+            == before["stages"][stage]["run_observation_sum"]
+        )
+    for target in targets:
+        after_target = after["telemetry"]["targets"][target]
+        before_target = before["telemetry"]["targets"][target]
+        assert (
+            after_target["acknowledged_exact_unique_count"]
+            == before_target["acknowledged_exact_unique_count"]
+            == 1
+        )
+        assert (
+            after_target["ready_confirmed_exact_unique_count"]
+            == before_target["ready_confirmed_exact_unique_count"]
+            == 1
+        )
+    [site_status] = [row for row in after["site_statuses"] if row["site_id"] == "iaba"]
+    assert not site_status["failure_stages"]
+    assert report("--runtime-output", str(manifest))["material_intake"] == before_matched
+    assert "国内部分首次收录未记录" in report("--language", "zh", output_format="markdown")
+    assert "Overseas first intake partly unrecorded" in report(
+        "--language", "en", output_format="markdown"
+    )
+    assert path.read_bytes() == stored
+
+    formal = _write_iaba_intake_receipt(
+        runtime, root, "f" * 64, f"{day}T12:00:00+00:00", [], dict.fromkeys(targets, 0)
+    )
+    assert formal["attempt_count"] == 2
+    complete = report()["material_intake"]
+    assert complete["status"] == complete["sites"]["iaba"]["status"] == "complete"
+    assert complete["targets"] == count
+    assert "has_unrecorded" not in complete
+
+
 def test_daily_report_flags_exact_collection_without_catalog_ledger(tmp_path, monkeypatch):
     import hashlib
     import json
