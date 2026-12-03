@@ -2775,8 +2775,8 @@ def _write_iaba_intake_receipt(
     *,
     target_outcomes=None,
     date_local=None,
+    site_id="iaba",
 ):
-    site_id = "iaba"
     scopes = [
         {
             "scope_id": catalog.scope_key(scope),
@@ -2850,6 +2850,107 @@ def _iaba_matched_report(flow, root, receipt, **options):
     report = flow.make_report(day, flow.read_receipts(root), runtime_output=manifest, **options)
     assert report["coverage"]["runtime_attempts_with_receipts"] == ["iaba"]
     return report
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_day_marks_missing_planned_collection_receipts_without_implying_attempts(tmp_path, known):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    day = dt.date(2026, 12, 6)
+    no_receipts = flow.make_report(day, {})["material_intake"]
+    assert no_receipts["status"] == "not_recorded"
+    assert "has_unrecorded" not in no_receipts
+    stamp = f"{day}T11:02:00+00:00"
+    event = {
+        "event": "intake",
+        "url": "https://www.blackactuaries.org/public-meeting.pdf",
+        "version_id": "1",
+        "raw_sha256": "c" * 64,
+        "material_id": "1",
+        "relationship_status": "standalone",
+        "targets": {
+            "china": {
+                "status": "acknowledged",
+                "material_status": "confirmed",
+                "receipt_id": "china:1",
+                "first_seen": stamp,
+                "first_seen_local_date": str(day),
+            },
+        },
+    }
+    receipt = _write_iaba_intake_receipt(
+        runtime,
+        tmp_path,
+        "a" * 64,
+        f"{day}T11:00:00+00:00",
+        [event] if known else [],
+        {"china": int(known), "overseas": 0},
+    )
+    loaded = flow.read_receipts(tmp_path)
+    report = flow.make_report(day, loaded)
+    planned_collect = {
+        row["site_id"] for row in report["plan"]["items"] if row["action"] == "collect"
+    }
+    assert len(planned_collect) == 6 and "iaba" in planned_collect
+    assert report["coverage"]["actual_receipt_sites"] == ["iaba"]
+    assert report["coverage"]["runtime_attempt_sites"] is None
+    for row in report["site_statuses"]:
+        if row["site_id"] in planned_collect - {"iaba"}:
+            assert (row["state"], row["attempt_count"], row["failure_stages"]) == ("not_run", 0, [])
+    summary = report["material_intake"]
+    assert summary["status"] == "partial"
+    assert summary["target_intake_status"] == {"china": "partial", "overseas": "partial"}
+    source = summary["sites"]["iaba"]
+    assert source["target_intake_status"] == {"china": "complete", "overseas": "complete"}
+    assert source["targets"] == summary["targets"]
+    assert summary["targets"]["china"]["other"] == int(known)
+    assert sum(summary["targets"]["overseas"].values()) == 0
+    assert "国内部分首次收录未记录" in flow._material_intake_text(summary, "zh")
+    assert "Overseas first intake partly unrecorded" in flow._material_intake_text(summary, "en")
+    if known:
+        assert "China first intake: 1" in flow._material_intake_text(summary, "en")
+    matched = _iaba_matched_report(flow, tmp_path, receipt)
+    assert matched["material_intake"]["status"] == "complete"
+    assert summary["events"] == matched["material_intake"]["events"]
+    assert report["stages"] == matched["stages"]
+    assert report["telemetry"]["targets"] == matched["telemetry"]["targets"]
+
+
+@pytest.mark.parametrize(
+    ("day_text", "noncollecting"),
+    [
+        ("2026-12-06", set()),
+        ("2026-11-22", {"eaa"}),
+        ("2026-11-23", {"istituto-italiano-degli-attuari"}),
+    ],
+)
+def test_daily_complete_collect_receipts_ignore_historical_monitor_and_hold(
+    tmp_path, day_text, noncollecting
+):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    day = dt.date.fromisoformat(day_text)
+    plan = flow.make_plan(day)
+    assert {row["site_id"] for row in plan["items"] if row["action"] != "collect"} == noncollecting
+    for index, item in enumerate(plan["items"], 1):
+        if item["action"] == "collect":
+            _write_iaba_intake_receipt(
+                runtime,
+                tmp_path,
+                f"{index:064x}",
+                f"{day}T11:00:00+00:00",
+                [],
+                {"china": 0, "overseas": 0},
+                site_id=item["site_id"],
+            )
+    report = flow.make_report(day, flow.read_receipts(tmp_path))
+    summary = report["material_intake"]
+    assert summary["status"] == "complete"
+    assert summary["target_intake_status"] == {"china": "complete", "overseas": "complete"}
+    assert "has_unrecorded" not in summary
+    assert not (noncollecting & set(report["coverage"]["actual_receipt_sites"]))
 
 
 @pytest.mark.parametrize("known", [False, True])
@@ -3411,7 +3512,8 @@ def test_target_send_timeout_and_retry_count_first_intake_in_its_actual_run(tmp_
     )
     receipts = flow.read_receipts(receipts_root)
     today = flow.make_report(day, receipts)["material_intake"]
-    assert today["target_intake_status"]["overseas"] == "complete"
+    assert today["target_intake_status"]["overseas"] == "partial"
+    assert today["sites"]["iaba"]["target_intake_status"]["overseas"] == "complete"
     window = (
         dt.datetime(2026, 11, 30, tzinfo=dt.timezone.utc),
         dt.datetime(2026, 12, 7, tzinfo=dt.timezone.utc),
@@ -4258,7 +4360,11 @@ def test_acknowledged_file_with_target_readback_timeout_keeps_intake_pending(tmp
     receipts = flow.read_receipts(tmp_path)
     report_day = dt.date.fromisoformat(date)
     daily = flow.make_report(report_day, receipts)["material_intake"]
-    assert daily["target_intake_status"] == report["material_intake"]["target_intake_status"]
+    assert daily["target_intake_status"] == {"china": "partial", "overseas": "pending"}
+    assert (
+        daily["sites"]["iaba"]["target_intake_status"]
+        == report["material_intake"]["target_intake_status"]
+    )
     assert all(
         receipt["stages"][f"{target}_ack"]["acknowledged"] == 1
         and report["telemetry"]["targets"][target]["ready_confirmed_exact_unique_count"] == 1
@@ -4285,7 +4391,11 @@ def test_acknowledged_file_with_target_readback_timeout_keeps_intake_pending(tmp
     [overseas] = projected["targets"]["overseas"]
     assert overseas["first_seen_utc"] == stamp
     daily = flow.make_report(report_day, receipts, catalog_followups=followups)["material_intake"]
-    assert daily["target_intake_status"] == {"china": "complete", "overseas": "complete"}
+    assert daily["target_intake_status"] == {"china": "partial", "overseas": "partial"}
+    assert daily["sites"]["iaba"]["target_intake_status"] == {
+        "china": "complete",
+        "overseas": "complete",
+    }
     assert [row["first_seen_utc"] for row in daily["events"]["overseas"]] == [stamp]
 
 

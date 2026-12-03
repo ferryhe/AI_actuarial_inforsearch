@@ -2458,7 +2458,7 @@ def _material_totals(intakes, actions, rounds, pending_targets=(), *, missing_le
 
 
 def _daily_material_intake(
-    day, receipts, followups, actual, matched_sites, backlog_execution_id, missing_runtime_sites=()
+    day, receipts, followups, actual, matched_sites, backlog_execution_id, missing_receipt_sites=()
 ):
     run_ids = (
         None
@@ -2478,7 +2478,7 @@ def _daily_material_intake(
         backlog_execution_id=backlog_execution_id,
     )
     rounds, intakes, actions = ledger["rounds"], ledger["intakes"], ledger["original_actions"]
-    sites_without_ledger = set(missing_runtime_sites) | {
+    sites_without_ledger = set(missing_receipt_sites) | {
         site
         for site, receipt in actual.items()
         if (matched_sites is None or site in matched_sites)
@@ -2563,6 +2563,13 @@ def make_report(
     missing_runtime_receipts = [
         site for site in runtime_attempt_sites if site not in matched_runtime_sites
     ]
+    missing_receipt_sites = missing_runtime_receipts
+    if runtime_output is None and collection:
+        missing_receipt_sites = [
+            item["site_id"]
+            for item in status["plan"]["items"]
+            if item["action"] == "collect" and item["site_id"] not in actual
+        ]
     stages = {
         **{stage: _aggregate_count_stage(collection, stage) for stage in COUNT_STAGES},
         **{stage: _aggregate_ack_stage(collection, stage) for stage in ACK_STAGES},
@@ -2641,7 +2648,7 @@ def make_report(
             actual,
             matched_runtime_sites if runtime_output is not None else None,
             (runtime_output or {}).get("backlog_execution_id"),
-            missing_runtime_sites=missing_runtime_receipts,
+            missing_receipt_sites=missing_receipt_sites,
         ),
         "monitoring_only": {
             "planned_sites": [
