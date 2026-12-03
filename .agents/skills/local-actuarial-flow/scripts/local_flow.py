@@ -2478,13 +2478,20 @@ def _daily_material_intake(
         backlog_execution_id=backlog_execution_id,
     )
     rounds, intakes, actions = ledger["rounds"], ledger["intakes"], ledger["original_actions"]
-    sites_without_ledger = set(missing_receipt_sites) | {
-        site
-        for site, receipt in actual.items()
-        if (matched_sites is None or site in matched_sites)
-        and "monitor" not in receipt["stages"]
-        and not receipt.get("catalog_runs")
-    }
+    sites_without_ledger = set(missing_receipt_sites)
+    for site, receipt in actual.items():
+        if "monitor" in receipt["stages"] or (
+            matched_sites is not None and site not in matched_sites
+        ):
+            continue
+        catalog_runs = receipt.get("catalog_runs", [])
+        monitor_attempts = receipt.get("legacy_monitor", {}).get("attempt_count", 0)
+        # The daily v2 receipt can also include collection attempts without a catalog run.
+        if not catalog_runs or (
+            matched_sites is None
+            and receipt["attempt_count"] > len(catalog_runs) + monitor_attempts
+        ):
+            sites_without_ledger.add(site)
     if run_ids is None:
         pending_by_site = {
             site: _pending_catalog_targets(
