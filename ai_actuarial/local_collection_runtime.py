@@ -41,6 +41,8 @@ from ai_actuarial.collection_catalog import (
     catalog_cached_original,
     catalog_candidates,
     catalog_current_sources,
+    catalog_difference,
+    catalog_intake_lane,
     catalog_observed_source,
     catalog_revalidation,
     catalog_source_digest,
@@ -50,8 +52,9 @@ from ai_actuarial.collection_catalog import (
     parse_catalog_page,
     preceding_pagination_url,
     scope_key,
+    stage_catalog_candidates,
 )
-from ai_actuarial.collection_site_skills import IABA_FILES, SITE_SKILLS
+from ai_actuarial.collection_site_skills import IABA_FILES, SITE_SKILLS, SOA_BULLETIN
 from ai_actuarial.collectors.web_page import WebPageCollector
 from ai_actuarial.content_hub import (
     apply_content_hub_schema,
@@ -75,6 +78,7 @@ from ai_actuarial.content_hub import (
 )
 from ai_actuarial.crawler import Crawler
 from ai_actuarial.postgres import DatabaseConfig
+from ai_actuarial.publication_dates import date_decision, extract_original_dates
 from ai_actuarial.report_materials import (
     backfill_materials,
     catalog_material_members,
@@ -84,6 +88,7 @@ from ai_actuarial.report_materials import (
     parse_report_links,
     read_report_artifact,
     report_link_base,
+    report_primary_candidate,
 )
 from ai_actuarial.security import resolve_safe_http_url
 from ai_actuarial.source_portal_daily import is_generic_material_label
@@ -104,6 +109,8 @@ FLOW_SCRIPT = SKILL_ROOT / "scripts" / "local_flow.py"
 TARGET_WORKER = Path(__file__).with_name("local_collection_target_worker.py")
 TIME_ZONE = ZoneInfo("America/New_York")
 MAX_SITE_REQUESTS = 30
+HISTORY_REQUEST_RESERVE = 5
+SOA_BULLETIN_OWNER = "soa-ai-bulletin-focused"
 MAX_SWISS_SITE_REQUESTS = 60
 MAX_DAILY_SITE_RUNS = 8
 MAX_RECONCILE_PAGE = 100
@@ -541,6 +548,7 @@ class _BudgetCrawler(Crawler):
         super().__init__(*args, **kwargs)
         self.site_attempts = 0
         self.site_budget = MAX_SITE_REQUESTS
+        self.request_ceiling: int | None = None
         self.caa_cookie: str | None = None
         self.algolia_key: str | None = None
         self.catalog_site: Site | None = None
@@ -553,6 +561,7 @@ class _BudgetCrawler(Crawler):
     def begin_site(self, budget: int = MAX_SITE_REQUESTS) -> None:
         self.site_attempts = 0
         self.site_budget = min(MAX_SWISS_SITE_REQUESTS, max(1, int(budget)))
+        self.request_ceiling = None
         self.request_counts.clear()
         self._robots.clear()
 
@@ -611,7 +620,9 @@ class _BudgetCrawler(Crawler):
         return self._next_redirect
 
     def _account_http(self, url: str) -> None:
-        if self.site_attempts >= self.site_budget:
+        if self.site_attempts >= (
+            self.site_budget if self.request_ceiling is None else self.request_ceiling
+        ):
             raise RequestBudgetExceeded("site HTTP request budget reached before the next request")
         self.site_attempts += 1
         kind = (
@@ -1472,7 +1483,13 @@ _DOCUMENT_PRIORITY_SITES = {
 }
 
 
-def _prioritize_pending_documents(site: Site, queue: list[dict[str, Any]], cursor: int) -> None:
+def _prioritize_pending_documents(
+    site: Site,
+    queue: list[dict[str, Any]],
+    cursor: int,
+    *,
+    catalog_retry: dict[str, Any] | None = None,
+) -> None:
     """Stable-partition the unconsumed queue suffix for audited sources only."""
     if cursor < 0 or cursor >= len(queue):
         return
@@ -1481,8 +1498,11 @@ def _prioritize_pending_documents(site: Site, queue: list[dict[str, Any]], curso
             queue[cursor:],
             key=lambda item: (
                 (item.get("discovery_metadata") or {}).get("catalog_lane") != "changed",
+                not item.get("budget_request_floor"),
+                not (item.get("discovery_metadata") or {}).get("catalog_primary_body"),
                 not (item.get("discovery_metadata") or {}).get("catalog_revalidation_date"),
-                item.get("kind") != "document",
+                item is not catalog_retry,
+                _catalog_work_lane(item) == "changed" and item.get("kind") == "document",
             ),
         )
         return
@@ -2717,6 +2737,59 @@ def _valid_existing_enrichment(existing: dict[str, Any] | None) -> bool:
     )
 
 
+def _catalog_work_lane(item):
+    return (item.get("discovery_metadata") or {}).get("catalog_lane") or "history"
+
+
+def _catalog_request_floor(item):
+    if (item.get("discovery_metadata") or {}).get("catalog_original"):
+        return 0
+    return item.get("budget_request_floor", 1)
+
+
+def _catalog_priority_body(item):
+    return _catalog_work_lane(item) == "changed" and bool(
+        (item.get("discovery_metadata") or {}).get("catalog_primary_body")
+    )
+
+
+def _runnable_catalog_index(queue, start, remaining, *, history_only=False):
+    return min(
+        (
+            index
+            for index in range(start, len(queue))
+            if _catalog_request_floor(queue[index]) <= remaining
+            and (not history_only or _catalog_work_lane(queue[index]) == "history")
+        ),
+        default=None,
+        key=lambda index: bool(
+            (queue[index].get("discovery_metadata") or {}).get("catalog_revalidation_date")
+        ),
+    )
+
+
+def _collection_priority(item, body, url, title, day):
+    metadata = item.get("discovery_metadata") or {}
+    extraction = extract_original_dates(body, url, title)
+    own = [fact for fact in extraction["evidence"] if fact["scope"] == "original"]
+    publication = date_decision(own, extraction["reason"])["publication"]
+    lane = catalog_intake_lane(
+        _catalog_work_lane(item),
+        publication,
+        day,
+        attachment=bool(metadata.get("catalog_attachment_sources"))
+        and not metadata.get("catalog_primary_body")
+        and not metadata.get("catalog_generation"),
+    )
+    return {
+        "lane": lane,
+        "primary_body": bool(metadata.get("catalog_primary_body")) and lane == "changed",
+        "publication_date": publication.get("value"),
+        "date_status": publication["status"],
+        "version_check": bool(metadata.get("catalog_version_check")),
+    }
+
+
 def _capture(
     site: Site,
     state: dict[str, Any],
@@ -2729,6 +2802,9 @@ def _capture(
     record_portals: bool = True,
     refresh_portal_roots: bool = False,
     preserve_budget: bool = False,
+    intake_day: dt.date | None = None,
+    history_reserve: int = 0,
+    current_sources=None,
 ) -> dict[str, Any]:
     """Enumerate one resumable source frontier, capturing verified files/pages."""
     if site_state.get("completed_frontier"):
@@ -2882,6 +2958,60 @@ def _capture(
 
     page_ids: set[str] = set()
     link_ids: set[str] = set()
+    progress = {
+        lane: {"attempted": 0, "finished": 0, "retries": 0, "failed": 0, "requests": 0}
+        for lane in ("changed", "history")
+    }
+    history_turn = False
+    downloaded_pdfs = {}
+
+    def finish_work(item, lane):
+        if not intake_day:
+            return
+        progress[lane]["finished"] += 1
+        if lane == "history" and not (item.get("discovery_metadata") or {}).get(
+            "catalog_revalidation_date"
+        ):
+            history = site_state.setdefault("history_progress", {"finished": 0, "after": None})
+            history.update(finished=history["finished"] + 1, after=_queue_identity(item))
+
+    def record_priority(article, item, body, *, priority=None):
+        if not intake_day:
+            return _catalog_work_lane(item)
+        priority = priority or _collection_priority(
+            item, body, article["url"], article["title"], intake_day
+        )
+        article.setdefault("collection_priority", {})[site.site_id] = priority
+        return priority["lane"]
+
+    def source_for_attachment(parent, parent_sha, title):
+        return {
+            **(item.get("discovery_metadata") or {}).get("catalog_scope_origin", {}),
+            "parent_url": parent,
+            "parent_sha256": parent_sha,
+            "title": title,
+            "kind": "file",
+        }
+
+    def attach_source(row, parent, parent_sha, title, *, primary):
+        metadata = row.setdefault("discovery_metadata", {})
+        candidates = (
+            state.get("sites", {}).get(site.site_id, {}).get("catalog", {}).get("candidates", {})
+        )
+        if candidate := candidates.get(row["url"]):
+            metadata.setdefault("catalog_generation", candidate.get("generation"))
+        if primary:
+            row.update(kind="document", title=title, expected_pdf=True)
+            metadata.update(catalog_lane="changed", catalog_primary_body=True)
+        metadata.setdefault("catalog_lane", "history")
+        if current_sources and (
+            cached := catalog_cached_original(current_sources.get(row["url"], []))
+        ):
+            metadata.setdefault("catalog_original", cached)
+        source = source_for_attachment(parent, parent_sha, title)
+        sources = metadata.setdefault("catalog_attachment_sources", [])
+        if source not in sources:
+            sources.append(source)
 
     def record_page_read(url: str) -> None:
         nonlocal pages_visited
@@ -2940,9 +3070,35 @@ def _capture(
             site_state["cursor"] = cursor
             site_state["visited"] = sorted(visited)
     queued_urls = {_queue_identity(row) for row in queue if isinstance(row, dict)}
-    _prioritize_pending_documents(site, queue, cursor)
+    catalog_retry = None
+    if intake_day:
+        # Reserve one carried PDF retry before unrelated introductions for this capture.
+        catalog_retry = next(
+            (
+                row
+                for row in queue[cursor:]
+                if _catalog_work_lane(row) == "changed"
+                and row.get("kind") == "document"
+                and row.get("attempts")
+                and not row.get("budget_request_floor")
+                and not _catalog_priority_body(row)
+                and not (row.get("discovery_metadata") or {}).get("catalog_revalidation_date")
+            ),
+            None,
+        )
+    prioritize_documents = partial(
+        _prioritize_pending_documents, site, queue, catalog_retry=catalog_retry
+    )
+    prioritize_documents(cursor)
     if record_portals and (initial_frontier is None or preserve_budget):
         _queue_report_recheck(site, state, queue, cursor, queued_urls, visited, frontier=round_key)
+        if intake_day:
+            prioritize_documents(cursor)
+    bulletin_catalog = (
+        state.get("sites", {}).get(site.site_id, {}).get("catalog")
+        if intake_day and SOA_BULLETIN in SITE_SKILLS.get(site.site_id, ("", ()))[1]
+        else None
+    )
 
     if site.site_id == "caa" and any(
         str(row.get("kind") or "").startswith("caa_") or row.get("kind") == "json_post"
@@ -2986,11 +3142,66 @@ def _capture(
                 errors.append(f"Australia Algolia bootstrap: {type(exc).__name__}: {exc}")
 
     while cursor < len(queue):
+        if intake_day:
+            crawler.request_ceiling = None
+            remaining = crawler.site_budget - crawler.site_attempts
+            if _catalog_request_floor(queue[cursor]) > remaining:
+                runnable = _runnable_catalog_index(queue, cursor + 1, remaining)
+                if runnable is None:
+                    site_state["partial_reason"] = (
+                        f"no queued source request fits the {remaining} remaining requests; cursor retained"
+                    )
+                    break
+                queue.insert(cursor, queue.pop(runnable))
+            # The reservation is a temporary ceiling inside the source's one HTTP budget.
+            if _catalog_work_lane(queue[cursor]) == "changed":
+                history_index = _runnable_catalog_index(
+                    queue, cursor + 1, remaining, history_only=True
+                )
+                if history_index is not None and history_reserve:
+                    history_head = queue[history_index]
+                    history_floor = _catalog_request_floor(history_head)
+                    reserve = max(history_reserve, history_floor)
+                    if _catalog_priority_body(queue[cursor]) and not history_head.get(
+                        "budget_history_yielded"
+                    ):
+                        # Leave room for the PDF and one redirect if its cost is still unknown.
+                        body_floor = _catalog_request_floor(queue[cursor])
+                        body_requests = max(2, body_floor) if body_floor else 0
+                        history_room = remaining - body_requests
+                        if 0 < history_room < reserve:
+                            compatible = _runnable_catalog_index(
+                                queue, cursor + 1, history_room, history_only=True
+                            )
+                            if compatible is not None and not (
+                                queue[compatible].get("discovery_metadata") or {}
+                            ).get("catalog_revalidation_date"):
+                                if compatible != history_index:
+                                    history_head["budget_history_yielded"] = True
+                                history_index = compatible
+                                history_floor = _catalog_request_floor(queue[compatible])
+                                reserve = min(reserve, history_room)
+                    ceiling = crawler.site_budget - reserve
+                    floor = queue[cursor].get("budget_request_floor", 0)
+                    if floor and floor + max(1, history_floor) <= remaining:
+                        ceiling = max(ceiling, crawler.site_attempts + floor)
+                    if history_turn or crawler.site_attempts >= ceiling:
+                        queue.insert(cursor, queue.pop(history_index))
+                    else:
+                        crawler.request_ceiling = ceiling
         item = queue[cursor]
+        scheduled_lane = _catalog_work_lane(item)
+        requests_before = crawler.site_attempts
+        is_retry = bool(item.get("attempts"))
         url = _canonical_url(str(item.get("url") or ""))
         work_key = _queue_identity(item)
+        if bulletin_catalog is not None and _is_soa_bulletin_directory(url):
+            _retain_soa_bulletin_cursor(bulletin_catalog, site.site_id, item)
+            cursor += 1
+            continue
         if not _allowed_host(url, site) or not _allowed_path(url, site):
             item["outcome"] = "rejected_off_host"
+            finish_work(item, scheduled_lane)
             cursor += 1
             continue
         if work_key in visited:
@@ -3000,11 +3211,17 @@ def _capture(
         is_article = False
         article_title = ""
         capture_order = None
+        completed_lane = scheduled_lane
         try:
-            if crawler.site_attempts >= crawler.site_budget:
+            metadata = item.get("discovery_metadata") or {}
+            if crawler.site_attempts >= crawler.site_budget and not metadata.get(
+                "catalog_original"
+            ):
                 raise RequestBudgetExceeded(
                     f"site reached its {crawler.site_budget}-request limit; cursor retained"
                 )
+            if scheduled_lane == "history":
+                item.pop("budget_history_yielded", None)
             if material_round is not None:
                 capture_order = material_round.get("capture_order", 0) + 1
                 material_round["capture_order"] = capture_order
@@ -3012,7 +3229,6 @@ def _capture(
                 from ai_actuarial.capacity import ensure_capacity
 
                 ensure_capacity(path=str(data_root), operation="local_document_download")
-                metadata = item.get("discovery_metadata") or {}
                 cached = metadata.get("catalog_original")
                 if cached:
                     raw = Path(cached["cached_original"]).read_bytes()
@@ -3098,23 +3314,34 @@ def _capture(
                         "discovery_sites": [site.site_id],
                     }
                     downloads.append(state["articles"][key])
-                attachment_source = (item.get("discovery_metadata") or {}).get(
-                    "catalog_attachment_source"
-                )
-                if attachment_source:
+                completed_lane = record_priority(state["articles"][key], item, raw)
+                attachment_sources = metadata.get("catalog_attachment_sources") or []
+                if metadata.get("catalog_attachment_source"):
+                    attachment_sources = [
+                        metadata["catalog_attachment_source"],
+                        *attachment_sources,
+                    ]
+                for attachment_source in attachment_sources:
                     _remember_catalog_version_source(
                         state["articles"][key],
                         {**attachment_source, "version_hint": digest},
                         site.site_id,
                     )
+                if intake_day and material_round is not None and kind == "pdf" and not cached:
+                    downloaded_pdfs[url] = (
+                        state["articles"][key],
+                        dict(material_round["fetches"][url]),
+                    )
                 item["catalog_result"] = key
+                item.pop("budget_request_floor", None)
                 visited.add(work_key)
-                item.pop("last_error", None)
-                item.pop("attempts", None)
+                finish_work(item, completed_lane)
                 cursor += 1
-                _prioritize_pending_documents(site, queue, cursor)
+                prioritize_documents(cursor)
                 successful_requests += 1
                 observe(article_url, raw, "file", item)
+                site_state["cursor"] = cursor
+                site_state["visited"] = sorted(visited)
                 _atomic_json(_state_path_for_data(state), state)
                 continue
 
@@ -3355,8 +3582,13 @@ def _capture(
                     else [(href, label, "") for href, label in parser.links]
                 )
                 pdf_titles = {}
+                primary_titles = {}
+                page_priority = None
+                queued_attachments = set()
+                late_attachments = {}
                 if item.get("kind") == "page" and (
-                    (
+                    intake_day
+                    or (
                         site.site_id == "australia"
                         and b"content.actuaries.asn.au/resources/resource-" in body
                     )
@@ -3364,21 +3596,52 @@ def _capture(
                         rb"application/pdf|\bdownload\s*=|<(?:object|iframe|embed)\b", body, re.I
                     )
                 ):
-                    page_title, _, valid_page, pdf_links = parse_report_links(
+                    page_title, page_language, valid_page, pdf_links = parse_report_links(
                         body,
                         _canonical_url(final_url),
                         normalize_url=_canonical_url,
-                        pdf_downloads_only=True,
+                        pdf_downloads_only=not intake_day,
                     )
                     if valid_page:
+                        if intake_day:
+                            page_priority = _collection_priority(
+                                item, body, _canonical_url(final_url), page_title, intake_day
+                            )
                         for link in pdf_links:
                             target = _canonical_http_link(link_base, link["target_url"])
                             if target is not None:
+                                if target in downloaded_pdfs and link["declared_document"]:
+                                    late_attachments.setdefault(target, link["anchor"])
+                                primary = (
+                                    intake_day
+                                    and report_primary_candidate(link, page_title, page_language)
+                                    and (
+                                        urlsplit(target).path.lower().endswith(".pdf")
+                                        or link.get("pdf_declared")
+                                        or link.get("publisher_primary")
+                                        or re.search(r"\bpdf\b", link["anchor"], re.I)
+                                    )
+                                )
+                                if primary and page_priority["lane"] == "changed":
+                                    primary_titles[target] = page_title
+                                if intake_day and not (
+                                    link.get("pdf_declared")
+                                    or link.get("publisher_primary")
+                                    or primary
+                                ):
+                                    continue
                                 pdf_titles.setdefault(
                                     target,
-                                    page_title if link.get("publisher_primary") else link["anchor"],
+                                    (
+                                        page_title
+                                        if primary or link.get("publisher_primary")
+                                        else link["anchor"]
+                                    ),
                                 )
                         links.extend((target, title, "") for target, title in pdf_titles.items())
+                if len(primary_titles) > 1:
+                    primary_titles.clear()
+                parent_sha = hashlib.sha256(body).hexdigest() if preserve_budget else None
                 for href, label, date_hint in links:
                     if (item.get("discovery_metadata") or {}).get("operator_exact_url"):
                         break
@@ -3408,6 +3671,19 @@ def _capture(
                     candidate = _canonical_http_link(link_base, href)
                     if candidate is None:
                         continue
+                    if bulletin_catalog is not None and _is_soa_bulletin_directory(candidate):
+                        _remember_soa_bulletin_discovery(
+                            bulletin_catalog,
+                            candidate,
+                            {
+                                "parent_url": _canonical_url(final_url),
+                                "parent_sha256": parent_sha,
+                                "source_site": site.site_id,
+                                "title": label,
+                                "kind": "page",
+                            },
+                        )
+                        continue
                     if (
                         not _allowed_host(candidate, site)
                         or not _allowed_path(candidate, site)
@@ -3419,11 +3695,19 @@ def _capture(
                     ):
                         continue
                     expected_pdf = candidate in pdf_titles
+                    primary = candidate in primary_titles
                     if expected_pdf:
                         label = pdf_titles[candidate] or label
                     if candidate in queued_urls:
-                        if period_hint or expected_pdf:
-                            for pending in queue[cursor + 1 :]:
+                        if (
+                            period_hint
+                            or expected_pdf
+                            or (intake_day and _looks_site_document(candidate, label, site))
+                        ):
+                            for pending in [
+                                *queue[cursor + 1 :],
+                                *site_state.get("retry_queue", []),
+                            ]:
                                 if _queue_identity(pending) != candidate:
                                     continue
                                 if period_hint:
@@ -3438,6 +3722,15 @@ def _capture(
                                             referrer=final_url,
                                         )
                                     pending["expected_pdf"] = True
+                                if intake_day and pending.get("kind") == "document":
+                                    queued_attachments.add(candidate)
+                                    attach_source(
+                                        pending,
+                                        _canonical_url(final_url),
+                                        parent_sha,
+                                        primary_titles.get(candidate, label),
+                                        primary=primary,
+                                    )
                                 break
                         continue
                     if expected_pdf or _looks_site_document(candidate, label, site):
@@ -3460,7 +3753,16 @@ def _capture(
                                 ),
                             }
                         )
-                        if preserve_budget:
+                        if intake_day:
+                            queued_attachments.add(candidate)
+                            attach_source(
+                                queue[-1],
+                                _canonical_url(final_url),
+                                parent_sha,
+                                primary_titles.get(candidate, label),
+                                primary=primary,
+                            )
+                        elif preserve_budget:
                             metadata = queue[-1].setdefault("discovery_metadata", {})
                             metadata.update(item.get("discovery_metadata") or {})
                             metadata.pop("catalog_original", None)
@@ -3552,10 +3854,33 @@ def _capture(
                             }
                             key = _file_key(record["url"], raw_sha)
                             if material_round is not None:
+                                exact_backlinks = {}
+                                for target, label in late_attachments.items():
+                                    article, fetch = downloaded_pdfs[target]
+                                    origin = source_for_attachment(record["url"], raw_sha, label)
+                                    _remember_catalog_version_source(
+                                        article,
+                                        {**origin, "version_hint": fetch["sha256"]},
+                                        site.site_id,
+                                    )
+                                    exact_backlinks[target] = {
+                                        **fetch,
+                                        "provenance": "same_attempt_version",
+                                    }
                                 material_round["pages"][key] = {
                                     "url": record["url"],
                                     "sha256": raw_sha,
                                     "capture_order": capture_order,
+                                    **(
+                                        {"scheduled_attachments": sorted(queued_attachments)}
+                                        if intake_day
+                                        else {}
+                                    ),
+                                    **(
+                                        {"same_attempt_attachments": exact_backlinks}
+                                        if exact_backlinks
+                                        else {}
+                                    ),
                                 }
                             if key not in state["articles"]:
                                 state["articles"][key] = {
@@ -3572,6 +3897,9 @@ def _capture(
                                 retain_directory_period(prior, record)
                                 downloads.append(prior)
                             item["catalog_result"] = key
+                            completed_lane = record_priority(
+                                state["articles"][key], item, body, priority=page_priority
+                            )
             # Parsing and adapter work must finish before this item becomes visited.
             # Failed JSON/XML parsing remains eligible for the durable retry queue.
             if item.get("kind") != "document":
@@ -3591,13 +3919,23 @@ def _capture(
             visited.add(work_key)
             if preserve_budget:
                 item["catalog_checked"] = True
+            item.pop("budget_request_floor", None)
+            finish_work(item, completed_lane)
             cursor += 1
-            _prioritize_pending_documents(site, queue, cursor)
+            prioritize_documents(cursor)
             site_state["cursor"] = cursor
             site_state["visited"] = sorted(visited)
             if _ACTIVE_STATE_PATH is not None:
                 _atomic_json(_state_path_for_data(state), state)
         except RequestBudgetExceeded as exc:
+            if intake_day and crawler.site_attempts > requests_before:
+                item["budget_request_floor"] = max(
+                    item.get("budget_request_floor", 0), crawler.site_attempts - requests_before + 1
+                )
+                _atomic_json(_state_path_for_data(state), state)
+            if intake_day and crawler.request_ceiling is not None:
+                history_turn = True
+                continue
             site_state["cursor"] = cursor
             site_state["visited"] = sorted(visited)
             site_state["partial_reason"] = str(exc)
@@ -3615,18 +3953,29 @@ def _capture(
             if isinstance(item, dict):
                 item["last_error"] = str(exc)[:500]
                 item["attempts"] = int(item.get("attempts") or 0) + 1
-            if item.get("attempts", 0) >= 3:
+            if intake_day:
+                progress[scheduled_lane]["failed"] += 1
+            if not intake_day and item.get("attempts", 0) >= 3:
                 visited.add(work_key)
             else:
                 retry = list(site_state.get("retry_queue") or [])
                 retry.append(item)
                 site_state["retry_queue"] = retry
             cursor += 1
-            _prioritize_pending_documents(site, queue, cursor)
+            prioritize_documents(cursor)
             site_state["cursor"] = cursor
             site_state["visited"] = sorted(visited)
             _atomic_json(_state_path_for_data(state), state)
+        finally:
+            if intake_day:
+                requests = crawler.site_attempts - requests_before
+                progress[scheduled_lane]["requests"] += requests
+                if requests or item.get("catalog_result"):
+                    progress[scheduled_lane]["attempted"] += 1
+                    progress[scheduled_lane]["retries"] += int(is_retry)
 
+    if intake_day:
+        crawler.request_ceiling = None
     site_state["cursor"] = cursor
     site_state["visited"] = sorted(visited)
     site_state["queue"] = queue
@@ -3668,6 +4017,7 @@ def _capture(
         "successful_requests": successful_requests,
         "budget_exhausted": bool(site_state.get("partial_reason")),
         "frontier_remaining": frontier_remaining,
+        **({"collection_progress": progress} if intake_day else {}),
         "telemetry": {
             "request_count": crawler.site_attempts,
             "pages_visited": pages_visited,
@@ -5204,6 +5554,8 @@ def _persist_report_observations(state, config, hub, site_id):
         if fetch["status"] == "fetched"
     }
     checked = {}
+    frontier = (state.get("sites", {}).get(site_id) or {}).get("catalog_frontier", {})
+    pending_urls = {row["url"] for row in _pending_capture_frontier(frontier)}
     waiting_sources = {
         identity: pending
         for observation in rounds.values()
@@ -5214,6 +5566,10 @@ def _persist_report_observations(state, config, hub, site_id):
         if observation["site"] != site_id:
             continue
         for page_key, page in list(observation["pages"].items()):
+            page_finished = observation["finished"] or (
+                "scheduled_attachments" in page
+                and not pending_urls.intersection(page["scheduled_attachments"])
+            )
             fetches = {}
             page_order = page.get("capture_order")
             for url, fetch in observation["fetches"].items():
@@ -5226,13 +5582,14 @@ def _persist_report_observations(state, config, hub, site_id):
                     fetches[url] = fetch
                 elif fetch["status"] == "fetched":
                     fetches[url] = _unpaired_report_fetch(fetch, "unpaired_frontier_fetch")
+            fetches.update(page.get("same_attempt_attachments", {}))
             result = observe_report_page(
                 config["data_root"],
                 page,
                 fetches,
                 database_url=hub,
                 live=True,
-                capture_finished=observation["finished"],
+                capture_finished=page_finished,
                 normalize_url=_canonical_url,
             )
             if result["page_status"] != "verified":
@@ -5246,9 +5603,7 @@ def _persist_report_observations(state, config, hub, site_id):
                 if (link["target_version_id"] is not None and link["status"] != "unavailable")
                 or (link["reason"] == "returned_html" and link["observed_sha256"])
             )
-            if not observation["finished"] or any(
-                link["reason"] == "awaiting_hub_version" for link in links
-            ):
+            if not page_finished or any(link["reason"] == "awaiting_hub_version" for link in links):
                 continue
             waiting = {
                 _canonical_url(link["target_url"])
@@ -5278,8 +5633,19 @@ def _persist_report_observations(state, config, hub, site_id):
                     }
                 )
             observation["pages"].pop(page_key)
-        if observation["finished"] and not observation["pages"]:
+        if (observation["finished"] or frontier) and not observation["pages"]:
             observation["fetches"].clear()
+        elif frontier and all(
+            "scheduled_attachments" in page for page in observation["pages"].values()
+        ):
+            live_links = {
+                url
+                for page in observation["pages"].values()
+                for url in page["scheduled_attachments"]
+            }
+            observation["fetches"] = {
+                url: fetch for url, fetch in observation["fetches"].items() if url in live_links
+            }
 
     rechecks = 0
     for key, observation in list(rounds.items()):
@@ -6132,6 +6498,20 @@ def _record_daily_hub_result(
         run["hub_results"].append(result)
 
 
+def _include_waiting_articles(articles, limit, *waiting):
+    selected = articles[:limit]
+    waiting_ids = {id(article) for article in waiting if article is not None}
+    if not waiting_ids:
+        return selected
+    deferred = [article for article in articles[limit:] if id(article) in waiting_ids]
+    for index in range(len(selected) - 1, -1, -1):
+        if not deferred:
+            break
+        if id(selected[index]) not in waiting_ids:
+            selected[index] = deferred.pop()
+    return selected
+
+
 def _process_articles(
     site_id: str,
     state: dict[str, Any],
@@ -6141,6 +6521,7 @@ def _process_articles(
     preview: bool,
     article_limit: int = MAX_ENRICHMENTS_PER_SITE_RUN,
     include_url: str | None = None,
+    prioritize_catalog: bool = False,
 ) -> dict[str, Any]:
     site_articles = [
         row for row in state["articles"].values() if site_id in (row.get("discovery_sites") or [])
@@ -6167,8 +6548,45 @@ def _process_articles(
                 # Completed entries remain useful cursor anchors across runs.
                 site_articles = site_articles[prior_index + 1 :] + site_articles[: prior_index + 1]
         articles = [row for row in site_articles if row.get("stage") != "complete"]
+    target_recovery = None
+    if prioritize_catalog:
+
+        def collection_order(article):
+            priority = (article.get("collection_priority") or {}).get(site_id) or {}
+            return (priority.get("lane") != "changed", not priority.get("primary_body"))
+
+        if not preview and not include_url:
+            target_waiting = {
+                _article_identity(row): row
+                for row in articles
+                if row.get("stage") == "hub_verified"
+                and isinstance(row.get("enrichment"), dict)
+                and _valid_existing_enrichment(row["enrichment"])
+            }
+            if target_waiting:
+                target_keys = sorted(target_waiting)
+                target_cursors = state.setdefault("article_target_recovery_cursors", {})
+                target_index = bisect_right(target_keys, target_cursors.get(site_id, ""))
+                target_recovery = target_waiting[target_keys[target_index % len(target_keys)]]
+        articles.sort(key=collection_order)
     article_limit = min(MAX_ENRICHMENTS_PER_SITE_RUN, max(1, int(article_limit)))
-    scanned_articles = articles[:MAX_ARTICLE_SCAN_PER_SITE_RUN]
+    recovery = None
+    if prioritize_catalog and not preview:
+        if article_limit >= 3:
+            waiting = {
+                _article_identity(row): row
+                for row in articles
+                if row.get("stage") == "pending_retry"
+                or (row.get("stage") != "hub_verified" and collection_order(row)[0])
+            }
+            if waiting:
+                keys = sorted(waiting)
+                cursors = state.setdefault("article_recovery_cursors", {})
+                index = bisect_right(keys, cursors.get(site_id, "")) % len(keys)
+                recovery = waiting[keys[index]]
+    scanned_articles = _include_waiting_articles(
+        articles, MAX_ARTICLE_SCAN_PER_SITE_RUN, recovery, target_recovery
+    )
     if preview:
         selected_articles = scanned_articles[:article_limit]
         reuse_articles: list[dict[str, Any]] = []
@@ -6198,10 +6616,24 @@ def _process_articles(
                 enrichment_articles.append(article)
         # Existing Hub reuse and target-only retries have a separate finite cap.
         # They cannot consume the model-generation allowance for new enrichment.
-        reuse_articles = reuse_articles[:MAX_CHEAP_ARTICLES_PER_SITE_RUN]
-        enrichment_articles = enrichment_articles[:article_limit]
+        reuse_articles = _include_waiting_articles(
+            reuse_articles, MAX_CHEAP_ARTICLES_PER_SITE_RUN, recovery, target_recovery
+        )
+        enrichment_articles = _include_waiting_articles(
+            enrichment_articles, article_limit, recovery
+        )
         selected_articles = enrichment_articles + reuse_articles
     selected_identities = {_article_identity(article) for article in selected_articles}
+    if (
+        recovery is not None
+        and (recovered_id := _article_identity(recovery)) in selected_identities
+    ):
+        state["article_recovery_cursors"][site_id] = recovered_id
+    if (
+        target_recovery is not None
+        and (target_id := _article_identity(target_recovery)) in selected_identities
+    ):
+        target_cursors[site_id] = target_id
     # Stop before the first deferred row so it leads the next bounded scan.
     first_deferred_index = next(
         (
@@ -7197,6 +7629,7 @@ def _observe_catalog_scopes(
     data_root: Path,
     *,
     shared: dict[str, Any] | None = None,
+    stage_partial: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     site_state = state["sites"].setdefault(site.site_id, {})
     inventory = site_state.setdefault("catalog", {})
@@ -7260,11 +7693,45 @@ def _observe_catalog_scopes(
         requests_before = getattr(crawler, "site_attempts", 0)
         key = scope_key(scope)
         reused = shared.get(key) if scope.shared else None
+        designated_owner = SOA_BULLETIN_OWNER if scope == SOA_BULLETIN else None
+        if designated_owner and site.site_id != designated_owner and not reused:
+            owner_inventory = state["sites"].get(designated_owner, {}).get("catalog", {})
+            owner_observation = owner_inventory.get("owned_scope_observations", {}).get(key)
+            if owner_observation and owner_observation.get("date_local") == date_text:
+                reused = owner_observation
+            if reused and reused.get("snapshot_id"):
+                version = owner_inventory["scopes"][key]["snapshots"][reused["snapshot_id"]]
+                reused = {
+                    **reused,
+                    "pages": version["pages"],
+                    "entries": version["entries"],
+                }
+            if not reused:
+                result = {
+                    "scope_id": key,
+                    "url": scope.url,
+                    "status": "pending",
+                    "resume_url": scope.url,
+                    "last_complete": (inventory.get("scopes", {}).get(key) or {}).get("baseline"),
+                    "error": f"Awaiting designated catalog owner {designated_owner} for {date_text}",
+                    "required_observation_owner": designated_owner,
+                }
+                inventory.setdefault("shared_catalog_stops", {})[key] = result
+                observations.append(result)
+                checkpoint_receipt()
+                continue
+        reused_execution = reused.get("execution_id") if reused else None
+        borrowed = (
+            {"reused_prior_execution": True}
+            if reused_execution and reused_execution != execution_id
+            else {}
+        )
         if reused and reused["site_id"] == site.site_id:
             reused = None
         if reused and reused.get("stop"):
             result = {
                 **reused["stop"],
+                **borrowed,
                 "last_complete": (inventory.get("scopes", {}).get(key) or {}).get("baseline"),
             }
             inventory.setdefault("shared_catalog_stops", {})[key] = result
@@ -7463,6 +7930,22 @@ def _observe_catalog_scopes(
                 url = scope.url
                 stop = "catalog had no verified material entries; baseline remains unestablished"
         if stop:
+            if stage_partial and pages:
+                prior_scope = inventory.get("scopes", {}).get(key, {})
+                prior = prior_scope.get("snapshots", {}).get(prior_scope.get("baseline"))
+                if prior:
+                    verified_additions = [
+                        row
+                        for row in catalog_difference(scope, prior, rows)
+                        if row["change"] in {"new_url", "version_clue"}
+                    ]
+                    stage_catalog_candidates(
+                        inventory,
+                        key,
+                        checkpoint["id"],
+                        verified_additions,
+                        checkpoint.setdefault("staged_changes", []),
+                    )
             if next_scope is None and stop.startswith("RequestBudgetExceeded:"):
                 next_index = index + int(getattr(crawler, "site_attempts", 0) > requests_before)
                 next_scope = scope_key(scopes[next_index % len(scopes)])
@@ -7483,23 +7966,47 @@ def _observe_catalog_scopes(
             }
             checkpoint["resume_url"] = url
             if scope.shared:
-                shared[key] = {"site_id": site.site_id, "stop": result}
+                shared[key] = {
+                    "site_id": site.site_id,
+                    "date_local": date_text,
+                    "stop": result,
+                    "execution_id": execution_id,
+                }
+                if designated_owner:
+                    inventory.setdefault("owned_scope_observations", {})[key] = shared[key]
             observations.append(result)
             checkpoint_receipt()
             continue
         if scope.shared and not reused:
             shared[key] = {
                 "site_id": site.site_id,
+                "date_local": date_text,
                 "run_id": run_id,
                 "observed_at": now,
+                "execution_id": execution_id,
                 "pages": pages,
                 "entries": rows,
             }
-        snapshot = finish_scope(inventory, scope, run_id, now, rows, pages)
+        snapshot = finish_scope(
+            inventory,
+            scope,
+            run_id,
+            now,
+            rows,
+            pages,
+            staged_changes=checkpoint.get("staged_changes"),
+        )
+        if designated_owner and not reused:
+            inventory.setdefault("owned_scope_observations", {})[key] = {
+                field: shared[key][field]
+                for field in ("site_id", "date_local", "run_id", "observed_at", "execution_id")
+            } | {"snapshot_id": run_id}
         if checkpoint.get("revalidated_from"):
             snapshot["revalidated_from"] = checkpoint["revalidated_from"]
         pending.pop(key)
-        round_changes.extend(snapshot["changes"])
+        if not (designated_owner and reused):
+            round_changes.extend(snapshot["changes"])
+        observing_run_id = reused["run_id"] if reused else run_id
         observations.append(
             {
                 "scope_id": key,
@@ -7508,9 +8015,20 @@ def _observe_catalog_scopes(
                 "snapshot_id": run_id,
                 "previous_snapshot_id": snapshot["previous_run_id"],
                 "observation_owner": reused["site_id"] if reused else site.site_id,
-                "observation_run_id": reused["run_id"] if reused else checkpoint["id"],
-                "observation_execution_id": execution_id,
+                "observation_run_id": (
+                    observing_run_id if designated_owner or reused else checkpoint["id"]
+                ),
+                "observation_execution_id": reused_execution or execution_id,
                 "observation_at": reused["observed_at"] if reused else now,
+                **(
+                    {
+                        "observation_snapshot_id": observing_run_id,
+                        "observation_sha256": pages[0]["sha256"],
+                    }
+                    if designated_owner
+                    else {}
+                ),
+                **borrowed,
                 "entry_count": len(rows),
                 "page_count": len(pages),
                 **(
@@ -7531,6 +8049,45 @@ def _pending_capture_frontier(capture_state):
     return [*queue[capture_state.get("cursor", 0) :], *capture_state.get("retry_queue", [])]
 
 
+def _is_soa_bulletin_directory(url):
+    parts = urlsplit(url)
+    return parts.netloc in {"www.soa.org", "soa.org"} and parts.path.rstrip("/") == urlsplit(
+        SOA_BULLETIN.url
+    ).path.rstrip("/")
+
+
+def _remember_soa_bulletin_discovery(inventory, url, source):
+    candidate = inventory.setdefault("candidates", {}).setdefault(
+        url, {"lane": "history", "generation": "legacy", "sources": []}
+    )
+    candidate["state"] = "shared_catalog"
+    if source and source not in candidate["sources"]:
+        candidate["sources"].append(source)
+    return candidate
+
+
+def _retain_soa_bulletin_cursor(inventory, site_id, row):
+    source = next(
+        (
+            origin
+            for origin in inventory.get("candidates", {}).get(row["url"], {}).get("sources", [])
+            if origin["parent_url"] == row.get("referrer")
+        ),
+        None,
+    )
+    if source is None and row.get("referrer") and not _is_soa_bulletin_directory(row["referrer"]):
+        source = {
+            "parent_url": row["referrer"],
+            "source_site": site_id,
+            "kind": "page",
+            "title": row.get("title", ""),
+            "source": "catalog_capture_cursor",
+        }
+    candidate = _remember_soa_bulletin_discovery(inventory, row["url"], source)
+    if row.get("attempts", 0) > candidate.get("attempts", 0):
+        candidate.update(attempts=row["attempts"], last_error=row.get("last_error"))
+
+
 def _catalog_run_summary(
     inventory: dict[str, Any],
     observation: dict[str, Any],
@@ -7540,16 +8097,32 @@ def _catalog_run_summary(
 ) -> dict[str, Any]:
     candidates = inventory.get("candidates", {})
     pending = {
-        url: candidate["lane"]
+        url: (candidate["lane"], bool(candidate.get("attempts")))
         for url, candidate in candidates.items()
         if candidate["state"] == "queued"
     }
-    for row in _pending_capture_frontier(capture_state or {}):
-        if row["url"] not in candidates:
-            pending.setdefault(
-                row["url"], (row.get("discovery_metadata") or {}).get("catalog_lane")
-            )
-    history = sum(lane == "history" for lane in pending.values())
+    frontier = _pending_capture_frontier(capture_state or {})
+    for row in frontier:
+        pending.setdefault(row["url"], (_catalog_work_lane(row), bool(row.get("attempts"))))
+    history = sum(lane == "history" for lane, _ in pending.values())
+    bulletin_sources = {
+        (row["parent_url"], row.get("source_site"), row.get("title")): row
+        for candidate in candidates.values()
+        if candidate["state"] == "shared_catalog"
+        for row in candidate["sources"]
+    }
+    if bulletin_sources:
+        observation = {
+            **observation,
+            "scopes": [
+                (
+                    {**row, "discovery_sources": list(bulletin_sources.values())}
+                    if row["url"] == SOA_BULLETIN.url
+                    else row
+                )
+                for row in observation["scopes"]
+            ],
+        }
     return {
         **observation,
         "request_count": getattr(crawler, "site_attempts", 0),
@@ -7557,7 +8130,24 @@ def _catalog_run_summary(
         "request_breakdown": dict(getattr(crawler, "request_counts", {})),
         "history_remaining": history if observation["status"] == "complete" else None,
         "known_history_remaining": history,
-        "changed_remaining": sum(lane == "changed" for lane in pending.values()),
+        "changed_remaining": sum(lane == "changed" for lane, _ in pending.values()),
+        "retry_remaining": sum(retry for _, retry in pending.values()),
+        "history_cursor": (capture_state or {}).get("history_progress"),
+        "collection_stops": [
+            {
+                "url": row["url"],
+                "lane": _catalog_work_lane(row),
+                "attempts": row.get("attempts", 0),
+                "error": row.get("last_error"),
+            }
+            for row in sorted(
+                {row["url"]: row for row in reversed(frontier)}.values(),
+                key=lambda item: (
+                    _catalog_work_lane(item) != "changed",
+                    not item.get("last_error"),
+                ),
+            )[:8]
+        ],
         "translation_reviews": [
             review
             for review in inventory.get("translation_reviews", {}).values()
@@ -7653,6 +8243,8 @@ def _retain_legacy_catalog_work(
         }
         if origin not in candidate["sources"]:
             candidate["sources"].append(origin)
+        if item.get("attempts", 0) > candidate.get("attempts", 0):
+            candidate.update(attempts=item["attempts"], last_error=item.get("last_error"))
     inventory["legacy_frontier_retained"] = True
 
 
@@ -7666,6 +8258,11 @@ def _save_catalog_progress(
         metadata = row.get("discovery_metadata") or {}
         if candidate is None or candidate.get("generation") != metadata.get("catalog_generation"):
             continue
+        for source in metadata.get("catalog_attachment_sources", []):
+            if source not in candidate["sources"]:
+                candidate["sources"].append(source)
+        if metadata.get("catalog_primary_body"):
+            candidate.update(lane="changed", primary_body=True)
         if date_local := metadata.get("catalog_revalidation_date"):
             if row.get("catalog_result"):
                 candidate["article_key"] = row["catalog_result"]
@@ -7678,7 +8275,8 @@ def _save_catalog_progress(
                 inventory.update(
                     catalog_revalidation_date=date_local, catalog_revalidation_after=row["url"]
                 )
-            continue
+            if not _catalog_priority_body(row):
+                continue
         if row.get("catalog_result"):
             candidate.update(state="captured", article_key=row["catalog_result"])
             candidate.pop("last_error", None)
@@ -7688,6 +8286,74 @@ def _save_catalog_progress(
         elif row.get("last_error"):
             candidate["last_error"] = row["last_error"]
             candidate["attempts"] = row.get("attempts", 1)
+
+
+def _catalog_frontier(inventory, capture_state, current_sources, date_text):
+    pending = {
+        _queue_identity(row): row
+        for row in _pending_capture_frontier(capture_state)
+        if inventory.get("candidates", {}).get(row["url"], {}).get("state") != "shared_catalog"
+    }
+    pending_order = {key: index for index, key in enumerate(pending)}
+    frontier = []
+    day = dt.date.fromisoformat(date_text)
+    for item in catalog_candidates(inventory, current_sources):
+        metadata = item["discovery_metadata"]
+        if cached := metadata.get("catalog_original"):
+            try:
+                raw = _verified_article_raw_bytes(
+                    {
+                        "artifact_path": cached["cached_original"],
+                        "raw_sha256": cached["version_hint"],
+                    }
+                )
+            except (OSError, RuntimeErrorSafe):
+                pass  # The capture stage records the exact stop and retains this version's work.
+            else:
+                priority = _collection_priority(item, raw, item["url"], item["title"], day)
+                metadata["catalog_lane"] = priority["lane"]
+        saved = pending.pop(_queue_identity(item), None)
+        if saved:
+            previous = saved.get("discovery_metadata") or {}
+            if previous.get("catalog_attachment_sources"):
+                metadata["catalog_attachment_sources"] = previous["catalog_attachment_sources"]
+            if previous.get("catalog_primary_body"):
+                item.update(kind="document", title=saved["title"], expected_pdf=True)
+                metadata.update(catalog_lane="changed", catalog_primary_body=True)
+            if previous.get("catalog_version_check"):
+                metadata["catalog_version_check"] = True
+            item["attempts"] = max(item.get("attempts", 0), saved.get("attempts", 0))
+            if saved.get("budget_request_floor"):
+                item["budget_request_floor"] = saved["budget_request_floor"]
+            if saved.get("budget_history_yielded"):
+                item["budget_history_yielded"] = True
+            if saved.get("last_error"):
+                item["last_error"] = saved["last_error"]
+        frontier.append(item)
+    frontier.extend(
+        row
+        for row in pending.values()
+        if _catalog_priority_body(row)
+        or not (row.get("discovery_metadata") or {}).get("catalog_revalidation_date")
+    )
+    frontier.sort(key=lambda item: pending_order.get(_queue_identity(item), len(pending_order)))
+    if revalidation := catalog_revalidation(inventory, current_sources, date_text):
+        if all(row["url"] != revalidation["url"] for row in frontier):
+            frontier.append(revalidation)
+    # Rotate an existing retry into each lane without letting a failing head stop forward work.
+    for lane in ("changed", "history"):
+        first = next((i for i, row in enumerate(frontier) if _catalog_work_lane(row) == lane), None)
+        retry = next(
+            (
+                i
+                for i, row in enumerate(frontier)
+                if _catalog_work_lane(row) == lane and row.get("attempts")
+            ),
+            None,
+        )
+        if retry is not None and first != retry:
+            frontier.insert(first, frontier.pop(retry))
+    return frontier
 
 
 def _catalog_source_portal_captures(site_id, state, observation, inventory):
@@ -7773,7 +8439,7 @@ def _remember_catalog_version_source(article, origin, site_id):
     }
     source.update(url=article["url"], source_site=origin.get("source_site") or site_id)
     evidence = article.setdefault("catalog_version_sources", [])
-    identity = ("source_site", "scope_id", "parent_url")
+    identity = ("source_site", "scope_id", "parent_url", "parent_sha256")
     if not any(all(row.get(field) == source.get(field) for field in identity) for row in evidence):
         evidence.append(source)
 
@@ -8178,7 +8844,8 @@ def _catalog_material_events(
         publication = verified_dates.get(evidence_version) or {}
         metadata = row.get("discovery_metadata") or {}
         catalog_row = evidence_by_key.get(key, {})
-        lane = catalog_row.get("lane") or metadata.get("catalog_lane")
+        priority = (row.get("collection_priority") or {}).get((origin or {}).get("site_id")) or {}
+        lane = priority.get("lane") or catalog_row.get("lane") or metadata.get("catalog_lane")
         if lane and origin and current_run_id == origin["run_id"]:
             origin.setdefault("lane", lane)
         sources = list(row.get("catalog_version_sources", []))
@@ -8438,11 +9105,81 @@ def _run_site(
         if not preview:
             _flush_catalog_receipts(receipts_dir, state, existing_inventory)
         _save_catalog_progress(existing_inventory, capture_state)
+        has_bulletin = SOA_BULLETIN in SITE_SKILLS[site_id][1]
+        carried_work = _pending_capture_frontier(capture_state)
+        if has_bulletin and not observe_only:
+            legacy_work = (
+                []
+                if existing_inventory.get("legacy_frontier_retained")
+                else _pending_capture_frontier(site_state)
+            )
+            _retain_legacy_catalog_work(site, site_state, existing_inventory)
+            for row in [*legacy_work, *carried_work]:
+                if _is_soa_bulletin_directory(row["url"]):
+                    _retain_soa_bulletin_cursor(existing_inventory, site_id, row)
+            carried_work = [
+                row for row in carried_work if not _is_soa_bulletin_directory(row["url"])
+            ]
+            for url, candidate in existing_inventory.get("candidates", {}).items():
+                if _is_soa_bulletin_directory(url):
+                    candidate["state"] = "shared_catalog"
+        history_position = capture_state.setdefault(
+            "history_progress", {"finished": 0, "after": None}
+        )
+        if "legacy_cursor" not in history_position:
+            legacy_queue, legacy_cursor = site_state.get("queue") or [], site_state.get("cursor", 0)
+            history_position.update(legacy_cursor=legacy_cursor)
+            if 0 < legacy_cursor <= len(legacy_queue):
+                history_position["after"] = _queue_identity(legacy_queue[legacy_cursor - 1])
         crawler.begin_site(request_limit)
         crawler.catalog_site = site
-        inventory, catalog_observation = _observe_catalog_scopes(
-            site, date_text, state, crawler, data_root, shared=shared_catalog
+        has_history = (
+            any(
+                candidate["state"] == "queued" and candidate["lane"] == "history"
+                for candidate in existing_inventory.get("candidates", {}).values()
+            )
+            or any(_catalog_work_lane(row) == "history" for row in carried_work)
+            or bool(
+                _pending_capture_frontier(site_state)
+                and not existing_inventory.get("legacy_frontier_retained")
+            )
         )
+        history_reserve = (
+            0 if observe_only else min(HISTORY_REQUEST_RESERVE, (request_limit - 1) // 2)
+        )
+        if has_history and not observe_only and request_limit >= 3:
+            # Leave source requests for both a newly discovered original and the carried inventory.
+            priority_requests = max(
+                (
+                    row.get("budget_request_floor", 0)
+                    for row in carried_work
+                    if _catalog_work_lane(row) == "changed"
+                ),
+                default=0,
+            )
+            history_requests = max(
+                (
+                    floor
+                    for row in carried_work
+                    if _catalog_work_lane(row) == "history"
+                    and (floor := _catalog_request_floor(row)) <= request_limit - 2
+                ),
+                default=0,
+            )
+            crawler.request_ceiling = max(
+                2,
+                request_limit - max(history_reserve, history_requests) - max(2, priority_requests),
+            )
+        inventory, catalog_observation = _observe_catalog_scopes(
+            site,
+            date_text,
+            state,
+            crawler,
+            data_root,
+            shared=shared_catalog,
+            stage_partial=not observe_only,
+        )
+        crawler.request_ceiling = None
         pending_scopes = [
             row for row in catalog_observation["scopes"] if row["status"] == "pending"
         ]
@@ -8472,28 +9209,34 @@ def _run_site(
         if not preview:
             _catalog_source_portal_captures(site_id, state, catalog_observation, inventory)
         _retain_legacy_catalog_work(site, site_state, inventory)
+        if has_bulletin:
+            for url, candidate in inventory.get("candidates", {}).items():
+                if _is_soa_bulletin_directory(url):
+                    candidate["state"] = "shared_catalog"
         current_sources = catalog_current_sources(inventory, catalog_observation["scopes"])
         reused_history = _reuse_catalog_history(
             site_id, state, inventory, current_sources=current_sources
         )
-        pending_links = [
-            row
-            for row in _pending_capture_frontier(capture_state)
-            if row["url"] not in inventory.get("candidates", {})
+        if reused_history:
+            history_position.update(
+                finished=history_position["finished"] + len(reused_history),
+                after=reused_history[-1]["url"],
+            )
+        initial_frontier = _catalog_frontier(inventory, capture_state, current_sources, date_text)
+        remaining = request_limit - crawler.site_attempts
+        history_floors = [
+            row["budget_request_floor"]
+            for row in initial_frontier
+            if _catalog_work_lane(row) == "history" and row.get("budget_request_floor")
         ]
-        initial_frontier = catalog_candidates(inventory, current_sources)
-        insertion = next(
-            (
-                index
-                for index, item in enumerate(initial_frontier)
-                if item["discovery_metadata"]["catalog_lane"] == "history"
-            ),
-            len(initial_frontier),
-        )
-        resumes = list({row["url"]: row for row in pending_links}.values())
-        if revalidation := catalog_revalidation(inventory, current_sources, date_text):
-            resumes.append(revalidation)
-        initial_frontier[insertion:insertion] = resumes
+        if (request_limit <= 4 or remaining in history_floors) and any(
+            _catalog_work_lane(row) == "changed" for row in initial_frontier
+        ):
+            if capture_state.get("short_budget_history_turn", bool(history_floors)):
+                capture_state["short_budget_history_turn"] = False
+            else:
+                history_reserve = 0
+                capture_state["short_budget_history_turn"] = True
         capture_state.update(
             queue=initial_frontier, visited=[], cursor=0, retry_queue=[], completed_frontier=False
         )
@@ -8512,8 +9255,20 @@ def _run_site(
         and bool(config.get("targets"))
         and any(site.site_id in portal.site_ids for portal in SOURCE_PORTALS),
         preserve_budget=catalog_observation is not None,
+        **(
+            {
+                "intake_day": day,
+                "history_reserve": history_reserve,
+                "current_sources": current_sources,
+            }
+            if catalog_observation
+            else {}
+        ),
     )
     if catalog_observation is not None:
+        if reused_history:
+            if progress := captured.get("collection_progress"):
+                progress["history"]["finished"] += len(reused_history)
         _save_catalog_progress(inventory, capture_state)
         if _ACTIVE_STATE_PATH is not None:
             _atomic_json(_ACTIVE_STATE_PATH, state)
@@ -8584,6 +9339,7 @@ def _run_site(
         preview=preview,
         article_limit=article_limit,
         include_url=process_url,
+        **({"prioritize_catalog": True} if catalog_observation else {}),
     )
     state.pop("active_catalog_material_run", None)
     if catalog_observation is not None and not preview:
@@ -8769,6 +9525,8 @@ def _run_site(
             inventory, catalog_observation, crawler, capture_state=capture_state
         )
         catalog_run["observation_only"] = False
+        if "collection_progress" in captured:
+            catalog_run["collection_progress"] = captured["collection_progress"]
         try:
             catalog_run["material_events"] = _catalog_material_events(
                 state,
@@ -9424,12 +10182,23 @@ def _daily_run(
         results = []
         run_count = 0
         shared_catalog = {}
-        for plan_item in plan["items"]:
+        planned = [item for item in plan["items"] if item["action"] != "hold"][:MAX_DAILY_SITE_RUNS]
+        if not preview and date_value >= _load_flow_module().CATALOG_START:
+            active = {item["site_id"]: index for index, item in enumerate(planned)}
+            owner = active.get(SOA_BULLETIN_OWNER)
+            if owner is not None:
+                first_follower = next(
+                    (
+                        index
+                        for site_id, index in active.items()
+                        if index < owner and SOA_BULLETIN in SITE_SKILLS[site_id][1]
+                    ),
+                    None,
+                )
+                if first_follower is not None:
+                    planned.insert(first_follower, planned.pop(owner))
+        for plan_item in planned:
             site = plan_item["site_id"]
-            if plan_item["action"] == "hold":
-                continue
-            if run_count >= MAX_DAILY_SITE_RUNS:
-                break
             if preview:
                 results.append({"site_id": site, "action": plan_item["action"], "preview": True})
             else:

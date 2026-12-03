@@ -576,7 +576,17 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
                         or not re.fullmatch(
                             r"[0-9a-f]{64}", str(run.get("catalog_execution_id", ""))
                         )
-                        or scope.get("observation_execution_id") != run["catalog_execution_id"]
+                        or not re.fullmatch(
+                            r"[0-9a-f]{64}", str(scope.get("observation_execution_id", ""))
+                        )
+                        or (
+                            scope["observation_execution_id"] != run["catalog_execution_id"]
+                            and scope.get("reused_prior_execution") is not True
+                        )
+                        or (
+                            scope.get("reused_prior_execution")
+                            and scope["observation_execution_id"] == run["catalog_execution_id"]
+                        )
                         or not _aware_timestamp(scope.get("observation_at"))
                     ):
                         raise FlowError(
@@ -617,6 +627,27 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
                 raise FlowError(
                     f"{source}: catalog budget breakdown does not match its request total"
                 )
+            if "collection_progress" in run:
+                progress = run["collection_progress"]
+                if not isinstance(progress, dict) or set(progress) != {"changed", "history"}:
+                    raise FlowError(f"{source}: collection progress must contain both lanes")
+                for counts in progress.values():
+                    if not isinstance(counts, dict) or set(counts) != {
+                        "attempted",
+                        "finished",
+                        "retries",
+                        "failed",
+                        "requests",
+                    }:
+                        raise FlowError(
+                            f"{source}: collection progress counts have an invalid shape"
+                        )
+                    for field, value in counts.items():
+                        _nonnegative_int(value, f"collection {field}")
+                if sum(counts["requests"] for counts in progress.values()) > request_count:
+                    raise FlowError(f"{source}: collection lanes exceed the site request total")
+                for field in ("changed_remaining", "retry_remaining"):
+                    _nonnegative_int(run.get(field), f"collection {field}")
         if normalized["catalog"]["status"] == "succeeded":
             latest = runs[-1]
             if latest["status"] != "complete" or latest.get("material_events_error"):
@@ -1862,6 +1893,18 @@ def _catalog_week(
                         for scope in run.get("scopes", [])
                     ],
                     "history_remaining": run.get("history_remaining"),
+                    **(
+                        {
+                            field: run[field]
+                            for field in (
+                                "collection_progress",
+                                "changed_remaining",
+                                "retry_remaining",
+                            )
+                        }
+                        if "collection_progress" in run
+                        else {}
+                    ),
                     "catalog_rule_version": (run.get("catalog_rules") or {}).get("version"),
                     "translation_reviews_pending": len(run.get("translation_reviews", [])),
                     "observation_only": run["observation_only"],
@@ -3554,6 +3597,31 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                 f"{len(run['changes'])} changes, history remaining {remaining}, run `{run['run_id']}`",
             )
             lines.append(f"- {site} · {description}" + (f" · {stops}" if stops else ""))
+            if progress := run.get("collection_progress"):
+                changed = progress["changed"]["finished"]
+                history = progress["history"]["finished"]
+                retries = sum(lane["retries"] for lane in progress.values())
+                changed_left = run["changed_remaining"]
+                retry_left = run["retry_remaining"]
+                lines.append(
+                    "  - "
+                    + _text(
+                        language,
+                        f"增量完成 {changed}、剩余 {changed_left}；历史推进 {history}；"
+                        f"重试 {retries}、待重试 {retry_left}。",
+                        f"Priority finished {changed}, remaining {changed_left}. History advanced {history}. "
+                        f"Retries {retries}, pending {retry_left}.",
+                    )
+                )
+                if after := (run.get("history_cursor") or {}).get("after"):
+                    label = _text(language, "历史游标", "History cursor")
+                    lines.append(f"  - {label} `{after}`")
+                priority_stops = [
+                    row for row in run.get("collection_stops", []) if row["lane"] == "changed"
+                ]
+                for row in priority_stops[:2]:
+                    reason = row.get("error") or _text(language, "待续跑", "Awaiting next run")
+                    lines.append(f"  - {row['url']} · {reason}")
             for change in run["changes"]:
                 title = change.get("title") or change["url"]
                 parent = change.get("parent_url")

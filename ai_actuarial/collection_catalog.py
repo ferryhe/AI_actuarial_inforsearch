@@ -8,10 +8,13 @@ import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import asdict, dataclass
+from datetime import date, timedelta
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 from lxml import html
+
+from ai_actuarial.publication_dates import NEW_PUBLICATION_MAX_AGE_DAYS
 
 MAIN = "//main | //*[@role='main'] | //*[@id='main-content']"
 FILE_PATH = re.compile(r"\.(pdf|docx?|pptx?|xlsx?|txt|rtf)$", re.I)
@@ -339,6 +342,15 @@ def catalog_observed_source(row, pages):
     return row
 
 
+def catalog_difference(scope, previous, entries):
+    before = (
+        [catalog_observed_source(row, previous["pages"]) for row in previous["entries"]]
+        if previous
+        else None
+    )
+    return compare_entries(before, entries, page_query_key=scope.page_query_key)
+
+
 def finish_scope(
     inventory: dict[str, Any],
     scope: Scope,
@@ -346,6 +358,8 @@ def finish_scope(
     observed_at: str,
     entries: list[dict[str, str]],
     pages: list[dict[str, Any]],
+    *,
+    staged_changes=None,
 ) -> dict[str, Any]:
     """Stage snapshot, differences and candidate consumption state in one atomic state update."""
     key = scope_key(scope)
@@ -354,15 +368,7 @@ def finish_scope(
     if run_id in snapshots:
         return snapshots[run_id]
     previous = current.get("baseline")
-    before = (
-        [
-            catalog_observed_source(row, snapshots[previous]["pages"])
-            for row in snapshots[previous]["entries"]
-        ]
-        if previous
-        else None
-    )
-    changes = compare_entries(before, entries, page_query_key=scope.page_query_key)
+    changes = catalog_difference(scope, snapshots.get(previous), entries)
     snapshot = {
         "scope_id": key,
         "seed_url": scope.url,
@@ -373,8 +379,17 @@ def finish_scope(
         "pages": pages,
         "changes": changes,
     }
+    stage_catalog_candidates(
+        inventory, key, run_id, changes if previous else entries, staged_changes
+    )
+    snapshots[run_id] = snapshot
+    current["baseline"] = run_id
+    return snapshot
+
+
+def stage_catalog_candidates(inventory, key, run_id, rows, staged_changes=None):
     candidates = inventory.setdefault("candidates", {})
-    for row in changes if previous else entries:
+    for row in rows:
         url = row["url"]
         is_translation = bool(TRANSLATION.search(row["title"]))
         source = {**row, "scope_id": key, "run_id": run_id}
@@ -402,14 +417,17 @@ def finish_scope(
         candidate = candidates.setdefault(
             url, {"lane": lane, "state": "queued", "generation": run_id, "sources": []}
         )
-        if is_change:
+        signature = _digest([url, row["version_hint"], row.get("change"), row["title"]])
+        already_staged = staged_changes is not None and signature in staged_changes
+        if is_change and not already_staged:
             candidate["lane"] = lane
             candidate.update(state="queued", generation=run_id)
             candidate.pop("article_key", None)
-        candidate["sources"].append(source)
-    snapshots[run_id] = snapshot
-    current["baseline"] = run_id
-    return snapshot
+            candidate.pop("primary_body", None)
+            if staged_changes is not None:
+                staged_changes.append(signature)
+        if source not in candidate["sources"]:
+            candidate["sources"].append(source)
 
 
 def catalog_current_sources(inventory, observations=None):
@@ -464,6 +482,21 @@ def catalog_cached_original(sources):
     if len(versions) == 1 and None not in versions:
         return next(iter(latest.values()))
     return None
+
+
+def catalog_intake_lane(lane, publication, day: date, *, attachment=False):
+    """Classify scheduling from an original, keeping an uncertain first baseline historical."""
+    if attachment:
+        return "history"
+    if publication.get("status") != "verified":
+        return lane
+    value = publication["value"]
+    cutoff = (day - timedelta(days=NEW_PUBLICATION_MAX_AGE_DAYS)).isoformat()
+    if value < cutoff[: len(value)]:
+        return "history"
+    if len(value) == 10 and value <= day.isoformat():
+        return "changed"
+    return lane
 
 
 def catalog_candidates(inventory: dict[str, Any], current_sources=None) -> list[dict[str, Any]]:
@@ -530,6 +563,13 @@ def catalog_candidates(inventory: dict[str, Any], current_sources=None) -> list[
                 "discovery_metadata": {
                     "catalog_lane": item["lane"],
                     "catalog_generation": item.get("generation"),
+                    **({"catalog_primary_body": True} if item.get("primary_body") else {}),
+                    **(
+                        {"catalog_version_check": True}
+                        if any(row.get("change") == "version_clue" for row in evidence)
+                        or TRANSLATION.search(first["title"])
+                        else {}
+                    ),
                     **({"catalog_prior_discovery": prior_discovery} if prior_discovery else {}),
                     **(
                         {
@@ -578,5 +618,7 @@ def catalog_revalidation(inventory, current_sources, date_local):
     if not work:
         return None
     [candidate] = work
-    candidate["discovery_metadata"]["catalog_revalidation_date"] = date_local
+    candidate["discovery_metadata"].update(
+        catalog_revalidation_date=date_local, catalog_version_check=True
+    )
     return candidate

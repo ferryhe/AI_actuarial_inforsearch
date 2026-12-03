@@ -1,0 +1,905 @@
+import datetime as dt
+import hashlib
+import ipaddress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from urllib.parse import urlsplit
+
+import pytest
+
+from ai_actuarial import crawler as base
+from ai_actuarial import local_collection_runtime as runtime
+from ai_actuarial.security.url_safety import SafeUrlResolution
+from tests.test_publication_dates import _cover
+
+DAY = dt.date(2026, 12, 2)
+SITE = "soa"
+TITLE = "Artificial Intelligence in Actuarial Practice"
+REPORTS = "/resources/research-reports/2026/"
+
+
+@pytest.fixture
+def publisher(tmp_path, monkeypatch):
+    sent = []
+    replies = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            sent.append(self.path)
+            status, content_type, data = replies[self.path].pop(0)
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", data)
+            else:
+                self.send_header("Content-Type", content_type)
+            self.end_headers()
+            if status != 302:
+                self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f"http://publisher.test:{server.server_address[1]}"
+    site = runtime.Site(SITE, "collect", (origin + "/catalog/",), ("publisher.test",), 0)
+    monkeypatch.setattr(
+        base,
+        "resolve_safe_http_url",
+        lambda url: SafeUrlResolution(
+            url, urlsplit(url).hostname, (ipaddress.ip_address("127.0.0.1"),)
+        ),
+    )
+    monkeypatch.setattr(base, "_CURL_CFFI_AVAILABLE", False)
+    monkeypatch.setattr("ai_actuarial.capacity.ensure_capacity", lambda **_kwargs: None)
+    state_path = tmp_path / "state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    replies["/robots.txt"] = [(200, "text/plain", b"User-agent: *\nDisallow:\n")] * 5
+
+    def work(path, lane, kind="document"):
+        return {
+            "url": origin + path,
+            "title": TITLE,
+            "kind": kind,
+            "depth": 1,
+            "referrer": site.seeds[0],
+            "discovery_metadata": {"catalog_lane": lane},
+        }
+
+    def new_state(work_items):
+        return {
+            "schema_version": 1,
+            "articles": {},
+            "target_acks": {},
+            "sites": {SITE: {"catalog_frontier": {"queue": work_items}}},
+        }
+
+    def capture(state, *, directories=0):
+        client = runtime._new_crawler(tmp_path)
+        client.begin_site(30)
+        client.catalog_site = site
+        for index in range(directories):
+            path = f"/catalog/{index}/"
+            replies[path] = [(200, "text/html", b"<html>Directory</html>")]
+            client._request(origin + path, delay_seconds=0)
+        frontier = state["sites"][SITE]["catalog_frontier"]
+        return runtime._capture(
+            site,
+            state,
+            client,
+            tmp_path,
+            frontier,
+            initial_frontier=frontier["queue"],
+            preserve_budget=True,
+            intake_day=DAY,
+            history_reserve=5,
+        )
+
+    def article(path, attachment, date="November 30, 2026"):
+        return (
+            200,
+            "text/html",
+            (
+                f'<html lang="en"><head><link rel="canonical" href="{origin}{path}"></head>'
+                f"<main><h1>{TITLE}</h1><p>Published {date}</p><p>This research report studies model validation "
+                "for insurance and pension systems. It provides practical guidance and evidence.</p>"
+                f'<a href="{attachment}">Download the full report</a></main></html>'
+            ).encode(),
+        )
+
+    try:
+        yield origin, replies, sent, work, new_state, capture, state_path, article
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def pdf_with_date(date):
+    return _cover(
+        TITLE,
+        TITLE,
+        f"Published: {date}",
+        "This actuarial research report examines artificial intelligence in application and validation.",
+    )
+
+
+def test_collection_budget_pause_learns_enough_for_a_redirected_body(publisher):
+    origin, replies, sent, work, new_state, capture, state_path, _article = publisher
+    primary, middle, final = (REPORTS + name for name in ("main.pdf", "redirect.pdf", "actual.pdf"))
+    replies[primary] = [(302, "", middle)] * 2
+    replies[middle] = [(302, "", final)] * 2
+    document = pdf_with_date("November 30, 2026")
+    archival_doc = pdf_with_date("January 5, 2018")
+    replies[final] = [(200, "application/pdf", document)]
+    history = [f"{REPORTS}archive-{index}.pdf" for index in range(18)]
+    for path in history:
+        replies[path] = [(200, "application/pdf", archival_doc)]
+    state = new_state([work(primary, "changed"), *[work(path, "history") for path in history]])
+    first = capture(state, directories=22)
+    assert first["request_count"] == len(sent) == 30 and final not in sent
+    assert first["collection_progress"]["history"]["finished"] == 5
+    state = runtime._load_state(state_path)
+    frontier = state["sites"][SITE]["catalog_frontier"]
+    pending = runtime._pending_capture_frontier(frontier)
+    paused = next(row for row in pending if row["url"] == origin + primary)
+    paused["discovery_metadata"]["catalog_generation"] = "archived"
+    rebuilt = runtime._catalog_frontier(
+        {
+            "candidates": {
+                origin
+                + primary: {
+                    "state": "queued",
+                    "lane": "changed",
+                    "generation": "archived",
+                    "sources": [
+                        {"title": TITLE, "kind": "file", "parent_url": origin + "/catalog/"}
+                    ],
+                }
+            }
+        },
+        frontier,
+        {},
+        DAY.isoformat(),
+    )
+    assert (
+        next(row for row in rebuilt if row["url"] == origin + primary)["budget_request_floor"] == 3
+    )
+    frontier.update(queue=rebuilt, visited=[], cursor=0, retry_queue=[])
+    sent.clear()
+    second = capture(state, directories=22)
+    assert final in sent and sent.count(final) == 1
+    assert second["request_count"] == len(sent) <= 30
+    assert second["collection_progress"]["history"]["finished"] > 0
+    assert any(row["url"] == origin + final for row in second["downloads"])
+
+
+def test_second_introduction_attaches_to_the_same_failed_primary_job(publisher):
+    origin, replies, sent, work, new_state, capture, state_path, article = publisher
+    first, second, primary = (REPORTS + name for name in ("intro-one/", "intro-two/", "body.pdf"))
+    replies[first], replies[second] = [article(first, primary)], [article(second, primary)]
+    replies[primary] = [
+        (503, "text/plain", b"Unavailable"),
+        (200, "application/pdf", pdf_with_date("November 30, 2026")),
+    ]
+    state = new_state(
+        [work(first, "changed", "page"), work(second, "changed", "page"), work(primary, "history")]
+    )
+    capture(state)
+    assert sent == ["/robots.txt", first, primary, second]
+    state = runtime._load_state(state_path)
+    [retry] = state["sites"][SITE]["catalog_frontier"]["retry_queue"]
+    assert retry["attempts"] == 1 and "503" in retry["last_error"]
+    sources = retry["discovery_metadata"]["catalog_attachment_sources"]
+    assert [source["parent_url"] for source in sources] == [origin + first, origin + second]
+    sent.clear()
+    [body] = capture(state)["downloads"]
+    assert sent == ["/robots.txt", primary]
+    assert [source["parent_url"] for source in body["catalog_version_sources"]] == [
+        origin + first,
+        origin + second,
+    ]
+
+
+def test_verified_old_originals_finish_as_history_but_preserve_request_lane(publisher):
+    origin, replies, sent, work, new_state, capture, _state_path, article = publisher
+    old_intro, old_body = (REPORTS + name for name in ("old-report/", "old-body.pdf"))
+    replies[old_intro] = [article(old_intro, old_body, "January 5, 2018")]
+    replies[old_body] = [(200, "application/pdf", pdf_with_date("January 5, 2018"))]
+    state = new_state([work(old_intro, "changed", "page"), work(old_body, "changed")])
+    output = capture(state)
+    assert sent == ["/robots.txt", old_intro, old_body]
+    assert [
+        row["collection_priority"][SITE]["publication_date"] for row in output["downloads"]
+    ] == [
+        "2018-01-05",
+        "2018-01-05",
+    ]
+    assert output["collection_progress"]["changed"]["requests"] == 3
+    assert output["collection_progress"]["changed"]["finished"] == 0
+    assert output["collection_progress"]["history"]["finished"] == 2
+    assert state["sites"][SITE]["catalog_frontier"]["history_progress"] == {
+        "after": origin + old_body,
+        "finished": 2,
+    }
+
+
+def test_historical_conversion_retry_recovers_under_continuous_priority_pressure(
+    tmp_path, monkeypatch
+):
+    state = runtime._load_state(tmp_path / "state.json")
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(runtime, "content_hub_read_version", lambda *_args: None)
+    attempts = []
+    fault = {"on": True}
+
+    def add(number, lane="changed"):
+        item = {
+            "site_id": SITE,
+            "url": f"https://www.soa.org/research/{number}/",
+            "raw_sha256": f"{number:064x}",
+            "stage": "downloaded",
+            "discovery_sites": [SITE],
+            "collection_priority": {SITE: {"lane": lane, "primary_body": False}},
+        }
+        state["articles"][runtime._article_identity(item)] = item
+        return item
+
+    historic = add(9999, "history")
+    historic_url = historic["url"]
+    historic_key = runtime._article_identity(historic)
+
+    def prepare(item, *_args, **_kwargs):
+        attempts.append(item["url"])
+        if fault["on"] and item["url"] == historic_url:
+            raise TimeoutError("conversion timeout")
+        return (
+            {
+                "url": item["url"],
+                "content_version_id": item["url"],
+                "raw_sha256": item["raw_sha256"],
+                "markdown_text_variant_id": item["raw_sha256"],
+                "markdown_sha256": item["raw_sha256"],
+                "categories": [{"key": "other"}],
+                "ai_candidate": False,
+            },
+            True,
+            True,
+        )
+
+    monkeypatch.setattr(runtime, "_prepare_hub_article", prepare)
+    runtime._process_articles(SITE, state, {}, None, preview=False, prioritize_catalog=True)
+    assert historic["stage"] == "pending_retry"
+    fault["on"] = False
+    state = runtime._load_state(tmp_path / "state.json")
+    another_history = add(9998, "history")
+    background = {historic_url, another_history["url"]}
+    for number in range(40):
+        add(number)
+    recovered = set()
+    for round_index in range(4):
+        for number in range(40 + 15 * round_index, 55 + 15 * round_index):
+            add(number)
+        attempts.clear()
+        result = runtime._process_articles(
+            SITE, state, {}, None, preview=False, prioritize_catalog=True
+        )
+        assert len(attempts) == result["enrichment_candidate_count"] == 8
+        assert attempts[0] not in background
+        assert not result["article_errors"]
+        assert len(background.intersection(attempts)) <= 1
+        recovered.update(background.intersection(attempts))
+        state = runtime._load_state(tmp_path / "state.json")
+    assert recovered == background
+    assert state["articles"][historic_key]["stage"] == "complete"
+    assert state["articles"][runtime._article_identity(another_history)]["stage"] == "complete"
+
+
+def test_historical_target_recovery_rotates_after_an_item_specific_failure(tmp_path, monkeypatch):
+    state_path = tmp_path / "state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    state = runtime._load_state(state_path)
+    hub_records = {}
+
+    def add(year, number, lane):
+        url = f"https://www.soa.org/resources/research-reports/{year}/actuarial-ai-{number:02d}.pdf"
+        digest = hashlib.sha256(f"Archive original {year}-{number}".encode()).hexdigest()
+        identifier = f"{year}-{number}"
+        categories = [{"key": "AI"}]
+        full = {
+            "url": url,
+            "raw_sha256": digest,
+            "content_version_id": identifier,
+            "markdown_text_variant_id": f"variant-{identifier}",
+            "markdown_sha256": digest,
+            "source_site": SITE,
+            "bilingual_metadata": {
+                language: {"title": title, "summary": title, "category": "AI", "keywords": ["AI"]}
+                for language, title in (("en", "AI actuarial research"), ("zh", "精算研究"))
+            },
+            "annotation": {"categories": categories},
+            "categories": categories,
+            "ai_candidate": True,
+        }
+        key = runtime._article_identity(full)
+        state["articles"][key] = {
+            "url": url,
+            "raw_sha256": digest,
+            "stage": "downloaded",
+            "discovery_sites": [SITE],
+            "collection_priority": {SITE: {"lane": lane}},
+        }
+        hub_records[url] = full
+        return key, full
+
+    old_key, blocked = add(2023, 0, "history")
+    next_key, recoverable = add(2023, 1, "history")
+    faults = {blocked["url"], recoverable["url"]}
+    sends = []
+    monkeypatch.setattr(runtime, "content_hub_read_version", lambda url, *_args: hub_records[url])
+    monkeypatch.setattr(
+        runtime,
+        "_prepare_hub_article",
+        lambda row, *_args, **_kw: (hub_records[row["url"]], False, False),
+    )
+
+    def write(_config, target, rows, _ready_pending, **_kwargs):
+        sends.extend((target, row["url"]) for row in rows)
+        rejected = [row for row in rows if target == "overseas" and row["url"] in faults]
+        accepted = [
+            {
+                "content_version_id": row["content_version_id"],
+                "raw_sha256": row["raw_sha256"],
+                "status": "written",
+                "metadata_fingerprint": runtime._target_metadata_fingerprint(row),
+            }
+            for row in rows
+            if row not in rejected
+        ]
+        return {
+            "acknowledgements": accepted,
+            "ready_status": "succeeded" if accepted else "not_required",
+            "failures": [
+                {"url": row["url"], "error": "Item rejected by target"} for row in rejected
+            ],
+        }
+
+    monkeypatch.setattr(runtime, "_stream_target", write)
+    runtime._process_articles(SITE, state, {}, None, preview=False, prioritize_catalog=True)
+    state = runtime._load_state(state_path)
+    assert (
+        state["articles"][old_key]["stage"]
+        == state["articles"][next_key]["stage"]
+        == "hub_verified"
+    )
+    faults.remove(recoverable["url"])
+    for number in range(60):
+        add(2026, number, "changed")
+    runtime._atomic_json(state_path, state)
+    sends.clear()
+    retried = []
+    for _ in range(2):
+        state = runtime._load_state(state_path)
+        result = runtime._process_articles(
+            SITE, state, {}, None, preview=False, prioritize_catalog=True
+        )
+        assert result["reuse_candidate_count"] == 24 and result["enrichment_candidate_count"] == 0
+        assert result["duplicates"] == 24 and result["new_versions"] == 0
+        assert all(
+            target == "overseas"
+            for target, url in sends
+            if url in {blocked["url"], recoverable["url"]}
+        )
+        retried.extend(url for _, url in sends if url in {blocked["url"], recoverable["url"]})
+        sends.clear()
+    state = runtime._load_state(state_path)
+    assert retried == [blocked["url"], recoverable["url"]]
+    assert state["articles"][old_key]["stage"] == "hub_verified"
+    assert state["articles"][next_key]["stage"] == "complete"
+    next_ack = state["target_acks"][runtime._target_ack_key("overseas", recoverable)]
+    assert next_ack["status"] == "acknowledged" and next_ack["ready_pending"] is False
+
+
+@pytest.mark.parametrize("second_limit", [5, 4])
+def test_normal_short_soa_round_keeps_history_runnable_after_learning_redirect_floor(
+    publisher, tmp_path, monkeypatch, capsys, second_limit
+):
+    import json
+
+    from ai_actuarial.collection_catalog import Scope
+    from tests.test_source_portal_daily import _processed
+
+    origin, replies, sent, _work, _new_state, _capture, _state_path, _article = publisher
+    scope = Scope(origin + "/catalog/", REPORTS)
+    monkeypatch.setitem(
+        runtime.SITES,
+        SITE,
+        runtime.Site(SITE, "collect", (scope.url,), (urlsplit(origin).hostname,), 0),
+    )
+    monkeypatch.setitem(runtime.SITE_SKILLS, SITE, ("en", (scope,)))
+    monkeypatch.setattr(runtime, "_connection_url", lambda _path: None)
+    monkeypatch.setattr(runtime, "_process_articles", lambda *_args, **_kwargs: _processed())
+    monkeypatch.setattr(runtime, "_write_catalog_source_sightings", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(runtime, "_catalog_material_events", lambda *_args, **_kwargs: [])
+    config = tmp_path / "fixture-config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "state_root": str(tmp_path),
+                "data_root": str(tmp_path),
+                "targets": {},
+                "hub_connection_file": str(tmp_path / "fixture-hub"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    history, middle, actual, other = (
+        REPORTS + name
+        for name in ("archive.pdf", "archive-hop.pdf", "archive-final.pdf", "other-old.pdf")
+    )
+    additions = [REPORTS + f"new-{i}.pdf" for i in range(4)]
+    baseline = [(history, "Archived research report"), (other, "Another archived research report")]
+
+    def index(entries):
+        links = "".join(f'<a href="{url}">{title}</a>' for url, title in entries)
+        return 200, "text/html", f"<main>{links}</main>".encode()
+
+    next_index = index(baseline + [(url, "Recent research report") for url in additions])
+    replies["/catalog/"] = [index(baseline), next_index, next_index]
+    replies[history] = [(302, "", middle)] * 2
+    replies[middle] = [(302, "", actual)] * 2
+    for url in [actual, other, *additions]:
+        date = "January 5, 2018" if url in {actual, other} else "November 30, 2026"
+        replies[url] = [(200, "application/pdf", pdf_with_date(date))]
+
+    def run(date, cap, *options):
+        sent.clear()
+        exit_code = runtime.main(
+            [
+                "run-site",
+                "--site",
+                SITE,
+                "--date",
+                date,
+                "--config",
+                str(config),
+                "--request-limit",
+                str(cap),
+                "--json",
+                *options,
+            ]
+        )
+        assert exit_code in {0, 2}
+        [receipt] = json.loads(capsys.readouterr().out)["catalog_runs"]
+        assert receipt["request_count"] == len(sent) <= cap
+        return receipt
+
+    run("2026-12-02", 5, "--observe-only")
+    first = run("2026-12-03", 5)
+    assert sent == ["/robots.txt", "/catalog/", additions[0], history, middle]
+    assert first["history_cursor"]["finished"] == 0
+    state_path = tmp_path / "runtime-state.json"
+    state = runtime._load_state(state_path)
+    frontier = state["sites"][SITE]["catalog_frontier"]
+    pending = runtime._pending_capture_frontier(frontier)
+    assert (
+        next(item for item in pending if item["url"] == origin + history)["budget_request_floor"]
+        == 3
+    )
+
+    second = run("2026-12-04", second_limit)
+    assert second["history_cursor"]["finished"] == 1, (sent, second["collection_progress"])
+    assert second["collection_progress"]["history"]["finished"] == 1
+    assert (
+        runtime._load_receipts(tmp_path / "receipts")[("2026-12-04", SITE)]["catalog_runs"][-1]
+        == second
+    )
+    if second_limit == 5:
+        assert sent == ["/robots.txt", "/catalog/", history, middle, actual]
+    else:
+        assert other in sent and not {history, middle, actual}.intersection(sent)
+        saved = runtime._load_state(state_path)
+        pending = runtime._pending_capture_frontier(saved["sites"][SITE]["catalog_frontier"])
+        assert (
+            next(item for item in pending if item["url"] == origin + history)[
+                "budget_request_floor"
+            ]
+            == 3
+        )
+
+
+@pytest.mark.parametrize("same_attempt", [True, False])
+def test_late_source_requires_exact_attachment_evidence_from_its_capture_attempt(
+    publisher, monkeypatch, tmp_path, same_attempt
+):
+    from pathlib import Path
+
+    from ai_actuarial import content_hub as hub
+    from ai_actuarial import report_materials as materials
+    from tests.test_report_materials import _database, _ingest, _schema
+
+    origin, replies, sent, work, new_state, capture, state_path, article = publisher
+    first, second, primary = (
+        REPORTS + name for name in ("first-source/", "later-source/", "body.pdf")
+    )
+    _, _, secondary_page = article(second, primary)
+    replies[first] = [article(first, primary)]
+    replies[second] = [
+        (200, "text/html", secondary_page.replace(b"Download the full report", b"Supplement PDF"))
+    ]
+    replies[primary] = [(200, "application/pdf", pdf_with_date("November 30, 2026"))]
+    if same_attempt:
+        state = new_state(
+            [
+                work(first, "changed", "page"),
+                work(second, "changed", "page"),
+                work(primary, "history"),
+            ]
+        )
+        output = capture(state)
+        assert not output["errors"]
+        assert sent == ["/robots.txt", first, primary, second]
+        downloads = output["downloads"]
+    else:
+        history = [REPORTS + f"backlog-{i}.pdf" for i in range(7)]
+        old_pdf = pdf_with_date("January 5, 2018")
+        for path in history:
+            replies[path] = [(200, "application/pdf", old_pdf)]
+        state = new_state(
+            [
+                work(first, "changed", "page"),
+                work(primary, "history"),
+                *[work(path, "history") for path in history],
+            ]
+        )
+        output = capture(state, directories=21)
+        assert output["budget_exhausted"] and not output["errors"]
+        assert sent[22:24] == [first, primary]
+        downloads = output["downloads"]
+        state = runtime._load_state(state_path)
+        frontier = state["sites"][SITE]["catalog_frontier"]
+        round_key = frontier["material_round"]
+        frontier["queue"].append(work(second, "changed", "page"))
+        sent.clear()
+        output = capture(state)
+        assert not output["errors"] and primary not in sent and second in sent
+        assert frontier["material_round"] == round_key
+        downloads += output["downloads"]
+
+    db = _database(tmp_path, "late-same-attempt-relationships")
+    options = {"schema": _schema(db), "database_url": db}
+    hub.apply_content_hub_schema(db, schema=options["schema"])
+    root = state_path.parent
+    originals = {
+        row["url"]: _ingest(
+            db, root, row["url"], Path(row["artifact_path"]).read_bytes(), title=row["title"]
+        )
+        for row in downloads
+        if row["url"] in {origin + first, origin + second, origin + primary}
+    }
+    monkeypatch.setattr(
+        runtime,
+        "observe_report_page",
+        lambda *args, **kwargs: materials.observe_report_page(*args, **(kwargs | options)),
+    )
+
+    def read(path):
+        record = originals[origin + path]
+        return materials.read_report_artifact(
+            root, record["content_version_id"], record["raw_sha256"], **options
+        )
+
+    state = runtime._load_state(state_path)
+    runtime._persist_report_observations(state, {"data_root": root}, db, SITE)
+    body = originals[origin + primary]
+    if not same_attempt:
+        [relation] = read(second)["links"]
+        assert relation["status"] == "pending" and relation["reason"] == "source_recheck_required"
+        assert relation["target_version_id"] is None
+        return
+    for path in (first, second):
+        [relation] = read(path)["links"]
+        assert relation["status"] == "confirmed"
+        assert relation["target_version_id"] == body["content_version_id"]
+        assert relation["target_sha256"] == body["raw_sha256"]
+        assert relation["page_sha256"] == originals[origin + path]["raw_sha256"]
+    assert read(second)["links"][0]["role"] == "attachment"
+    [body_state] = [row for row in state["articles"].values() if row["url"] == origin + primary]
+    assert [source["parent_url"] for source in body_state["catalog_version_sources"]] == [
+        origin + first,
+        origin + second,
+    ]
+
+    sent.clear()
+    state = runtime._load_state(state_path)
+    frontier = state["sites"][SITE]["catalog_frontier"]
+    frontier.update(queue=[], cursor=0, visited=[], retry_queue=[], completed_frontier=False)
+    output = capture(state)
+    assert not output["errors"] and sent == []
+    assert read(second)["links"][0]["target_version_id"] == body["content_version_id"]
+
+
+@pytest.fixture
+def normal_soa_run(publisher, tmp_path, monkeypatch, capsys):
+    import json
+
+    from ai_actuarial.collection_catalog import Scope
+    from tests.test_source_portal_daily import _processed
+
+    origin, _, sent, _, _, _, _, _ = publisher
+    scope = Scope(origin + "/catalog/", REPORTS)
+    monkeypatch.setitem(
+        runtime.SITES,
+        SITE,
+        runtime.Site(SITE, "collect", (scope.url,), (urlsplit(origin).hostname,), 0),
+    )
+    monkeypatch.setitem(runtime.SITE_SKILLS, SITE, ("en", (scope,)))
+    monkeypatch.setattr(runtime, "_connection_url", lambda _path: None)
+    monkeypatch.setattr(runtime, "_process_articles", lambda *_args, **_kwargs: _processed())
+    monkeypatch.setattr(runtime, "_write_catalog_source_sightings", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(runtime, "_catalog_material_events", lambda *_args, **_kwargs: [])
+    config = tmp_path / "fixture-config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "state_root": str(tmp_path),
+                "data_root": str(tmp_path),
+                "targets": {},
+                "hub_connection_file": str(tmp_path / "fixture-hub"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def run(day, cap, *options):
+        sent.clear()
+        rc = runtime.main(
+            [
+                "run-site",
+                "--site",
+                SITE,
+                "--date",
+                f"2026-12-0{day}",
+                "--config",
+                str(config),
+                "--request-limit",
+                str(cap),
+                "--json",
+                *options,
+            ]
+        )
+        stdout = json.loads(capsys.readouterr().out)
+        assert rc in {0, 2}, stdout
+        receipt = stdout["catalog_runs"][-1]
+        assert receipt["request_count"] == len(sent) <= cap
+        return receipt
+
+    return run
+
+
+def catalog_index(entries):
+    links = "".join(f'<a href="{url}">{title}</a>' for url, title in entries)
+    return 200, "text/html", f"<main>{links}</main>".encode()
+
+
+def test_changed_catalog_pdf_retry_gets_one_slot_ahead_of_unrelated_pages(
+    publisher, tmp_path, normal_soa_run
+):
+    origin, replies, sent, _, _, _, _, _ = publisher
+    history = [
+        (REPORTS + f"archive-{index:02d}.pdf", f"Archive report {index}") for index in range(20)
+    ]
+    pdf = REPORTS + "current-report.pdf"
+    for path, _ in history:
+        replies[path] = [(200, "application/pdf", pdf_with_date("January 8, 2024"))]
+    replies["/catalog/"] = [catalog_index(history)]
+    normal_soa_run(2, 2)
+
+    entries = [*history, (pdf, "New direct PDF report")]
+    replies["/catalog/"].append(catalog_index(entries))
+    replies[pdf] = [
+        (503, "text/plain", b"Temporary publisher error"),
+        (200, "application/pdf", pdf_with_date("November 30, 2026")),
+    ]
+    failed = normal_soa_run(3, 8)
+    assert sent.count(pdf) == 1 and failed["retry_remaining"] == 1
+    saved = runtime._load_state(tmp_path / "runtime-state.json")["sites"][SITE]["catalog_frontier"]
+    [retry] = [
+        row for row in runtime._pending_capture_frontier(saved) if row["url"] == origin + pdf
+    ]
+    assert retry["attempts"] == 1 and not retry.get("budget_request_floor")
+    assert not retry["discovery_metadata"].get("catalog_primary_body")
+
+    retries, finished = [], []
+    for day in (4, 5):
+        for index in range(6):
+            path = REPORTS + f"new-report-{day}-{index}/"
+            entries.append((path, f"New introduction {day}-{index}"))
+            replies[path] = [
+                (
+                    200,
+                    "text/html",
+                    (
+                        f"<main><h1>New research introduction {day}-{index}</h1><p>Published December 2, 2026</p>"
+                        "<p>This actuarial report studies exposure, model validation and pensions, "
+                        "and presents new findings and implications for practitioners.</p></main>"
+                    ).encode(),
+                )
+            ]
+        replies["/catalog/"].append(catalog_index(entries))
+        receipt = normal_soa_run(day, 8)
+        assert receipt["request_count"] == 8
+        assert any(path.startswith(REPORTS + "new-report-") for path in sent)
+        assert receipt["collection_progress"]["history"]["finished"] >= 3
+        retries.append(sent.count(pdf))
+        finished.append(receipt["collection_progress"]["changed"]["retries"])
+    assert retries == finished == [1, 0]
+
+
+def test_short_rotation_pairs_new_body_with_short_history_then_resumes_long_history(
+    publisher,
+    tmp_path,
+    normal_soa_run,
+):
+    origin, replies, sent, _, _, _, _, article = publisher
+    intro, pdf, body, later, later_pdf = (
+        REPORTS + name
+        for name in ("intro/", "body.pdf", "body-final.pdf", "later/", "later-body.pdf")
+    )
+    history, hop, final, short_history = (
+        REPORTS + name
+        for name in ("01-archive.pdf", "archive-hop.pdf", "archive-final.pdf", "99-archive.pdf")
+    )
+    replies[intro] = [article(intro, pdf)]
+    replies[later] = [article(later, later_pdf)]
+    replies[pdf] = [(302, "", body)]
+    replies[body] = [(200, "application/pdf", pdf_with_date("November 30, 2026"))]
+    replies[history] = [(302, "", hop)] * 2
+    replies[hop] = [(302, "", final)] * 2
+    for url in final, short_history:
+        replies[url] = [(200, "application/pdf", pdf_with_date("January 5, 2018"))]
+    baseline = [(history, "First archived report"), (short_history, "Second archived report")]
+    first_change = [*baseline, (intro, "New research report introduction")]
+    replies["/catalog/"] = [
+        catalog_index(baseline),
+        catalog_index(baseline),
+        catalog_index(first_change),
+        catalog_index([*first_change, (later, "Another new introduction")]),
+    ]
+
+    normal_soa_run(2, 4, "--observe-only")
+    learning = normal_soa_run(3, 4)
+    assert sent == ["/robots.txt", "/catalog/", history, hop]
+    assert learning["history_cursor"]["finished"] == 0
+    first = normal_soa_run(4, 6)
+    assert sent == ["/robots.txt", "/catalog/", intro, pdf, body, short_history]
+    assert first["collection_progress"]["changed"]["finished"] == 2
+    assert first["collection_progress"]["history"]["finished"] == 1
+    state = runtime._load_state(tmp_path / "runtime-state.json")
+    frontier = state["sites"][SITE]["catalog_frontier"]
+    pending = runtime._pending_capture_frontier(frontier)
+    assert (
+        next(row["budget_request_floor"] for row in pending if row["url"] == origin + history) == 3
+    )
+    second = normal_soa_run(5, 6)
+    assert sent == ["/robots.txt", "/catalog/", later, history, hop, final]
+    assert second["collection_progress"]["changed"]["finished"] == 1
+    assert second["collection_progress"]["history"]["finished"] == 1
+
+
+def test_promoted_periodic_pdf_checks_survive_a_real_503_in_the_normal_entry(
+    publisher,
+    tmp_path,
+    normal_soa_run,
+):
+    import hashlib
+
+    origin, replies, sent, _, _, _, _, article = publisher
+    body, other, intro = (REPORTS + name for name in ("01-main.pdf", "99-other.pdf", "new-intro/"))
+    baseline = [(body, "Previously collected main report"), (other, "Another historical report")]
+    updated = catalog_index([*baseline, (intro, "New report introduction")])
+    replies["/catalog/"] = [catalog_index(baseline), updated, updated]
+    old = pdf_with_date("January 5, 2018")
+    new = pdf_with_date("November 30, 2026")
+    replies[body] = [
+        (200, "application/pdf", old),
+        (503, "text/plain", b"Temporary publisher error"),
+        (200, "application/pdf", new),
+    ]
+    replies[other] = [(200, "application/pdf", old)] * 2
+    replies[intro] = [article(intro, body)]
+    normal_soa_run(2, 30)
+    first = normal_soa_run(3, 30)
+    assert sent == ["/robots.txt", "/catalog/", intro, body]
+    assert first["retry_remaining"] == 1
+    assert first["collection_stops"][0]["attempts"] == 1
+    assert first["collection_stops"][0]["lane"] == "changed"
+
+    second = normal_soa_run(4, 30)
+    assert sent.count(body) == 1
+    assert second["collection_progress"]["changed"]["retries"] == 1
+    state = runtime._load_state(tmp_path / "runtime-state.json")
+    archive = state["articles"]
+    old_key, new_key = [
+        runtime._file_key(origin + body, hashlib.sha256(data).hexdigest()) for data in (old, new)
+    ]
+    assert old_key != new_key and old_key in archive and new_key in archive
+    assert archive[new_key]["collection_priority"][SITE]["version_check"]
+    [new_origin] = archive[new_key]["catalog_version_sources"]
+    assert new_origin["parent_url"] == origin + intro
+    assert new_origin["parent_sha256"] == hashlib.sha256(article(intro, body)[2]).hexdigest()
+
+
+def test_soa_official_download_cards_distinguish_cover_titles_and_exclude_related_documents():
+    from io import BytesIO
+
+    from ai_actuarial import report_materials as materials
+
+    page = "https://www.soa.org" + REPORTS + "official-report/"
+    pdf = "/globalassets/assets/files/resources/research-report/2026/"
+    heading = "Actuarial Assessment of Predictive Models: Findings from the First Study"
+    main_card = "Actuarial Assessment of Predictive Models: First Study"
+    translation = "Actuarial Assessment of Predictive Models – Simplified Chinese Summary"
+    supplementary = "Actuarial Assessment of Predictive Models: Supplement"
+    unrelated = "Actuarial Assessment of Predictive Models: Second Study"
+    cards = "".join(
+        f'<div role="listitem"><a role="button" aria-label="Open PDF Document" '
+        f'class="soa-individualcontent-downloads-item" href="{pdf}{url}">'
+        f'<h6 class="soa-individualcontent-downloads-itemtitle">{title}</h6>'
+        "<div>Download PDF</div></a></div>"
+        for url, title in (
+            ("report.pdf", main_card),
+            ("translated.pdf", translation),
+            ("appendix.pdf", supplementary),
+            ("other.pdf", unrelated),
+        )
+    )
+    html = (
+        f'<html lang="en"><head><link rel="canonical" href="{page}"></head>'
+        '<main class="soa-individualcontent-main"><article class="soa-individualcontent-article">'
+        f"<h1>{heading}</h1><h2>References</h2>"
+        '<aside class="soa-individualcontent-aside"><div class="soa-individualcontent-sidecard">'
+        '<h4>Download Materials</h4><div class="soa-individualcontent-downloads" role="list">'
+        f'{cards}</div></div><a href="{pdf}nav.pdf">Related report</a></aside></article></main></html>'
+    ).encode()
+
+    title, language, valid, links = materials.parse_report_links(
+        html, page, pdf_downloads_only=True
+    )
+    assert title == heading and valid
+    main, translated, supplement, other = links
+    assert main["anchor"] == main_card
+    assert [link["target_url"].split("/")[-1] for link in links] == [
+        "report.pdf",
+        "translated.pdf",
+        "appendix.pdf",
+        "other.pdf",
+    ]
+    assert [
+        link["anchor"]
+        for link in links
+        if materials.report_primary_candidate(link, title, language)
+    ] == [main_card]
+    assert translated["anchor_language"] == "zh"
+
+    def read_pdf(data):
+        return materials.PdfReader(BytesIO(data))
+
+    cover = read_pdf(
+        _cover(
+            "", "1", "Actuarial Assessment of Predictive Models", "Findings from the First Study"
+        )
+    )
+    assert materials._role(main, title, language, valid, cover) == "primary"
+    assert materials._role(translated, title, language, valid, cover) == "translation"
+    assert materials._role(supplement, title, language, valid, cover) == "attachment"
+    assert materials._role(other, title, language, valid, cover) == "unclassified"
+    wrong = read_pdf(_cover("", "1", "Actuarial Assessment of Predictive Models", "Second Study"))
+    assert materials._role(main, title, language, valid, wrong) == "unclassified"
+    fake_host = page.replace("www.soa.org", "foreign.test")
+    assert not materials.parse_report_links(
+        html.replace(b"www.soa.org", b"foreign.test"), fake_host, pdf_downloads_only=True
+    )[3]

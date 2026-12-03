@@ -30,6 +30,8 @@ from .report_materials import (
     report_link_base,
 )
 
+NEW_PUBLICATION_MAX_AGE_DAYS = 30
+
 _LABEL = re.compile(
     r"(?P<label>(?:(?:the |this )?report |(?:this )?article )?"
     r"(?:first published(?: online)?|originally published|published(?: online)?|publication date|last updated|updated|modified|revised|"

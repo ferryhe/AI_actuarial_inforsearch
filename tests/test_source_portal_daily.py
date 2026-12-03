@@ -907,8 +907,12 @@ def _patch_hub(monkeypatch, url, schema):
         "content_hub_record_source_portal_daily",
         "content_hub_record_source_portal_capture",
         "content_hub_read_source_portal_capture",
+        "content_hub_project_source_portal_daily",
         "content_hub_project_source_portal_update",
         "content_hub_latest_source_portal_update",
+        "content_hub_source_portal_annotation_watermark",
+        "content_hub_source_portal_annotation_versions",
+        "content_hub_source_portal_dates_for_versions",
     ):
         monkeypatch.setattr(runtime, name, partial(getattr(hub, name), schema=schema))
 
@@ -1107,6 +1111,7 @@ def test_runtime_file_only_partial_attempt_records_hub_before_digest_and_retries
     assert state["pending_source_portal_publications"]
     retry = runtime._sync_source_portals(state, config, url)
     assert retry["status"] == "succeeded"
+    assert retry["projection_versions_pending"] == 0
     assert [target for target, _updates in sent] == ["china", "overseas", "overseas"]
     assert sent[-1][1][0]["capture_id"] == update["capture_id"]
     assert not state["pending_source_portal_publications"]

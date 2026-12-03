@@ -113,7 +113,7 @@ def _inside_navigation(node, *, full_page=False):
     )
 
 
-def _body_anchors(regions, *, full_page):
+def _body_anchors(regions, *, full_page, publisher_cards=()):
     position = 0
     for region in regions:
         section = ""
@@ -126,7 +126,7 @@ def _body_anchors(regions, *, full_page):
                     section = _text(el.text_content())[:250]
                 continue
             position += 1
-            if not navigation:
+            if not navigation or el in publisher_cards:
                 yield position, el, section
 
 
@@ -162,6 +162,73 @@ def _australian_report_cta(page_url, label):
         and page.netloc in {"actuaries.asn.au", "www.actuaries.asn.au"}
         and re.fullmatch(r"/research-analysis/thought-leadership/[a-z0-9-]+/?", page.path)
     )
+
+
+def _soa_download_cards(regions, page_url, base):
+    page = urlsplit(page_url)
+    hosts = {"www.soa.org", "soa.org"}
+    if (
+        page.scheme != "https"
+        or page.netloc not in hosts
+        or not re.fullmatch(r"/resources/research-reports/[0-9]{4}/[a-z0-9-]+/?", page.path)
+    ):
+        return {}
+
+    def has_class(element, suffix):
+        return ("soa-individualcontent-" + suffix) in (element.get("class") or "").split()
+
+    cards = {}
+    for main in regions:
+        if main.tag != "main" or not has_class(main, "main"):
+            continue
+        for aside in main.xpath(".//article/aside"):
+            if (
+                not has_class(aside.getparent(), "article")
+                or not has_class(aside, "aside")
+                or _inside_navigation(aside)
+            ):
+                continue
+            for panel in aside.xpath(".//div[div[@role='list']]"):
+                if not has_class(panel, "sidecard") or _text(
+                    panel.xpath("string(./h4[1])")
+                ) not in {"Download Material", "Download Materials"}:
+                    continue
+                for anchor in panel.xpath(
+                    "./div[@role='list']/div[@role='listitem']/a[@role='button'][@aria-label='Open PDF Document'][@href]"
+                ):
+                    if not has_class(anchor, "downloads-item") or not has_class(
+                        anchor.getparent().getparent(), "downloads"
+                    ):
+                        continue
+                    label = anchor.find("h6")
+                    target = urlsplit(_url(anchor.get("href"), base=base))
+                    if (
+                        label is not None
+                        and has_class(label, "downloads-itemtitle")
+                        and target.scheme == "https"
+                        and target.netloc in hosts
+                        and re.fullmatch(
+                            r"/globalassets/assets/files/resources/research-report/.+\.pdf",
+                            target.path,
+                            re.I,
+                        )
+                        and (title := _text(label.text_content()))
+                    ):
+                        cards[anchor] = title[:500]
+    return cards
+
+
+def _soa_title_variant(heading, card):
+    if _title(heading) == _title(card):
+        return True
+    main, _, subtitle = heading.partition(":")
+    card_main, _, card_subtitle = card.partition(":")
+    if len(_title(main)) < 12 or _title(main) != _title(card_main):
+        return False
+    short, long = sorted(
+        (re.findall(r"\w+", variant.casefold()) for variant in (subtitle, card_subtitle)), key=len
+    )
+    return not short or long[-len(short) :] == short
 
 
 def _attachment_language(node, label):
@@ -231,14 +298,21 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
     )
     tree = doc.getroottree()
     links = []
-    for position, el, section in _body_anchors(regions or [doc], full_page=not regions):
+    soa_cards = _soa_download_cards(regions, page_url, base) if valid_page else {}
+    for position, el, section in _body_anchors(
+        regions or [doc], full_page=not regions, publisher_cards=soa_cards
+    ):
         reference = _attachment_reference(el, page_url, base)
         if not reference:
             continue
         href, target = reference
-        label = _text(el.text_content() or el.get("title"))[:500]
+        soa_title = soa_cards.get(el)
+        label = soa_title or _text(el.text_content() or el.get("title"))[:500]
+        if soa_title:
+            section = "Download Materials"
         mime = el.get("type", "")
         pdf_declared, pdf_filename = _pdf_declaration(el)
+        pdf_declared = pdf_declared or bool(soa_title)
         publisher_cta = (
             el.tag == "a"
             and valid_page
@@ -248,7 +322,13 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
                 for parent in el.iterancestors("div")
             )
         )
+        anchor_language = _attachment_language(el, label)
         publisher_primary = publisher_cta and _australian_report_pdf(target)
+        if soa_title:
+            publisher_primary = _soa_title_variant(title, soa_title) and not _attachment_role(
+                {"anchor": label, "section": section, "language": anchor_language or language},
+                language,
+            )
         if (
             pdf_downloads_only
             and not pdf_declared
@@ -256,7 +336,6 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
             and (el.tag == "a" or not urlsplit(target).path.lower().endswith(".pdf"))
         ):
             continue
-        anchor_language = _attachment_language(el, label)
         links.append(
             {
                 "position": position,
@@ -274,6 +353,8 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
                     or _PDF.search(f"{label} {mime}")
                 ),
                 **({"publisher_primary": True} if publisher_primary else {}),
+                **({"soa_report_card": True} if soa_title else {}),
+                **({"pdf_declared": True} if pdf_declared else {}),
                 **({"download_filename": pdf_filename} if pdf_filename else {}),
             }
         )
@@ -384,10 +465,21 @@ def _pdf_title_proof(reader, expected, *, cover_title=None):
 
 
 def _primary_anchor(link, title):
-    return link.get("publisher_primary") or _title(link["anchor"]) == _title(title)
+    if link.get("soa_report_card"):
+        return bool(link.get("publisher_primary"))
+    return (
+        link.get("publisher_primary")
+        or _title(link["anchor"]) == _title(title)
+        or re.fullmatch(
+            r"(?:(?:download|read|view) (?:the )?(?:full )?|full )"
+            r"(?:report|paper)(?:\s*\(?pdf\)?)?",
+            link["anchor"],
+            re.I,
+        )
+    )
 
 
-def _role(link, page_title, page_language, valid_page, pdf):
+def _attachment_role(link, page_language):
     label = f'{link["anchor"]} {link["section"]}'.lower()
     if (page_language and link["language"] and link["language"] != page_language) or re.search(
         r"translat(?:ion|ed)|chinese|español|traduction|译[文本]|中文版", label
@@ -399,18 +491,64 @@ def _role(link, page_title, page_language, valid_page, pdf):
         return "related"
     if re.search(r"\b(?:appendix|supplement|data table|spreadsheet)\b|附录|补充材料", label):
         return "attachment"
+
+
+def report_primary_candidate(link, page_title, page_language):
+    return (
+        link["declared_document"]
+        and not _attachment_role(link, page_language)
+        and bool(_primary_anchor(link, page_title))
+    )
+
+
+def _soa_report_cover(reader, page_title, card_title):
+    aliases = {_title(title) for title in (page_title, card_title)}
+    complete_titles = {_title(title) for title in (page_title, card_title) if ":" in title}
+    try:
+        metadata_title = _title((reader.metadata.title or "") if reader.metadata else "")
+        cover = [
+            _text(line)
+            for line in (reader.pages[0].extract_text() or "").splitlines()
+            if _title(line)
+        ]
+    except (PyPdfError, OSError, ValueError, IndexError, TypeError):
+        return False
+    if metadata_title and metadata_title not in aliases:
+        return False
+    # SOA precedes the title with a folio or a printed month on these covers.
+    for _ in range(2):
+        if cover and (
+            re.fullmatch(r"[0-9]{1,3}", cover[0])
+            or _DIALOGUE_MONTH.fullmatch(_text(cover[0].replace("|", " ")))
+        ):
+            cover.pop(0)
+        else:
+            break
+    return any(
+        _title(" ".join(cover[:width])) in (complete_titles or aliases)
+        for width in range(1, min(len(cover), 4) + 1)
+    )
+
+
+def _role(link, page_title, page_language, valid_page, pdf):
+    if role := _attachment_role(link, page_language):
+        return role
     expected = _title(page_title)
     if (
         valid_page
         and pdf is not None
         and len(expected) >= 12
         and _primary_anchor(link, page_title)
-        and _pdf_title_proof(
-            pdf,
-            expected,
-            cover_title=(
-                _title(page_title.split(":", 1)[0]) if link.get("publisher_primary") else None
-            ),
+        and (
+            _soa_report_cover(pdf, page_title, link["anchor"])
+            if link.get("soa_report_card")
+            else _pdf_title_proof(
+                pdf,
+                expected,
+                cover_title=(
+                    _title(page_title.split(":", 1)[0]) if link.get("publisher_primary") else None
+                ),
+            )
         )
     ):
         return "primary"
