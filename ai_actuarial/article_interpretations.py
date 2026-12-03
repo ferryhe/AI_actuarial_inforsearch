@@ -553,13 +553,6 @@ def _quantities(
         chinese,
         flags=re.I,
     )
-    unsupported_chinese = re.search(
-        rf"(?<![0-9.])[零〇一二两三四五六七八九十百千万亿点]+(?:{unit_pattern})(?!性)",
-        text,
-        re.I,
-    )
-    if strict and unsupported_chinese:
-        raise _UnsupportedNumberFormat(unsupported_chinese[0])
 
     def slash_calendar_date(match):
         try:
@@ -582,7 +575,12 @@ def _quantities(
     )
     scale_pattern = r"(?:thousand|million|billion)\b|千|万|亿"
     pattern = rf"(?P<prefix>US\$|(?:USD|CNY|RMB|EUR|GBP|JPY)\b\s*|\$|百分之)?\s*(?P<number>{number_pattern})\s*(?P<scale>{scale_pattern})?\s*(?P<unit>{unit_pattern})?"
+    if strict:
+        # Consume the whole Arabic amount before checking for stray Chinese numeral fragments.
+        pattern += rf"|(?P<unsupported_chinese>(?<![0-9.])[零〇一二两三四五六七八九十百千万亿点]+(?:{unit_pattern})(?!性))"
     for match in re.finditer(pattern, text, re.I):
+        if match.lastgroup == "unsupported_chinese":
+            raise _UnsupportedNumberFormat(match[0])
         raw = match["number"].replace(" ", "").replace("−", "-")
         prefix = (match["prefix"] or "").lower().strip()
         unit = re.sub(r"\s+", " ", match["unit"] or "").lower()
@@ -1179,9 +1177,9 @@ def validate_output(raw: str, coverage: dict) -> dict:
         chinese_chars < 1500 and not str(value.get("short_reason") or "").strip()
     ):
         raise ValueError("article_length_requires_short_reason_or_reduction")
-    author_metadata = coverage.get("author_metadata", [])
+    author_metadata = coverage.get("author_metadata") or []
     allowed_authors = [entry["name"] for entry in author_metadata]
-    authors = value.get("authors", [])
+    authors = value.get("authors", []) if allowed_authors else []
     if (
         not isinstance(authors, list)
         or any(not isinstance(author, str) or not author.strip() for author in authors)

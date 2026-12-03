@@ -632,10 +632,50 @@ def test_output_keeps_content_warnings_but_rejects_quotes_and_unlabelled_example
         with pytest.raises(ValueError, match=error):
             articles.validate_output(json.dumps(value), coverage)
 
-    value = json.loads(json.dumps(original))
+
+def test_output_uses_only_source_author_metadata():
+    row = {"url": "https://a.example/x", "sha256": "a" * 64, "markdown_content": source_body()}
+    messages, coverage = articles.build_input(row, {}, {})
+    value = json.loads(response(messages))
     value["authors"] = ["Unverified Person"]
+    raw = json.dumps(value)
+
+    assert "author_metadata" not in coverage
+    assert articles.validate_output(raw, coverage)["authors"] == []
+    assert articles.validate_output(raw, {**coverage, "author_metadata": []})["authors"] == []
+
+    names = ["Jamie Example", "Taylor Example"]
+    coverage["author_metadata"] = [{"name": name} for name in names]
+    with pytest.raises(ValueError, match="author_metadata_mismatch"):
+        articles.validate_output(raw, coverage)
+    value["authors"] = names[::-1]
     with pytest.raises(ValueError, match="author_metadata_mismatch"):
         articles.validate_output(json.dumps(value), coverage)
+    value["authors"] = names
+    assert articles.validate_output(json.dumps(value), coverage)["authors"] == names
+
+
+def test_spaced_currency_amount_still_checks_cited_value_and_currency():
+    markdown = source_body("with reserves of 0.7 billion EUR")
+    row = {"url": "https://a.example/x", "sha256": "a" * 64, "markdown_content": markdown}
+    messages, coverage = articles.build_input(row, {}, {})
+    value = json.loads(response(messages))
+    paragraph = value["sections"][0]["paragraphs"][0]
+    original_text = paragraph["text"]
+    for amount, warnings in (
+        ("7 亿欧元", []),
+        ("7亿 欧元", []),
+        ("7 亿 欧元", []),
+        ("8 亿欧元", ["unsupported_number"]),
+        ("7 亿美元", ["unsupported_number"]),
+    ):
+        paragraph["text"] = original_text + "原文介绍准备金额为" + amount + "。"
+        assert (
+            articles.validate_output(json.dumps(value, ensure_ascii=False), coverage)[
+                "content_warnings"
+            ]
+            == warnings
+        )
 
 
 def test_numeric_warning_diagnostic_is_preserved_without_relaxing_evidence_checks():
@@ -2222,6 +2262,8 @@ def test_numeric_normalization_rejects_near_miss_wrong_dimension_and_rounding(ta
 def test_unsupported_numeric_format_remains_rejected():
     with pytest.raises(ValueError, match="unsupported_number_format"):
         articles._quantities("1.234,567", strict=True)
+    with pytest.raises(ValueError, match="unsupported_number_format"):
+        articles._quantities("7 亿欧元与万亿美元", strict=True)
 
 
 @pytest.mark.parametrize(
