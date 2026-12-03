@@ -1483,7 +1483,13 @@ _DOCUMENT_PRIORITY_SITES = {
 }
 
 
-def _prioritize_pending_documents(site: Site, queue: list[dict[str, Any]], cursor: int) -> None:
+def _prioritize_pending_documents(
+    site: Site,
+    queue: list[dict[str, Any]],
+    cursor: int,
+    *,
+    catalog_retry: dict[str, Any] | None = None,
+) -> None:
     """Stable-partition the unconsumed queue suffix for audited sources only."""
     if cursor < 0 or cursor >= len(queue):
         return
@@ -1495,6 +1501,7 @@ def _prioritize_pending_documents(site: Site, queue: list[dict[str, Any]], curso
                 not item.get("budget_request_floor"),
                 not (item.get("discovery_metadata") or {}).get("catalog_primary_body"),
                 not (item.get("discovery_metadata") or {}).get("catalog_revalidation_date"),
+                item is not catalog_retry,
                 _catalog_work_lane(item) == "changed" and item.get("kind") == "document",
             ),
         )
@@ -3063,11 +3070,30 @@ def _capture(
             site_state["cursor"] = cursor
             site_state["visited"] = sorted(visited)
     queued_urls = {_queue_identity(row) for row in queue if isinstance(row, dict)}
-    _prioritize_pending_documents(site, queue, cursor)
+    catalog_retry = None
+    if intake_day:
+        # Reserve one carried PDF retry before unrelated introductions for this capture.
+        catalog_retry = next(
+            (
+                row
+                for row in queue[cursor:]
+                if _catalog_work_lane(row) == "changed"
+                and row.get("kind") == "document"
+                and row.get("attempts")
+                and not row.get("budget_request_floor")
+                and not _catalog_priority_body(row)
+                and not (row.get("discovery_metadata") or {}).get("catalog_revalidation_date")
+            ),
+            None,
+        )
+    prioritize_documents = partial(
+        _prioritize_pending_documents, site, queue, catalog_retry=catalog_retry
+    )
+    prioritize_documents(cursor)
     if record_portals and (initial_frontier is None or preserve_budget):
         _queue_report_recheck(site, state, queue, cursor, queued_urls, visited, frontier=round_key)
         if intake_day:
-            _prioritize_pending_documents(site, queue, cursor)
+            prioritize_documents(cursor)
     bulletin_catalog = (
         state.get("sites", {}).get(site.site_id, {}).get("catalog")
         if intake_day and SOA_BULLETIN in SITE_SKILLS.get(site.site_id, ("", ()))[1]
@@ -3311,7 +3337,7 @@ def _capture(
                 visited.add(work_key)
                 finish_work(item, completed_lane)
                 cursor += 1
-                _prioritize_pending_documents(site, queue, cursor)
+                prioritize_documents(cursor)
                 successful_requests += 1
                 observe(article_url, raw, "file", item)
                 site_state["cursor"] = cursor
@@ -3896,7 +3922,7 @@ def _capture(
             item.pop("budget_request_floor", None)
             finish_work(item, completed_lane)
             cursor += 1
-            _prioritize_pending_documents(site, queue, cursor)
+            prioritize_documents(cursor)
             site_state["cursor"] = cursor
             site_state["visited"] = sorted(visited)
             if _ACTIVE_STATE_PATH is not None:
@@ -3936,7 +3962,7 @@ def _capture(
                 retry.append(item)
                 site_state["retry_queue"] = retry
             cursor += 1
-            _prioritize_pending_documents(site, queue, cursor)
+            prioritize_documents(cursor)
             site_state["cursor"] = cursor
             site_state["visited"] = sorted(visited)
             _atomic_json(_state_path_for_data(state), state)
@@ -6529,10 +6555,19 @@ def _process_articles(
             priority = (article.get("collection_priority") or {}).get(site_id) or {}
             return (priority.get("lane") != "changed", not priority.get("primary_body"))
 
-        if not preview:
-            target_recovery = next(
-                (row for row in articles if row.get("stage") == "hub_verified"), None
-            )
+        if not preview and not include_url:
+            target_waiting = {
+                _article_identity(row): row
+                for row in articles
+                if row.get("stage") == "hub_verified"
+                and isinstance(row.get("enrichment"), dict)
+                and _valid_existing_enrichment(row["enrichment"])
+            }
+            if target_waiting:
+                target_keys = sorted(target_waiting)
+                target_cursors = state.setdefault("article_target_recovery_cursors", {})
+                target_index = bisect_right(target_keys, target_cursors.get(site_id, ""))
+                target_recovery = target_waiting[target_keys[target_index % len(target_keys)]]
         articles.sort(key=collection_order)
     article_limit = min(MAX_ENRICHMENTS_PER_SITE_RUN, max(1, int(article_limit)))
     recovery = None
@@ -6594,6 +6629,11 @@ def _process_articles(
         and (recovered_id := _article_identity(recovery)) in selected_identities
     ):
         state["article_recovery_cursors"][site_id] = recovered_id
+    if (
+        target_recovery is not None
+        and (target_id := _article_identity(target_recovery)) in selected_identities
+    ):
+        target_cursors[site_id] = target_id
     # Stop before the first deferred row so it leads the next bounded scan.
     first_deferred_index = next(
         (
