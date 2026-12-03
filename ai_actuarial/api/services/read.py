@@ -455,7 +455,9 @@ def get_file_detail(
                     if include_sensitive
                     else {key: public_date_decision(value) for key, value in dates.items()}
                 )
-                file_data["publication_date"] = file_data["published_time"] = dates["publication"].get("value")
+                file_data["publication_date"] = file_data["published_time"] = dates[
+                    "publication"
+                ].get("value")
             else:
                 file_data["publication_date"] = reviewed_catalog_publication_date(file_data)
             links = site_material_links(
