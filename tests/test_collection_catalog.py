@@ -3651,9 +3651,7 @@ def test_default_daily_backlog_records_its_exact_write_on_both_sites(tmp_path, m
     assert final["sites"]["iaba"]["target_intake_status"]["overseas"] == (
         "complete" if expect_matched else "pending"
     )
-    assert final["target_intake_status"]["overseas"] == (
-        "partial" if expect_matched else "pending"
-    )
+    assert final["target_intake_status"]["overseas"] == ("partial" if expect_matched else "pending")
     assert all(path.read_bytes() == body for path, body in saved.items())
     assert archive.read_bytes() == archived_bytes
 
