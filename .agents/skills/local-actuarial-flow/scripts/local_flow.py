@@ -10,7 +10,7 @@ import math
 import re
 import sys
 from collections import Counter
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -534,6 +534,15 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
                 raise FlowError(f"{source}: catalog-only run includes material events")
             if "material_events" in run and not isinstance(run["material_events"], list):
                 raise FlowError(f"{source}: catalog material events must be a list")
+            discoveries = run.get("baseline_discoveries", [])
+            if not isinstance(discoveries, list) or any(
+                not isinstance(item, dict)
+                or item.get("change") != "initial"
+                or item.get("kind") not in {"page", "file"}
+                or not re.fullmatch(r"https?://[^\s]+", str(item.get("url", "")))
+                for item in discoveries
+            ):
+                raise FlowError(f"{source}: initial catalog discoveries are invalid")
             if "material_events_error" in run and (
                 not isinstance(run["material_events_error"], str)
                 or not run["material_events_error"].strip()
@@ -1621,7 +1630,14 @@ def _normalize_runtime_output(raw: Any, day: date, source: Path) -> dict[str, An
     preview = raw.get("preview", False)
     if not isinstance(preview, bool):
         raise FlowError(f"{source}: runtime output preview must be a boolean")
-    return {"elapsed_seconds": elapsed, "preview": preview, "runs": normalized}
+    result = {"elapsed_seconds": elapsed, "preview": preview, "runs": normalized}
+    backlog = raw.get("backlog")
+    if not preview and isinstance(backlog, dict) and backlog.get("phase") == "daily_backlog":
+        execution_id = backlog.get("execution_id")
+        if not isinstance(execution_id, str) or not re.fullmatch(r"[0-9a-f]{32}", execution_id):
+            raise FlowError(f"{source}: daily backlog execution ID is invalid")
+        result["backlog_execution_id"] = execution_id
+    return result
 
 
 def _catalog_confirmation_facts(event):
@@ -1656,14 +1672,132 @@ def _catalog_target_timing(ack):
     return "other"
 
 
+def _catalog_file_ack_key(event, target, ack):
+    identity = (
+        target,
+        event.get("url"),
+        event.get("version_id"),
+        event.get("raw_sha256"),
+        ack.get("receipt_id"),
+    )
+    original_seen, received = ack.get("original_first_seen"), ack.get("ack_received_at")
+    if (
+        ack.get("status") == "acknowledged"
+        and all(identity)
+        and _aware_timestamp(original_seen)
+        and _aware_timestamp(received)
+    ):
+        return (*identity, datetime.fromisoformat(original_seen), datetime.fromisoformat(received))
+    return None
+
+
+def _catalog_confirmed_readbacks(events):
+    return {
+        key: event
+        for event in events
+        if event.get("material_id") and event.get("relationship_status") != "pending"
+        for target, ack in event.get("targets", {}).items()
+        if ack.get("material_status") == "confirmed"
+        and _aware_timestamp(ack.get("first_seen"))
+        and (key := _catalog_file_ack_key(event, target, ack))
+    }
+
+
+def _catalog_resolved_targets(event, readbacks, backlog_readbacks=None, run_id=None):
+    targets = dict(event.get("targets", {}))
+    for target, ack in targets.items():
+        if ack.get("material_status") == "confirmed":
+            continue
+        if followup := readbacks.get(_catalog_file_ack_key(event, target, ack)):
+            targets[target] = followup["targets"][target]
+        elif backlog_readbacks is not None:
+            key = (run_id, event["url"], event.get("version_id"), event.get("raw_sha256"), target)
+            if key in backlog_readbacks:
+                targets[target] = backlog_readbacks[key]
+    return targets
+
+
+def _catalog_backlog_write(event, ack):
+    write = ack.get("backlog_write")
+    if (
+        not isinstance(write, dict)
+        or write.get("phase") not in {"backlog", "daily_backlog"}
+        or not re.fullmatch(r"[0-9a-f]{32}", str(write.get("execution_id", "")))
+        or write.get("url") != event["url"]
+        or write.get("receipt_id") != ack.get("receipt_id")
+        or write.get("first_seen") != ack.get("original_first_seen")
+        or not _aware_timestamp(write.get("ack_received_at"))
+        or not _aware_timestamp(write.get("first_seen"))
+    ):
+        return {}
+    return write
+
+
+def _catalog_backlog_readbacks(readbacks):
+    resolved = {}
+    for receipt_key, event in readbacks.items():
+        target, url, version, sha = receipt_key[:4]
+        ack = event["targets"][target]
+        write = _catalog_backlog_write(event, ack)
+        if write.get("catalog_run_id"):
+            resolved[(write["catalog_run_id"], url, version, sha, target)] = ack
+    return resolved
+
+
+def _catalog_baseline(run):
+    scopes = run.get("scopes", [])
+    if run["status"] != "complete" or run.get("processing_interrupted"):
+        return "partial"
+    if not scopes:
+        return "not_recorded"
+    if any(change.get("change") != "initial" for change in run["changes"]):
+        return "changed"
+    if any(scope.get("snapshot_id") and not scope.get("previous_snapshot_id") for scope in scopes):
+        return "first"
+    return "unchanged"
+
+
+def _catalog_original_actions(entries):
+    actions = {}
+    for run, event in entries:
+        origin = event.get("origin") or {}
+        kind = event["event"]
+        role = event.get("relation_role")
+        if kind == "supplement":
+            kind = "supplement_page" if role == "introduction" else "supplement_pdf"
+        elif kind not in {"revision", "reused"}:
+            continue
+        if role == "translation" and kind != "reused":
+            kind = "translation"
+        identity = (kind, event.get("version_id"), event["url"], event.get("raw_sha256"))
+        if not event.get("version_id"):
+            continue
+        actions.setdefault(kind, {}).setdefault(
+            identity,
+            {
+                "version_id": event["version_id"],
+                "material_id": event.get("material_id"),
+                "url": event["url"],
+                "raw_sha256": event.get("raw_sha256"),
+                "run_id": run["run_id"],
+                "source_site": run.get("site_id") or origin.get("site_id"),
+            },
+        )
+    return {kind: list(rows.values()) for kind, rows in actions.items()}
+
+
 def _catalog_week(
     day: date,
     receipts: dict[tuple[str, str], dict[str, Any]],
     *,
     utc_period: tuple[datetime, datetime] | None = None,
     followups: dict[str, dict[str, Any]] | None = None,
+    local_days: int = 7,
+    run_ids: set[str] | None = None,
+    source_run_ids: set[str] | None = None,
+    backlog_execution_id: str | None = None,
 ) -> dict[str, Any]:
-    start = day - timedelta(days=6)
+    start = day - timedelta(days=local_days - 1)
 
     def in_period(date_text, timestamp):
         if utc_period:
@@ -1704,6 +1838,25 @@ def _catalog_week(
 
     target_history = {}
     target_unconfirmed = {}
+    target_aliases = {}
+    current_originals = {}
+    attempt_originals = []
+    confirmed_readbacks = _catalog_confirmed_readbacks((followups or {}).values())
+    backlog_readbacks = _catalog_backlog_readbacks(confirmed_readbacks)
+    if run_ids is not None:
+        backlog_readbacks = {
+            key: ack
+            for key, ack in backlog_readbacks.items()
+            if ack["backlog_write"]["execution_id"] == backlog_execution_id
+        }
+    pending_targets_by_run = {}
+
+    def canonical_material(target, material):
+        seen = set()
+        while (target, material) in target_aliases and material not in seen:
+            seen.add(material)
+            material = target_aliases[(target, material)]
+        return min(seen) if material in seen else material
 
     def historical_targets(event, origin):
         key = target_proof_key(event, origin)
@@ -1720,6 +1873,10 @@ def _catalog_week(
         for name, ack in event.get("targets", {}).items():
             proof_key = (name, key)
             if target_confirmed(ack):
+                if event.get("relationship_status") == "related":
+                    for member in event.get("members", []):
+                        if member != event["material_id"]:
+                            target_aliases[(name, member)] = event["material_id"]
                 seen = target_time(ack)
                 prior = target_history.get(proof_key)
                 if seen and (
@@ -1769,7 +1926,13 @@ def _catalog_week(
                     **ack,
                     "confirmed_first_seen": {
                         key: historic_ack.get(key)
-                        for key in ("first_seen", "first_seen_local_date", "receipt_id")
+                        for key in (
+                            "first_seen",
+                            "first_seen_local_date",
+                            "receipt_id",
+                            "version_first_seen",
+                        )
+                        if key != "version_first_seen" or historic_ack.get(key)
                     },
                 }
         origin_in_period = in_period(origin["date_local"], observed)
@@ -1811,14 +1974,29 @@ def _catalog_week(
         }
 
     scopes = []
+    source_by_run = {}
+    date_by_run = {}
+    observed_by_run = {}
     material_ledgers = {}
     for (date_text, site_id), receipt in sorted(receipts.items()):
         for run in receipt.get("catalog_runs", []):
-            run_in_period = in_period(date_text, run.get("observed_at"))
+            source_by_run[run["run_id"]] = site_id
+            date_by_run[run["run_id"]] = date_text
+            observed_by_run[run["run_id"]] = run.get("observed_at")
+            run_in_period = in_period(date_text, run.get("observed_at")) and (
+                run_ids is None or run["run_id"] in run_ids
+            )
+            execution = {**run, "site_id": site_id}
             default = {"run_id": run["run_id"], "date_local": date_text, "site_id": site_id}
             for event in run.get("material_events", []):
                 origin = event.get("origin") or default
                 remember_target_evidence(event, origin)
+                attempt_originals.append((execution, event))
+                if run_in_period:
+                    current_originals[(run["run_id"], event["url"], event.get("raw_sha256"))] = (
+                        execution,
+                        event,
+                    )
                 key = original_key(event, origin)
                 if run["run_id"] == origin["run_id"]:
                     if event.get("lane") in {"changed", "history"}:
@@ -1831,6 +2009,16 @@ def _catalog_week(
                     record_event(event, origin, origin.get("observed_at") or run.get("observed_at"))
             if not run_in_period:
                 continue
+            pending_targets_by_run[run["run_id"]] = sorted(
+                _pending_catalog_targets(
+                    {
+                        "targets": _catalog_resolved_targets(
+                            event, confirmed_readbacks, backlog_readbacks, run["run_id"]
+                        )
+                    }
+                    for event in run.get("material_events", [])
+                )
+            )
             ledger_error = run.get("material_events_error")
             if ledger_error:
                 error = re.match(r"material ledger pending readback: (\w+):", ledger_error)
@@ -1854,6 +2042,12 @@ def _catalog_week(
                     "date_local": date_text,
                     "observed_at": run.get("observed_at"),
                     "status": run["status"],
+                    "baseline": _catalog_baseline(run),
+                    "request_count": run.get("request_count"),
+                    "request_limit": run.get("request_limit"),
+                    "history_cursor": run.get("history_cursor"),
+                    "collection_stops": run.get("collection_stops", []),
+                    "baseline_discoveries": run.get("baseline_discoveries", []),
                     "changes": len(run["changes"]),
                     "change_details": [
                         {
@@ -1888,6 +2082,8 @@ def _catalog_week(
                                 "resume_url",
                                 "entry_count",
                                 "page_count",
+                                "previous_snapshot_id",
+                                "error",
                             )
                         }
                         for scope in run.get("scopes", [])
@@ -1941,6 +2137,10 @@ def _catalog_week(
         if not (origin_in_period or retried or target_first_seen or confirmed):
             continue
         record_event(event, origin, observed, followup=True, confirmed=confirmed)
+        original = original_key(event, origin)
+        if original in current_originals and event.get("relationship_status") != "pending":
+            run, _ = current_originals[original]
+            current_originals[original] = (run, event)
         ledger = material_ledgers.get(origin["run_id"])
         if ledger is not None:
             ledger["followup_count"] += 1
@@ -1960,6 +2160,9 @@ def _catalog_week(
         if event["event"] == "intake" and event["origin_in_period"]
     }
     target_intake = {}
+    intakes = {}
+    originals_by_target = {}
+    first_times = {}
     previous_by_url = {}
     for (name, key), (seen, _, _) in target_history.items():
         _, url, digest, version, material = key
@@ -1973,36 +2176,185 @@ def _catalog_week(
             previous_by_url.setdefault((name, url), set()).add((digest, int(version), seen, None))
 
     for target in ("china", "overseas"):
+        attempt_firsts = {}
+        for run, item in attempt_originals:
+            ack = item.get("targets", {}).get(target, {})
+            ack_key = _catalog_file_ack_key(item, target, ack)
+            readback = confirmed_readbacks.get(ack_key)
+            recovered = readback and not target_confirmed(ack)
+            if recovered:
+                item, ack = readback, readback["targets"][target]
+            if not target_confirmed(ack) or item.get("relationship_status") == "pending":
+                continue
+            seen = target_time(ack)
+            observed = run.get("observed_at")
+            if not seen:
+                continue
+            started = datetime.fromisoformat(observed) if _aware_timestamp(observed) else None
+            if recovered and (not started or ack_key[-1] < started):
+                continue
+            if _aware_timestamp(ack.get("first_seen")) and started:
+                if seen < started:
+                    continue
+            elif (item.get("origin") or {}).get("run_id", run["run_id"]) != run["run_id"]:
+                continue
+            key = (canonical_material(target, item.get("material_id")), seen)
+            rank = (started or seen, run["run_id"])
+            if key not in attempt_firsts or rank < attempt_firsts[key][0]:
+                attempt_firsts[key] = (rank, run)
         first_materials = {}
-        known_revisions = set()
-        for (name, _), (seen, event, ack) in target_history.items():
+        backlog_firsts = {}
+        material_originals = {}
+        known_revisions = {}
+        for (name, proof_key), (seen, event, ack) in target_history.items():
             if name != target:
                 continue
             kind = event.get("origin_event") or event["event"]
             version = str(event.get("version_id"))
-            key = event["material_id"]
+            material = event["material_id"]
+            key = canonical_material(name, material)
+            if write := _catalog_backlog_write(event, ack):
+                if datetime.fromisoformat(write["first_seen"]) == seen:
+                    proof_key_at_first = (key, seen)
+                    owner = write.get("catalog_run_id")
+                    proof_rank = (
+                        datetime.fromisoformat(write["ack_received_at"]),
+                        write["execution_id"],
+                        owner is None,
+                        owner or "",
+                    )
+                    prior = backlog_firsts.get(proof_key_at_first)
+                    if prior is None or proof_rank < prior[0]:
+                        backlog_firsts[proof_key_at_first] = (proof_rank, write)
+            original_stamp = ack.get(
+                "version_first_seen", ack.get("original_first_seen") or ack.get("first_seen")
+            )
+            if _aware_timestamp(original_stamp):
+                original = (
+                    event["url"],
+                    datetime.fromisoformat(original_stamp).astimezone(timezone.utc).isoformat(),
+                    event.get("version_id") or "",
+                    event.get("raw_sha256") or "",
+                )
+                material_originals.setdefault(key, set()).add(original)
             # A same-URL revision may have a new standalone material ID and inherit the URL date.
             if kind == "revision" and version.isdigit():
                 predecessors = {
-                    material
+                    canonical_material(name, material)
                     for digest, before, first, material in previous_by_url.get(
                         (name, event["url"]), ()
                     )
                     if digest != event.get("raw_sha256") and before < int(version) and first <= seen
                 }
                 if predecessors and key not in predecessors:
-                    known_revisions.add(key)
+                    earliest, prior_materials = known_revisions.get(key, (int(version), set()))
+                    known_revisions[key] = (
+                        min(earliest, int(version)),
+                        prior_materials | predecessors,
+                    )
             timing = _catalog_target_timing(ack)
-            rank = (seen, kind == "revision", timing == "other")
+            observed_at = (event.get("origin") or {}).get("observed_at") or observed_by_run.get(
+                proof_key[0]
+            )
+            observed_at = (
+                datetime.fromisoformat(observed_at) if _aware_timestamp(observed_at) else seen
+            )
+            rank = (
+                seen,
+                kind == "revision",
+                timing == "other",
+                observed_at,
+                event["url"],
+                proof_key[0],
+            )
             previous = first_materials.get(key)
             if previous is None or rank < previous[0]:
-                first_materials[key] = (rank, timing, ack)
-        received = {
-            key: {"timing": timing, "receipt_id": ack["receipt_id"]}
-            for key, (_, timing, ack) in first_materials.items()
-            if key not in known_revisions
-            and in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
+                first_materials[key] = (rank, timing, ack, event, proof_key[0])
+        received = {}
+        first_intakes = []
+        # Resolve predecessor chains in version order and leave ambiguous originals unbound.
+        revised_materials = {}
+        for key, (_, predecessors) in sorted(
+            known_revisions.items(), key=lambda item: (item[1][0], item[0])
+        ):
+            stable = {revised_materials.get(prior, prior) for prior in predecessors}
+            revised_materials[key] = next(iter(stable)) if len(stable) == 1 else None
+        bound_originals = {}
+        for key, originals in material_originals.items():
+            if stable := revised_materials.get(key, key):
+                bound_originals.setdefault(stable, set()).update(originals)
+        originals_by_target[target] = bound_originals
+        first_times[target] = {
+            key: rank[0].astimezone(timezone.utc).isoformat()
+            for key, (rank, _, ack, _, _) in first_materials.items()
+            if key not in known_revisions and _aware_timestamp(ack.get("first_seen"))
         }
+        for key, (rank, timing, ack, event, run_id) in first_materials.items():
+            _, execution = attempt_firsts.get((key, rank[0]), (None, {}))
+            intake_run_id = execution.get("run_id")
+            write = (
+                backlog_firsts.get((key, rank[0]), (None, {}))[1] if intake_run_id is None else {}
+            )
+            intake_run_id = intake_run_id or write.get("catalog_run_id")
+            in_scope = (
+                (intake_run_id or run_id) in source_run_ids
+                if source_run_ids is not None
+                else in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
+            )
+            if key in known_revisions or not in_scope:
+                continue
+            if run_ids is not None:
+                if write:
+                    if write["execution_id"] != backlog_execution_id:
+                        continue
+                elif intake_run_id not in run_ids:
+                    continue
+            received[key] = {"timing": timing, "receipt_id": ack["receipt_id"]}
+            origin = event.get("origin") or {}
+            first_intakes.append(
+                {
+                    "material_id": key,
+                    "version_id": event.get("version_id"),
+                    "url": event["url"],
+                    "timing": timing,
+                    "first_seen_utc": (
+                        rank[0].astimezone(timezone.utc).isoformat()
+                        if _aware_timestamp(ack.get("first_seen"))
+                        else None
+                    ),
+                    "first_seen_local_date": ack.get("first_seen_local_date"),
+                    "ack_received_at": (
+                        write["ack_received_at"]
+                        if write.get("receipt_id") and write["receipt_id"] == ack["receipt_id"]
+                        else ack.get("ack_received_at")
+                    ),
+                    "receipt_id": ack["receipt_id"],
+                    "run_id": run_id,
+                    "site_id": origin.get("site_id") or source_by_run.get(run_id),
+                    "observed_on": origin.get("date_local") or date_by_run.get(run_id),
+                    "intake_run_id": intake_run_id,
+                    "intake_site_id": (
+                        source_by_run.get(intake_run_id) or source_by_run.get(run_id)
+                        if write
+                        else execution.get("site_id")
+                    ),
+                    **(
+                        {
+                            "intake_execution_id": write["execution_id"],
+                            "intake_phase": write["phase"],
+                        }
+                        if write
+                        else {}
+                    ),
+                    "originals": [
+                        {"url": url, "first_seen_utc": stamp}
+                        for url, stamp, _, _ in sorted(bound_originals.get(key, ()))
+                    ],
+                }
+            )
+        intakes[target] = sorted(
+            first_intakes, key=lambda row: (row["first_seen_utc"] or "", row["material_id"])
+        )
         target_intake[target] = {
             "material_ids": received,
             "timing": dict(Counter(row["timing"] for row in received.values())),
@@ -2027,11 +2379,118 @@ def _catalog_week(
             - {None}
         ),
         "targets": target_intake,
+        "intakes": intakes,
+        "pending_targets_by_run": pending_targets_by_run,
+        "original_actions": _catalog_original_actions(current_originals.values()),
+        "first_times": first_times,
+        "originals_by_target": {
+            target: {key: sorted(originals) for key, originals in groups.items()}
+            for target, groups in originals_by_target.items()
+        },
     }
 
 
 def _monitor_receipt(receipt: dict[str, Any]) -> dict[str, Any] | None:
     return receipt if "monitor" in receipt["stages"] else receipt.get("legacy_monitor")
+
+
+def _pending_catalog_targets(events):
+    return {
+        target
+        for event in events
+        for target, ack in event.get("targets", {}).items()
+        if ack.get("status") in {"acknowledged", "pending"}
+        and ack.get("material_status") != "confirmed"
+        and not (ack.get("confirmed_first_seen") or {}).get("first_seen_local_date")
+        and not (ack.get("confirmed_first_seen") or {}).get("first_seen")
+    }
+
+
+def _material_totals(intakes, actions, rounds, pending_targets=()):
+    ledger_states = {row["material_ledger"]["status"] for row in rounds}
+    if (
+        pending_targets
+        or "pending" in ledger_states
+        or ("complete" not in ledger_states and any(intakes.values()))
+    ):
+        status = "partial"
+    else:
+        status = "complete" if intakes and "complete" in ledger_states else "not_recorded"
+    return {
+        "status": status,
+        "target_intake_status": {
+            target: (
+                "pending"
+                if target in pending_targets or "pending" in ledger_states
+                else "complete" if "complete" in ledger_states else "not_recorded"
+            )
+            for target in intakes
+        },
+        "targets": {
+            target: {kind: counts.get(kind, 0) for kind in ("new", "backfill", "other")}
+            for target, entries in intakes.items()
+            for counts in [Counter(row["timing"] for row in entries)]
+        },
+        "original_actions": {kind: len(entries) for kind, entries in actions.items()},
+    }
+
+
+def _daily_material_intake(day, receipts, followups, actual, matched_sites, backlog_execution_id):
+    run_ids = (
+        None
+        if matched_sites is None
+        else {
+            runs[-1]["run_id"]
+            for site in matched_sites
+            if (runs := actual[site].get("catalog_runs"))
+        }
+    )
+    ledger = _catalog_week(
+        day,
+        receipts,
+        followups=followups,
+        local_days=1,
+        run_ids=run_ids,
+        backlog_execution_id=backlog_execution_id,
+    )
+    rounds, intakes, actions = ledger["rounds"], ledger["intakes"], ledger["original_actions"]
+    if run_ids is None:
+        pending_by_site = {
+            site: _pending_catalog_targets(
+                row for row in ledger["material_events"] if row["site_id"] == site
+            )
+            for site in SITES
+        }
+    else:
+        pending_by_site = {
+            site: ledger["pending_targets_by_run"].get(runs[-1]["run_id"], ())
+            for site in matched_sites
+            if (runs := actual[site].get("catalog_runs"))
+        }
+    return {
+        **_material_totals(intakes, actions, rounds, set().union(*pending_by_site.values())),
+        "period": "current_run" if run_ids is not None else "eastern_day",
+        "events": intakes,
+        "originals": actions,
+        "rounds": rounds,
+        "sites": {
+            site: _material_totals(
+                {
+                    target: [
+                        row for row in rows if (row["intake_site_id"] or row["site_id"]) == site
+                    ]
+                    for target, rows in intakes.items()
+                },
+                {
+                    kind: [row for row in rows if row["source_site"] == site]
+                    for kind, rows in actions.items()
+                },
+                [row for row in rounds if row["site_id"] == site],
+                pending_by_site.get(site, ()),
+            )
+            for site in SITES
+        },
+    }
 
 
 def make_report(
@@ -2137,6 +2596,14 @@ def make_report(
         },
         "seven_day_window": window,
         "catalog_week": _catalog_week(day, receipts, followups=catalog_followups),
+        "material_intake": _daily_material_intake(
+            day,
+            receipts,
+            catalog_followups,
+            actual,
+            matched_runtime_sites if runtime_output is not None else None,
+            (runtime_output or {}).get("backlog_execution_id"),
+        ),
         "monitoring_only": {
             "planned_sites": [
                 site
@@ -2231,6 +2698,45 @@ def parse_day(value: str) -> date:
 
 def _text(language: str, chinese: str, english: str) -> str:
     return english if language == "en" else chinese
+
+
+def _material_intake_text(summary, language):
+    if not summary or summary["status"] == "not_recorded":
+        return _text(language, "首次收录资料数未记录", "First material intake not recorded")
+    parts = []
+    for target, zh, en in (("china", "国内", "China"), ("overseas", "海外", "Overseas")):
+        counts = summary["targets"][target]
+        total = sum(counts.values())
+        target_status = summary["target_intake_status"][target]
+        pending = _text(language, f"{zh}首次收录待确认", f"{en} first intake pending confirmation")
+        if target_status == "pending" and not total:
+            parts.append(pending)
+            continue
+        if target_status == "not_recorded" and not total:
+            parts.append(_text(language, f"{zh}首次收录未记录", f"{en} first intake not recorded"))
+            continue
+        parts.append(
+            _text(
+                language,
+                f"{zh}首次收录 {total} 篇（近期原发 {counts['new']}、历史补录 {counts['backfill']}、待核或其他 {counts['other']}）",
+                f"{en} first intake: {total} (recent {counts['new']}, backfill {counts['backfill']}, pending or other {counts['other']})",
+            )
+        )
+        if target_status == "pending":
+            parts.append(pending)
+    actions = summary["original_actions"]
+    for key, zh, en in (
+        ("supplement_page", "补介绍页", "Introduction pages added"),
+        ("supplement_pdf", "补 PDF", "PDFs added"),
+        ("revision", "修订", "Revisions"),
+        ("translation", "译本", "Translations"),
+        ("reused", "原件复用", "Originals reused"),
+    ):
+        if actions.get(key):
+            parts.append(_text(language, f"{zh} {actions[key]} 份", f"{en}: {actions[key]}"))
+    if summary["status"] == "partial":
+        parts.append(_text(language, "部分回执待核", "Some receipt evidence pending"))
+    return " · ".join(parts)
 
 
 def _count_text(value: int, unit: str, language: str, english_unit: str | None = None) -> str:
@@ -2404,6 +2910,19 @@ def _short_failure_reason(reason: Any, stage: str, language: str = "zh") -> str:
             else ""
         )
     details = []
+    if stage == "catalog":
+        if "incomplete archive demo" in lowered:
+            details.append(
+                _text(language, "占位页，目录待核", "Placeholder page; no directory confirmed")
+            )
+        elif match := re.match(r"^(?:\w+: )?HTTP(?: Error)? ([45]\d{2})\b", raw):
+            details.append(
+                _text(
+                    language,
+                    f"栏目检查失败（HTTP {match[1]}）",
+                    f"Catalog check failed (HTTP {match[1]})",
+                )
+            )
     if "redirect left the approved source host" in lowered:
         details.append(
             _text(
@@ -3071,6 +3590,7 @@ def _executive_summary(report: dict[str, Any], language: str = "zh") -> list[str
             f"- 可见产出：{useful_output}（{output_scope}）。",
             f"- Visible output: {useful_output} ({output_scope}).",
         ),
+        f"- {_material_intake_text(report.get('material_intake'), language)}",
         _text(
             language,
             f"- 阻塞与暂停：{blockers}。监控项另列、不计入来源采集；保留项不执行。",
@@ -3365,6 +3885,14 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
             )
         )
 
+    material_intake = report.get("material_intake") or {}
+    lines.append(
+        _text(
+            language,
+            f"| 首次收录资料 | {_material_intake_text(material_intake, language)}。按目标实际首次入库时刻归美东日；回执返回时间另记。 |",
+            f"| First material intake | {_material_intake_text(material_intake, language)}. Eastern dates use actual first intake on each site. ACK receipt time is recorded separately. |",
+        )
+    )
     site_rows: dict[str, tuple[str, str, str, str]] = {}
     for site in collection_receipts:
         row = receipt_by_site[site]
@@ -3573,13 +4101,15 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
         ]
     )
     for site, values in site_rows.items():
+        site_intake = _material_intake_text(material_intake.get("sites", {}).get(site), language)
         lines.append(
             f"| {_site_label(site, language)} | {_escape_cell(values[0])} | {_escape_cell(values[1])} | "
-            f"{_escape_cell(values[2])} | {_escape_cell(values[3])} |"
+            f"{_escape_cell(values[2])} · {_escape_cell(site_intake)} | {_escape_cell(values[3])} |"
         )
     catalog_rounds = [
         run for receipt in report["receipts"] for run in receipt.get("catalog_runs", [])
     ]
+    catalog_week = report["catalog_week"]
     if catalog_rounds:
         lines.extend(
             ["", _text(language, "## 栏目变化和历史停点", "## Catalog changes and history")]
@@ -3591,12 +4121,56 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
             )
             backlog = run.get("history_remaining")
             remaining = str(backlog) if backlog is not None else _text(language, "未知", "unknown")
+            baseline = _text(
+                language,
+                *{
+                    "first": ("首次基线", "First baseline"),
+                    "changed": ("栏目有变化", "Catalog changed"),
+                    "unchanged": ("栏目无变化", "No catalog change"),
+                    "partial": ("部分完成或检查失败", "Partial or failed check"),
+                    "not_recorded": ("基线未记录", "Baseline not recorded"),
+                }[_catalog_baseline(run)],
+            )
             description = _text(
                 language,
-                f"{len(run['changes'])} 项变化，历史剩余 {remaining}，运行号 `{run['run_id']}`",
-                f"{len(run['changes'])} changes, history remaining {remaining}, run `{run['run_id']}`",
+                f"{len(run['changes'])} 项变化，历史剩余 {remaining}，运行号 `{run['run_id']}` · {baseline}",
+                f"{len(run['changes'])} changes, history remaining {remaining}, run `{run['run_id']}` · {baseline}",
             )
             lines.append(f"- {site} · {description}" + (f" · {stops}" if stops else ""))
+            for scope in run["scopes"]:
+                if scope["status"] == "pending":
+                    lines.append(
+                        f"  - {scope['resume_url']} · {_short_failure_reason(scope.get('error'), 'catalog', language)}"
+                    )
+            discoveries = run.get("baseline_discoveries", [])
+            discovered = {
+                row["url"]: row.get("kind")
+                for row in (*discoveries, *run["changes"])
+                if row["change"] in {"new_url", "initial"}
+            }
+            pages = sum(kind == "page" for kind in discovered.values())
+            files = len(discovered) - pages
+            lines.append(
+                _text(
+                    language,
+                    f"  - 新发现 {pages} 个网页、{files} 份文件。",
+                    f"  - New links: {pages} pages and {files} files.",
+                )
+            )
+            run_id = run["run_id"]
+            run_totals = _material_totals(
+                {
+                    key: [row for row in rows if row.get("intake_run_id") == run_id]
+                    for key, rows in catalog_week.get("intakes", {}).items()
+                },
+                {
+                    key: [row for row in rows if row["run_id"] == run_id]
+                    for key, rows in catalog_week.get("original_actions", {}).items()
+                },
+                [row for row in catalog_week["rounds"] if row["run_id"] == run_id],
+                catalog_week["pending_targets_by_run"].get(run_id, ()),
+            )
+            lines.append(f"  - {_material_intake_text(run_totals, language)}")
             if progress := run.get("collection_progress"):
                 changed = progress["changed"]["finished"]
                 history = progress["history"]["finished"]
@@ -3622,11 +4196,10 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                 for row in priority_stops[:2]:
                     reason = row.get("error") or _text(language, "待续跑", "Awaiting next run")
                     lines.append(f"  - {row['url']} · {reason}")
-            for change in run["changes"]:
+            for change in (*discoveries, *run["changes"]):
                 title = change.get("title") or change["url"]
                 parent = change.get("parent_url")
                 lines.append(f"  - {title} · {change['url']}" + (f" · {parent}" if parent else ""))
-    catalog_week = report["catalog_week"]
     ledger_rounds = [
         row
         for row in catalog_week["rounds"]
@@ -3773,6 +4346,17 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                         else _text(language, "待确认", "pending")
                     )
                     seen = ack.get("first_seen_local_date")
+                    exact_seen = ack.get("version_first_seen") or (
+                        ack.get("confirmed_first_seen") or {}
+                    ).get("version_first_seen")
+                    original_day = (
+                        datetime.fromisoformat(exact_seen)
+                        .astimezone(require_time_zone())
+                        .date()
+                        .isoformat()
+                        if _aware_timestamp(exact_seen)
+                        else None
+                    )
                     published = ack.get("verified_publication_date")
                     ready = (
                         _text(language, "可搜索待确认", "searchability pending")
@@ -3784,7 +4368,28 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                         )
                     )
                     dates = [
-                        _text(language, f"本站首见 {seen}", f"First seen {seen}") if seen else None,
+                        (
+                            _text(language, f"资料本站首见 {seen}", f"Material first seen {seen}")
+                            if seen
+                            else None
+                        ),
+                        (
+                            (
+                                _text(
+                                    language,
+                                    f"原件入库 {original_day}",
+                                    f"Original intake {original_day}",
+                                )
+                                if original_day
+                                else _text(
+                                    language,
+                                    "原件入库日期未记录",
+                                    "Original intake date not recorded",
+                                )
+                            )
+                            if original_day or ack.get("status") == "acknowledged"
+                            else None
+                        ),
                         (
                             _text(language, f"原发 {published}", f"Published {published}")
                             if published
@@ -3813,6 +4418,21 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                                 f"Previously confirmed first seen {past}",
                             )
                         )
+                    if received_at := ack.get("ack_received_at"):
+                        details.append(
+                            _text(
+                                language,
+                                f"收到目标回执 {received_at}",
+                                f"ACK received at {received_at}",
+                            )
+                        )
+                    if write := _catalog_backlog_write(event, ack):
+                        label = (
+                            _text(language, "日采集内积压补写", "Daily run backlog write")
+                            if write["phase"] == "daily_backlog"
+                            else _text(language, "独立积压补写", "Standalone backlog write")
+                        )
+                        details.append(f"{label} `{write['execution_id']}`")
                     target_label = _text(language, *sites.get(target, (target, target)))
                     lines.append(f"    - {target_label} · " + " · ".join(details))
     appendix = []

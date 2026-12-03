@@ -12,10 +12,14 @@ from typing import Any, Callable
 
 from ai_actuarial import local_collection_runtime as local_runtime
 from ai_actuarial import local_collection_target_worker as target_worker
+from ai_actuarial.source_portal_daily import public_collection_stop, public_scope_stop
 
 _TARGETS = ("china", "overseas")
 _POLL_SECONDS = 15
 _CATALOG_WEEK = "collection_catalog_week_v1"
+_MATERIAL_WEEK = "collection_material_intake_v1"
+_MATERIAL_WEEK_START = dt.date(2026, 11, 30)
+_FROZEN_LEGACY_WEEK = dt.date(2026, 11, 23)
 
 
 def _load_state(path: Path) -> dict[str, Any]:
@@ -125,7 +129,9 @@ def _source_revision_sha256(bundle: dict[str, Any]) -> str:
     normalized = dict(bundle)
     snapshot = dict(bundle["snapshot"])
     snapshot["metadata"] = {
-        key: value for key, value in snapshot["metadata"].items() if key != _CATALOG_WEEK
+        key: value
+        for key, value in snapshot["metadata"].items()
+        if key not in {_CATALOG_WEEK, _MATERIAL_WEEK}
     }
     normalized["snapshot"] = snapshot
     explanation = dict(bundle["explanation"])
@@ -185,10 +191,59 @@ def _snapshot_catalog_week(week: dict[str, Any]) -> dict[str, Any]:
         "version_hint",
     )
     return {
-        **week,
+        **{
+            key: value
+            for key, value in week.items()
+            if key
+            not in {
+                "intakes",
+                "original_actions",
+                "first_times",
+                "originals_by_target",
+                "pending_targets_by_run",
+            }
+        },
+        "rounds": [
+            {
+                key: value
+                for key, value in round_.items()
+                if key
+                not in {
+                    "baseline",
+                    "request_count",
+                    "request_limit",
+                    "history_cursor",
+                    "collection_stops",
+                    "baseline_discoveries",
+                }
+            }
+            | (
+                {
+                    "scope_details": [
+                        {
+                            key: value
+                            for key, value in scope.items()
+                            if key not in {"previous_snapshot_id", "error"}
+                        }
+                        for scope in round_["scope_details"]
+                    ]
+                }
+                if "scope_details" in round_
+                else {}
+            )
+            for round_ in week.get("rounds", [])
+        ],
         "material_events": [
             {
                 **{key: event.get(key) for key in event_keys},
+                "targets": (
+                    {
+                        name: {key: value for key, value in ack.items() if key != "backlog_write"}
+                        for name, ack in event["targets"].items()
+                    }
+                    if event.get("targets") is not None
+                    else None
+                ),
                 "sources": [
                     {
                         **{key: source.get(key) for key in source_keys},
@@ -202,6 +257,105 @@ def _snapshot_catalog_week(week: dict[str, Any]) -> dict[str, Any]:
                 ],
             }
             for event in week["material_events"]
+        ],
+    }
+
+
+def _snapshot_material_intake(week, members, recommendations, frozen_dates):
+    from ai_actuarial.publication_date_site import _frozen_weekly_matches
+    from ai_actuarial.storage import Storage
+
+    member_by_url = {row["url"]: row["first_seen"] for row in members}
+
+    matching_version_times = {}
+    for url, stamp in member_by_url.items():
+        frozen = frozen_dates.get(url)
+        if isinstance(frozen, dict) and frozen.get("snapshot_first_seen") == stamp:
+            if seen := Storage._parse_iso_to_utc(frozen.get("first_seen")):
+                matching_version_times[url] = seen
+
+    candidates_by_url = {}
+    for material, originals in week["originals_by_target"]["china"].items():
+        for url, stamp, version, sha in originals:
+            if (
+                url in matching_version_times
+                and (Storage._parse_iso_to_utc(stamp) == matching_version_times[url])
+                and _frozen_weekly_matches(
+                    frozen_dates, url, [(int(version) if version.isdigit() else None, sha, stamp)]
+                )
+            ):
+                candidates_by_url.setdefault(url, set()).add(material)
+    members_by_material = {}
+    unbound = set(member_by_url)
+    for url, candidates in sorted(candidates_by_url.items()):
+        if len(candidates) == 1:
+            material = next(iter(candidates))
+            members_by_material.setdefault(material, []).append(url)
+            unbound.remove(url)
+    matched = {
+        row["material_id"]: {**row, "member_urls": members_by_material[row["material_id"]]}
+        for row in week["intakes"]["china"]
+        if members_by_material.get(row["material_id"])
+    }
+    timings = {
+        kind: sum(row["timing"] == kind for row in matched.values())
+        for kind in ("new", "backfill", "other")
+    }
+    first_times = week["first_times"]
+    return {
+        "file_count": len(members),
+        "material_count": len(matched),
+        "timing": timings,
+        "status": (
+            "not_recorded"
+            if unbound and len(unbound) == len(members)
+            else "partial" if unbound else "complete"
+        ),
+        "unmatched_file_count": len(unbound),
+        "materials": list(matched.values()),
+        "recommended_material_ids": [
+            key
+            for key, urls in members_by_material.items()
+            if any(url in recommendations for url in urls)
+        ],
+        "target_differences": [
+            {"material_id": material, "china": china, "overseas": overseas}
+            for material in sorted(
+                {row["material_id"] for rows in week["intakes"].values() for row in rows}
+            )
+            if (china := first_times["china"].get(material))
+            != (overseas := first_times["overseas"].get(material))
+        ],
+        "original_actions": week["original_actions"],
+        "rounds": [
+            {
+                **round_,
+                "scope_details": [
+                    {key: value for key, value in scope.items() if key != "error"}
+                    | (
+                        {
+                            key: value
+                            for key, value in public_scope_stop(scope).items()
+                            if key != "url"
+                        }
+                        if scope["status"] == "pending"
+                        else {}
+                    )
+                    for scope in round_["scope_details"]
+                ],
+                "collection_stops": [
+                    public_collection_stop(
+                        stop,
+                        budget_reached=(
+                            bool(round_.get("request_limit"))
+                            and round_.get("request_count") == round_["request_limit"]
+                        ),
+                    )
+                    | {key: stop[key] for key in ("lane", "attempts") if key in stop}
+                    for stop in round_["collection_stops"]
+                ],
+            }
+            for round_ in week["rounds"]
         ],
     }
 
@@ -352,12 +506,21 @@ def run_weekly_publication(
                 **catalog_preview,
             )
         bundle, digest = exported["bundle"], exported["bundle_sha256"]
-        week = _catalog_week_for_period(config, period)
-        if week["rounds"] or week["material_events"]:
-            metadata = {
-                **bundle["snapshot"]["metadata"],
-                _CATALOG_WEEK: _snapshot_catalog_week(week),
-            }
+        original_metadata = bundle["snapshot"]["metadata"]
+        week_start = _parse_period(*period)[0].date()
+        if week_start != _FROZEN_LEGACY_WEEK and _MATERIAL_WEEK not in original_metadata:
+            week = _catalog_week_for_period(config, period)
+            metadata = dict(original_metadata)
+            if week["rounds"] or week["material_events"]:
+                metadata[_CATALOG_WEEK] = _snapshot_catalog_week(week)
+            if week_start >= _MATERIAL_WEEK_START:
+                summary = target_worker.validate_weekly_publication_bundle(bundle)
+                metadata[_MATERIAL_WEEK] = _snapshot_material_intake(
+                    week,
+                    bundle["members"],
+                    summary["recommendation_urls"],
+                    original_metadata.get("weekly_original_dates_v1") or {},
+                )
             bundle = {**bundle, "snapshot": {**bundle["snapshot"], "metadata": metadata}}
             digest = target_worker.weekly_publication_bundle_sha256(bundle)
         catalog_revision = bundle["snapshot"]["metadata"].get(_CATALOG_WEEK)

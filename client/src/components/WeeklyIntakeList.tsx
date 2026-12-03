@@ -4,6 +4,7 @@ import {
   buildWeeklyDatabasePath,
   loadWeeklyIntake,
   localizedWeeklyFileMetadata,
+  weeklyMaterialIntake,
   type WeeklySnapshot,
   type WeeklySnapshotFile,
 } from "@/lib/weekly-dashboard";
@@ -19,6 +20,10 @@ export function WeeklyIntakeList({ snapshot, lang, t, onOpenFile }: WeeklyIntake
   const [intake, setIntake] = useState<WeeklySnapshotFile[] | "loading" | "failed">();
   const files = Array.isArray(intake) ? intake : [];
   const partial = Array.isArray(intake) && files.length < snapshot.file_count;
+  const material = weeklyMaterialIntake(snapshot);
+  const materialByUrl = new Map(material?.materials.flatMap(
+    (item) => item.member_urls.map((url) => [url, item.material_id] as const),
+  ));
 
   function handleToggle(event: SyntheticEvent<HTMLDetailsElement>) {
     if (!event.currentTarget.open || intake === "loading" || Array.isArray(intake)) return;
@@ -30,6 +35,7 @@ export function WeeklyIntakeList({ snapshot, lang, t, onOpenFile }: WeeklyIntake
     <details className="min-w-0 rounded-xl border border-border bg-card" onToggle={handleToggle}>
       <summary className="cursor-pointer px-4 py-3 text-sm font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary" data-testid="weekly-intake-toggle">
         {t("weekly.open_intake").replace("{count}", String(snapshot.file_count))}
+        {material ? ` · ${material.status === "not_recorded" ? t("weekly.material_not_recorded") : t("weekly.first_material_count").replace("{count}", String(material.material_count))}` : null}
       </summary>
       {intake === "loading" ? (
         <p className="px-4 pb-3 text-sm text-muted-foreground" role="status">{t("weekly.loading_intake")}</p>
@@ -51,6 +57,7 @@ export function WeeklyIntakeList({ snapshot, lang, t, onOpenFile }: WeeklyIntake
                   { ...file, title: localizedWeeklyFileMetadata(file, lang).title },
                   t("dashboard.untitled_material"),
                 )}
+                {materialByUrl.has(file.url) ? <small className="ml-2 text-muted-foreground">{t("weekly.catalog_material_id")} #{materialByUrl.get(file.url)}</small> : null}
               </button>
             </li>
           ))}

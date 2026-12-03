@@ -3,6 +3,7 @@ import { Link, useLocation, useSearch } from "wouter";
 import { ArrowLeft, ArrowRight, Compass, ExternalLink, Search } from "lucide-react";
 import { useTranslation } from "@/components/Layout";
 import { apiGet, formatApiErrorDetail } from "@/lib/api";
+import { formatDateTime } from "@/lib/date-format";
 import { DATABASE_PAGE_SIZE } from "@/lib/database-query";
 import { buildFileDetailPath } from "@/lib/navigation";
 
@@ -39,6 +40,29 @@ interface SourcePortal {
   entry_links?: { url: string; title_zh: string; title_en: string }[];
   updates: PortalUpdate[];
   intake_updates?: PortalIntakeUpdate[];
+  catalog_runs?: PortalCatalogRun[];
+}
+
+interface PortalCatalogRun {
+  run_id: string;
+  site_id: string;
+  date_local: string;
+  baseline: string;
+  reason: string | null;
+  history_remaining: number | null;
+  history_cursor: string | null;
+  request_count: number;
+  request_limit: number;
+  progress?: { changed: { finished: number }; history: { finished: number } };
+  discoveries: { url: string; parent_url?: string; title?: string; change: string; kind: string }[];
+  stops: { url: string; reason?: string; http_status?: number }[];
+  originals: {
+    url: string; event: string; lane?: string; relation_role?: string; material_id?: string; version_id?: string;
+    observed_on?: string; observation_run_id?: string;
+    targets: Record<string, { first_seen_local_date?: string; version_first_seen?: string; ack_received_at?: string; status: string; material_status: string; timing?: string; confirmed_first_seen?: { first_seen_local_date?: string; version_first_seen?: string }; backlog_write?: { phase: "daily_backlog" | "backlog"; execution_id: string } }>;
+  }[];
+  targets: Record<string, { material_id: string; timing: "new" | "backfill" | "other" }[]>;
+  target_intake_status?: Record<string, "complete" | "pending" | "not_recorded">;
 }
 
 function useSourcePortals() {
@@ -124,7 +148,13 @@ function PortalTimeline({ portal, returnPath }: { portal: SourcePortal; returnPa
   const { lang, t } = useTranslation();
   const observations = new Map(portal.updates.map((update) => [update.acquired_on, update]));
   const intakeByDay = new Map((portal.intake_updates || []).map((update) => [update.acquired_on, update]));
-  const days = [...new Set([...observations.keys(), ...intakeByDay.keys()])].sort().reverse();
+  const runsByDay = new Map<string, PortalCatalogRun[]>();
+  for (const run of portal.catalog_runs || []) {
+    const runs = runsByDay.get(run.date_local);
+    if (runs) runs.push(run);
+    else runsByDay.set(run.date_local, [run]);
+  }
+  const days = [...new Set([...observations.keys(), ...intakeByDay.keys(), ...runsByDay.keys()])].sort().reverse();
 
   if (!days.length) {
     return (
@@ -178,11 +208,80 @@ function PortalTimeline({ portal, returnPath }: { portal: SourcePortal; returnPa
                   </ul>
                 </details>
               ) : null}
+              {runsByDay.get(day)?.map((run) => <PortalCatalogDetails key={run.run_id} run={run} />)}
             </li>
           );
         })}
       </ol>
     </>
+  );
+}
+
+function PortalCatalogDetails({ run }: { run: PortalCatalogRun }) {
+  const { lang, t } = useTranslation();
+  const discoveries = [...new Map(run.discoveries.filter((item) => item.change === "new_url" || item.change === "initial").map((item) => [item.url, item])).values()];
+  const pages = discoveries.filter((item) => item.kind === "page").length;
+  const files = discoveries.length - pages;
+  return (
+    <details className="mt-2 min-w-0" data-testid="source-portal-catalog-run">
+      <summary className="cursor-pointer py-2 text-sm font-medium text-primary">
+        {t("source_portals.collection_run")} · {t(`weekly.catalog_baseline_${run.baseline}`)}
+        {run.reason ? ` · ${t(`source_portals.catalog_reason_${run.reason}`)}` : null}
+      </summary>
+      <div className="space-y-1 text-xs [overflow-wrap:anywhere]">
+        <p>{run.site_id} · <code>{run.run_id}</code> · HTTP {run.request_count}/{run.request_limit}</p>
+        <p>{t("source_portals.catalog_discoveries", { pages, files })} · {t("weekly.catalog_history").replace("{count}", String(run.history_remaining ?? t("weekly.catalog_unknown")))}</p>
+        {run.progress ? <p>{t("source_portals.catalog_progress", { recent: run.progress.changed.finished, history: run.progress.history.finished })}</p> : null}
+        {Object.entries(run.targets).map(([target, rows]) => {
+          const status = run.target_intake_status?.[target];
+          const unrecorded = status === "not_recorded"
+            || (!status && (run.reason === "unrecorded" || run.reason === "readback"));
+          const pending = t("source_portals.catalog_reason_readback");
+          const counts = `${t("weekly.first_material_count").replace("{count}", String(rows.length))} · ${t("weekly.material_breakdown")
+            .replace("{recent}", String(rows.filter((row) => row.timing === "new").length))
+            .replace("{history}", String(rows.filter((row) => row.timing === "backfill").length))
+            .replace("{pending}", String(rows.filter((row) => row.timing === "other").length))}`;
+          return (
+            <p key={target}>
+              {t(`weekly.catalog_${target}`)} · {rows.length === 0 && unrecorded
+                ? t("weekly.catalog_baseline_not_recorded")
+                : status === "pending" ? (rows.length ? `${counts} · ${pending}` : pending) : counts}
+            </p>
+          );
+        })}
+        <ul className="space-y-1">
+          {run.history_cursor ? <li>{t("source_portals.catalog_cursor")} · {run.history_cursor}</li> : null}
+          {run.stops.map((item) => <li key={item.url}>
+            {t("weekly.catalog_stop")} · <a href={item.url}>{item.url}</a>
+            {item.reason ? ` · ${t(`source_portals.catalog_reason_${item.reason}`)}` : null}
+            {item.http_status ? ` (HTTP ${item.http_status})` : null}
+          </li>)}
+          {run.discoveries.map((item, index) => <li key={`${item.url}-${index}`}>{t(`weekly.catalog_change_${item.change}`)} · <a href={item.url}>{item.title || item.url}</a></li>)}
+          {run.originals.map((item, index) => (
+            <li key={`${item.url}-${index}`}>
+              {t(`weekly.catalog_event_${item.event === "supplement" ? item.relation_role === "introduction" ? "supplement_page" : "supplement_pdf" : item.event}`)} · <a href={item.url}>{item.url}</a>
+              {item.material_id ? ` · #${item.material_id}` : null}
+              {item.lane ? ` · ${t(`weekly.catalog_lane_${item.lane}`)}` : null}
+              {item.observed_on ? <p className="text-muted-foreground">
+                {t("source_portals.catalog_original_observation")} {formatDate(item.observed_on, lang)} · <code>{item.observation_run_id}</code>
+              </p> : null}
+              {Object.entries(item.targets).map(([target, ack]) => {
+                const original = ack.version_first_seen ?? ack.confirmed_first_seen?.version_first_seen;
+                const previous = ack.confirmed_first_seen?.first_seen_local_date;
+                return <p key={target} className="text-muted-foreground">
+                  {t(`weekly.catalog_${target}`)} · {ack.first_seen_local_date ? `${t("weekly.catalog_first_seen")} ${formatDate(ack.first_seen_local_date, lang)} · ${t(`weekly.catalog_timing_${ack.timing || "other"}`)}` : t("weekly.catalog_pending")}
+                  {previous ? ` · ${t("weekly.catalog_confirmed_first_seen")} ${formatDate(previous, lang)}` : null}
+                  {original ? ` · ${t("weekly.catalog_version_first_seen")} ${formatDateTime(original, lang, { year: "numeric", month: "short", day: "numeric", timeZone: "America/New_York" })}`
+                    : ack.status === "acknowledged" ? ` · ${t("weekly.catalog_version_first_seen_unknown")}` : null}
+                  {ack.ack_received_at ? ` · ${t("source_portals.catalog_ack_time")} ${ack.ack_received_at}` : null}
+                  {ack.backlog_write ? <> · {t(`source_portals.catalog_${ack.backlog_write.phase}`)} <code>{ack.backlog_write.execution_id}</code></> : null}
+                </p>;
+              })}
+            </li>
+          ))}
+        </ul>
+      </div>
+    </details>
   );
 }
 
@@ -306,8 +405,9 @@ export default function SourcePortals() {
             <div role="rowgroup">
               {pagePortals.map((portal) => {
                 const latestIntake = portal.intake_updates?.[0];
-                const latestDate = [...portal.updates, ...(latestIntake ? [latestIntake] : [])]
-                  .map((update) => update.acquired_on)
+                const latestDate = [...portal.updates.map((update) => update.acquired_on),
+                  ...(latestIntake ? [latestIntake.acquired_on] : []),
+                  ...(portal.catalog_runs?.map((run) => run.date_local) || [])]
                   .sort((left, right) => right.localeCompare(left))[0];
                 const title = localized(lang, portal.title_zh, portal.title_en);
                 const institution = localized(lang, portal.institution_zh, portal.institution_en);

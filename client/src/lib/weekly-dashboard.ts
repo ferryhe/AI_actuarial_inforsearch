@@ -16,6 +16,20 @@ export interface WeeklySnapshot {
   metadata: Record<string, unknown>;
 }
 
+interface WeeklyMaterialIntake {
+  status: "complete" | "partial" | "not_recorded";
+  material_count: number;
+  timing: { new: number; backfill: number; other: number };
+  unmatched_file_count: number;
+  recommended_material_ids: string[];
+  materials: { material_id: string; member_urls: string[] }[];
+  target_differences: { material_id: string; china?: string; overseas?: string }[];
+}
+
+export function weeklyMaterialIntake(snapshot: WeeklySnapshot) {
+  return snapshot.metadata?.collection_material_intake_v1 as WeeklyMaterialIntake | undefined;
+}
+
 interface WeeklySnapshotDetail extends WeeklySnapshot {
   summary_markdown: string;
 }

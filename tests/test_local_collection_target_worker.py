@@ -1049,6 +1049,7 @@ def test_already_current_batch_requires_ready_proof_in_both_china_kbs(
     ready_builds: list = []
     first = _apply_payload(tmp_path, storage, "china", [item], ready_builds)
     assert first["acknowledgements"][0]["status"] == "written"
+    assert first["acknowledgements"][0]["original_written"] is True
     ready_builds.clear()
 
     checked = []
@@ -1067,6 +1068,10 @@ def test_already_current_batch_requires_ready_proof_in_both_china_kbs(
     assert retry["ready_status"] == ("succeeded" if all_kbs_confirmed else "not_required")
     assert set(retry["ready"]) == ({"ai", "all"} if all_kbs_confirmed else set())
     assert ready_builds == []
+    storage.memberships.clear()
+    rebuilt = _apply_payload(tmp_path, storage, "china", [item], ready_builds)
+    assert rebuilt["acknowledgements"][0]["status"] == "written"
+    assert rebuilt["acknowledgements"][0]["original_written"] is False
 
 
 @pytest.mark.parametrize("already_searchable", [False, True])

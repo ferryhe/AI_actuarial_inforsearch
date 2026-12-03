@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,7 @@ def _seed_site(
         for index in range(7):
             url = f"https://example.org/weekly-{index}.pdf"
             first_seen = (
-                datetime(2026, 10, 26, 12, tzinfo=timezone.utc) + timedelta(days=index)
+                datetime.fromisoformat(PERIOD_START) + timedelta(days=index, hours=12)
             ).isoformat()
             storage.insert_file(
                 url=url,
@@ -490,6 +491,144 @@ def test_weekly_catalog_added_during_retry_reports_the_frozen_acknowledged_ledge
     code, duplicate = command()
     assert code == 0 and duplicate["status"] == "unchanged"
     verify(run_ids, duplicate)
+
+
+def test_material_week_uses_frozen_china_members_and_retries_identical_projection(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setitem(globals(), "PERIOD_START", "2026-12-07T00:00:00+00:00")
+    monkeypatch.setitem(globals(), "PERIOD_END", "2026-12-14T00:00:00+00:00")
+    china = postgres_url_for_path(tmp_path / "china" / "index.db")
+    overseas = postgres_url_for_path(tmp_path / "overseas" / "index.db")
+    _seed_site(china, "china")
+    _seed_site(overseas, "overseas", snapshot_id="older-replica", explanation=False)
+
+    def original(index):
+        return (
+            f"https://example.org/weekly-{index}.pdf",
+            f"2026-12-{7 + index:02}T12:00:00+00:00",
+            str(index + 1),
+            "",
+        )
+
+    with closing(Storage(china)) as db:
+        snapshot = db.get_weekly_snapshot(snapshot_id=SNAPSHOT_ID, include_detail=True)
+        metadata = snapshot["metadata"]
+        metadata["weekly_original_dates_v1"] = {
+            url: {
+                "first_seen": stamp,
+                "snapshot_first_seen": stamp,
+                "version": {"version_id": int(version), "url": url},
+            }
+            for url, stamp, version, _ in (original(index) for index in range(7))
+        }
+        db._conn.execute(
+            "UPDATE weekly_snapshots SET metadata_json = ? WHERE id = ?",
+            (json.dumps(metadata), SNAPSHOT_ID),
+        )
+        db._conn.commit()
+
+    first = {"material_id": "42", "timing": "backfill", "first_seen_utc": original(0)[1]}
+    second = {"material_id": "43", "timing": "new", "first_seen_utc": original(2)[1]}
+    overseas_seen = "2026-12-15T12:00:00+00:00"
+    week = {
+        "rounds": [],
+        "material_events": [],
+        "original_actions": {},
+        "intakes": {"china": [first, second], "overseas": []},
+        "first_times": {
+            "china": {"42": first["first_seen_utc"], "43": second["first_seen_utc"]},
+            "overseas": {"42": overseas_seen},
+        },
+        "originals_by_target": {
+            "china": {
+                "42": [original(0), original(1)],
+                "43": [(original(2)[0], "2026-12-09T13:00:00+00:00", "3", "")],
+                "44": [
+                    original(3)
+                ],  # An older work with a current member contributes no first intake.
+            }
+        },
+    }
+    monkeypatch.setattr(relay, "_catalog_week_for_period", lambda *_: week)
+    config_path = _runtime_config(tmp_path)
+    kwargs = {
+        "config_path": config_path,
+        "period_start": PERIOD_START,
+        "period_end": PERIOD_END,
+        "action": "sync",
+        "wait_seconds": 0,
+        "invoke": _invoke_for_databases(
+            {"china": china, "overseas": overseas}, lose_overseas_ack=True
+        ),
+    }
+    with pytest.raises(RuntimeError, match="lost acknowledgement"):
+        relay.run_weekly_publication(**kwargs)
+    result = relay.run_weekly_publication(**kwargs)
+    assert result["status"] == "succeeded"
+    assert relay.run_weekly_publication(**kwargs)["status"] == "unchanged"
+    saved = []
+    for site in (china, overseas):
+        with closing(Storage(site)) as db:
+            snapshot = db.get_weekly_snapshot(snapshot_id=SNAPSHOT_ID, include_detail=True)
+            assert snapshot["file_count"] == 7
+            assert snapshot["summary_markdown"] == "# Weekly summary\nSeven current articles."
+            saved.append(snapshot["metadata"][relay._MATERIAL_WEEK])
+    assert saved[0] == saved[1]
+    assert saved[0]["material_count"] == 1 and saved[0]["timing"] == {
+        "new": 0,
+        "backfill": 1,
+        "other": 0,
+    }
+    assert saved[0]["materials"][0]["member_urls"] == [original(0)[0], original(1)[0]]
+    assert saved[0]["target_differences"][0]["overseas"] == overseas_seen
+    assert saved[0]["recommended_material_ids"] == ["42"]
+
+
+@pytest.mark.parametrize(
+    "evidence", ["missing", "missing_receipt_identity", "conflict", "duplicate", "fingerprint"]
+)
+def test_material_week_requires_one_frozen_original_identity(evidence):
+    from ai_actuarial.publication_date_site import weekly_original_fingerprint
+
+    url = "https://example.org/original.pdf"
+    stamp = "2026-12-07T12:00:00+00:00"
+    first = {"material_id": "42", "timing": "new"}
+    proof = (url, stamp, "1", "f" * 64)
+    frozen = {
+        url: {
+            "first_seen": stamp,
+            "snapshot_first_seen": stamp,
+            "version": {"version_id": 1, "url": url},
+        }
+    }
+    if evidence == "missing":
+        frozen = {}
+    if evidence == "missing_receipt_identity":
+        proof = (url, stamp, "", "")
+    if evidence == "fingerprint":
+        frozen[url]["version"] = None
+        frozen[url]["original_fingerprint"] = weekly_original_fingerprint(proof[3])
+    originals = {"42": [proof, proof]}
+    intakes = [first]
+    if evidence == "conflict":
+        originals["43"] = [proof]
+        intakes.append({**first, "material_id": "43"})
+    week = {
+        "intakes": {"china": intakes, "overseas": []},
+        "originals_by_target": {"china": originals},
+        "first_times": {"china": {}, "overseas": {}},
+        "original_actions": {},
+        "rounds": [],
+    }
+    result = relay._snapshot_material_intake(
+        week, [{"url": url, "first_seen": stamp}], [url], frozen
+    )
+    bound = evidence in {"duplicate", "fingerprint"}
+    assert result["material_count"] == int(bound)
+    assert result["unmatched_file_count"] == int(not bound)
+    assert result["status"] == ("complete" if bound else "not_recorded")
+    assert result["recommended_material_ids"] == (["42"] if bound else [])
 
 
 def test_export_accepts_existing_zh_order_and_four_guide_links(tmp_path: Path) -> None:

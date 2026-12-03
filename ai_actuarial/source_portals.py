@@ -394,8 +394,8 @@ SOURCE_PORTALS = (
         "Official Site and Annual Meeting Materials",
         "国际黑人精算师协会（IABA）",
         "International Association of Black Actuaries (IABA)",
-        "IABA 官网与可核实归属的公开年会资料。",
-        "IABA's official site and attributable public annual meeting materials.",
+        "IABA 官网与可核实归属的公开年会资料。采集记录列出发现、补件和实际入库日。",
+        "IABA's official site and attributable public annual meeting materials. Run logs show discoveries, supplements and actual intake dates.",
     ),
     SourcePortal(
         "eaa-official-site",
@@ -406,8 +406,8 @@ SOURCE_PORTALS = (
         "Education, Training and Conferences",
         "欧洲精算学院（EAA）",
         "European Actuarial Academy (EAA)",
-        "EAA 公开课程、讲稿、议程及会议材料。",
-        "Public EAA courses, presentations, programs and conference materials.",
+        "EAA 公开课程、讲稿、议程及会议材料。采集记录列出栏目变化和实际入库日。",
+        "Public EAA courses, presentations, programs and conference materials. Run logs show catalog changes and actual intake dates.",
     ),
     SourcePortal(
         "istituto-historical-site",
@@ -418,8 +418,8 @@ SOURCE_PORTALS = (
         "Historical Site (Pending Verification)",
         "意大利精算师研究所",
         "Istituto Italiano degli Attuari",
-        "历史官方入口。轮换检查页面恢复情况，资料目录仍待核实。",
-        "The historical official entry is checked on rotation for a restored materials directory.",
+        "意大利精算师研究所旧站。轮换记录保留占位页、目录恢复和未入库原因。",
+        "Historical Italian Actuarial Institute site. Rotation logs record placeholder pages, directory recovery and reasons for zero intake.",
     ),
     SourcePortal(
         "colombia-official-site",

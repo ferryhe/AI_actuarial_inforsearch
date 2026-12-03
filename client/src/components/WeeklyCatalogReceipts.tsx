@@ -1,4 +1,5 @@
-import type { WeeklySnapshot } from "@/lib/weekly-dashboard";
+import { weeklyMaterialIntake, type WeeklySnapshot } from "@/lib/weekly-dashboard";
+import { formatDateTime } from "@/lib/date-format";
 
 interface CatalogRound {
   site_id: string;
@@ -8,12 +9,17 @@ interface CatalogRound {
   run_id: string;
   status: "complete" | "pending";
   changes: number;
+  baseline?: string;
+  request_count?: number;
+  request_limit?: number;
   history_remaining?: number | null;
   changed_remaining?: number;
   retry_remaining?: number;
   collection_progress?: { changed: { finished: number }; history: { finished: number } };
   change_details?: { change: string; url: string; title?: string; parent_url?: string }[];
-  scope_details?: { scope_id: string; status: string; url: string; resume_url?: string }[];
+  baseline_discoveries?: CatalogRound["change_details"];
+  scope_details?: { scope_id: string; status: string; url: string; resume_url?: string; reason?: string; http_status?: number }[];
+  collection_stops?: { url: string; reason?: string; http_status?: number }[];
   material_ledger?: { status: "pending" | "complete" | "unknown"; event_count: number | null; followup_count: number };
 }
 
@@ -42,7 +48,9 @@ interface CatalogOriginal {
     timing?: "new" | "backfill" | "other";
     verified_publication_date?: string;
     first_seen_local_date?: string;
-    confirmed_first_seen?: { first_seen_local_date?: string };
+    version_first_seen?: string;
+    ack_received_at?: string;
+    confirmed_first_seen?: { first_seen_local_date?: string; version_first_seen?: string };
     ready_pending?: boolean;
     readback_status?: string;
   }>;
@@ -67,9 +75,11 @@ export function WeeklyCatalogReceipts({
   t: (key: string) => string;
 }) {
   const week = snapshot.metadata?.collection_catalog_week_v1 as CatalogWeek | undefined;
-  const rounds = Array.isArray(week?.rounds) ? week.rounds : [];
+  const projected = snapshot.metadata?.collection_material_intake_v1 as CatalogWeek | undefined;
+  const rounds = projected?.rounds || (Array.isArray(week?.rounds) ? week.rounds : []);
+  const differences = weeklyMaterialIntake(snapshot)?.target_differences || [];
   const originals = Array.isArray(week?.material_events) ? week.material_events : [];
-  if (!rounds.length && !originals.length) return null;
+  if (!rounds.length && !originals.length && !differences.length) return null;
 
   const materialGroups = new Map<string, CatalogOriginal[]>();
   for (const entry of originals) {
@@ -87,17 +97,27 @@ export function WeeklyCatalogReceipts({
         {t("weekly.catalog_receipts")}
       </summary>
       <div className="space-y-4 border-t border-border px-4 py-3 text-sm" data-testid="weekly-catalog-receipts">
+        {differences.length ? <div>
+          <p className="font-medium">{t("weekly.material_site_differences")}</p>
+          <ul className="text-xs [overflow-wrap:anywhere]">
+            {differences.map((row) => <li key={row.material_id}>
+              #{row.material_id} · {t("weekly.catalog_china")} {row.china || "—"} · {t("weekly.catalog_overseas")} {row.overseas || "—"}
+            </li>)}
+          </ul>
+        </div> : null}
         {rounds.length ? (
           <ul className="divide-y divide-border">
             {rounds.map((round) => (
               <li key={round.run_id} className="space-y-1.5 py-3 first:pt-0" data-testid="weekly-catalog-round">
                 <p className="font-medium">
                   {round.site_label?.[lang] || round.site_id} · {round.date_local} · {t(`weekly.catalog_${round.status === "complete" && !round.catalog_rule_version ? "legacy" : round.status}`)}
+                  {round.baseline ? ` · ${t(`weekly.catalog_baseline_${round.baseline}`)}` : null}
                 </p>
                 <p className="text-xs text-muted-foreground">
                   {t("weekly.catalog_changes").replace("{count}", String(round.changes))}
                   {" · "}
                   {t("weekly.catalog_history").replace("{count}", String(round.history_remaining ?? t("weekly.catalog_unknown")))}
+                  {round.request_count !== undefined && round.request_limit !== undefined ? ` · HTTP ${round.request_count}/${round.request_limit}` : null}
                 </p>
                 {round.collection_progress ? (
                   <p className="text-xs text-muted-foreground">
@@ -124,9 +144,18 @@ export function WeeklyCatalogReceipts({
                     <li key={scope.scope_id}>
                       {t(scope.status === "pending" ? "weekly.catalog_stop" : "weekly.catalog_scope")}
                       {" · "}{sourceLink(scope.resume_url || scope.url)}
+                      {scope.reason ? ` · ${t(`source_portals.catalog_reason_${scope.reason}`)}` : null}
+                      {scope.http_status ? ` (HTTP ${scope.http_status})` : null}
                     </li>
                   ))}
-                  {round.change_details?.map((change, index) => (
+                  {round.collection_stops?.map((stop) => (
+                    <li key={stop.url}>
+                      {t("weekly.catalog_stop")} · {sourceLink(stop.url)}
+                      {stop.reason ? ` · ${t(`source_portals.catalog_reason_${stop.reason}`)}` : null}
+                      {stop.http_status ? ` (HTTP ${stop.http_status})` : null}
+                    </li>
+                  ))}
+                  {[...(round.baseline_discoveries || []), ...(round.change_details || [])].map((change, index) => (
                     <li key={`${change.url}:${change.change}:${index}`}>
                       {t(`weekly.catalog_change_${change.change}`)}{" · "}{sourceLink(change.url, change.title)}
                       {change.parent_url ? <>{" · "}{sourceLink(change.parent_url, t("weekly.catalog_scope"))}</> : null}
@@ -170,6 +199,7 @@ export function WeeklyCatalogReceipts({
                             </li>
                           ))}
                           {Object.entries(entry.targets || {}).map(([site, target]) => {
+                            const original = target.version_first_seen ?? target.confirmed_first_seen?.version_first_seen;
                             const timing = target.material_status === "confirmed" && target.date_status === "verified"
                               && target.verified_publication_date && (target.timing === "new" || target.timing === "backfill")
                               ? target.timing : "other";
@@ -185,6 +215,10 @@ export function WeeklyCatalogReceipts({
                                   target.ready_pending === true ? t("weekly.catalog_ready_pending")
                                     : target.ready_pending === false ? t("weekly.catalog_ready") : null,
                                   target.readback_status === "retry" ? t("weekly.catalog_readback_retry") : null,
+                                  original
+                                    ? `${t("weekly.catalog_version_first_seen")} ${formatDateTime(original, lang, { year: "numeric", month: "short", day: "numeric", timeZone: "America/New_York" })}`
+                                    : target.status === "acknowledged" ? t("weekly.catalog_version_first_seen_unknown") : null,
+                                  target.ack_received_at ? `${t("source_portals.catalog_ack_time")} ${target.ack_received_at}` : null,
                                 ].filter(Boolean).join(" · ")}
                               </li>
                             );

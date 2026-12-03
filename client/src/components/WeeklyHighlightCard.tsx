@@ -9,6 +9,7 @@ import {
   localizedWeeklyFileMetadata,
   normalizePublicCategory,
   normalizePublicMetadataText,
+  weeklyMaterialIntake,
   type WeeklyDashboardView,
   type WeeklySnapshotFile,
 } from "@/lib/weekly-dashboard";
@@ -101,6 +102,7 @@ export function WeeklyHighlightCard({
   const groupByCategory = grouped && !view.publicationOnly;
   const groups = groupByCategory ? groupWeeklyFiles(renderFiles.slice(view.recommendedCount), t("weekly.uncategorized")) : [];
   const fileIndexes = new Map(renderFiles.map((file, index) => [file.url, index]));
+  const material = view.snapshot && weeklyMaterialIntake(view.snapshot);
 
   function toggleGroup(key: string) {
     setCollapsedGroups((current) => {
@@ -133,6 +135,15 @@ export function WeeklyHighlightCard({
               <span>{t("weekly.recommended_count").replace("{count}", String(view.guideRecommendationCount ?? "—"))}</span>
             </>
           ) : null}
+          {material?.status === "not_recorded" ? <span>{t("weekly.material_not_recorded")}</span> : material ? <>
+            <span data-testid="weekly-first-material-count">{t("weekly.first_material_count").replace("{count}", String(material.material_count))}</span>
+            <span>{t("weekly.material_breakdown")
+              .replace("{recent}", String(material.timing.new))
+              .replace("{history}", String(material.timing.backfill))
+              .replace("{pending}", String(material.timing.other))}</span>
+            <span>{t("weekly.recommended_material_count").replace("{count}", String(material.recommended_material_ids.length))}</span>
+            {material.unmatched_file_count ? <span>{t("weekly.material_unmatched").replace("{count}", String(material.unmatched_file_count))}</span> : null}
+          </> : null}
         </div>
         {view.explanationState === "failed" ? (
           <p className="text-xs text-muted-foreground">{t("dashboard.explanation_failed")}</p>
