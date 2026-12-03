@@ -29,6 +29,7 @@ import { useAuth } from "@/context/AuthContext";
 import { apiGet, apiPost } from "@/lib/api";
 import { categoryDisplayName } from "@/lib/category-labels";
 import { localizedCatalogMetadata } from "@/lib/bilingual-metadata";
+import { formatPublicationDate } from "@/lib/date-format";
 import {
   buildDatabaseLocation,
   buildFilesParams,
@@ -105,16 +106,6 @@ function formatDate(dateStr: string, lang: string): string {
     day: "numeric",
     year: "numeric",
   }).format(d);
-}
-
-function formatPublicationDate(value: string, lang: string): string {
-  const isoDate = value.length === 4 ? value + "-01-01" : value.length === 7 ? value + "-01" : value;
-  return new Intl.DateTimeFormat(lang === "zh" ? "zh-CN" : "en-US", {
-    year: "numeric",
-    month: value.length >= 7 ? "short" : undefined,
-    day: value.length === 10 ? "numeric" : undefined,
-    timeZone: "UTC",
-  }).format(new Date(isoDate + "T00:00:00Z"));
 }
 
 interface CachedFilesEntry {

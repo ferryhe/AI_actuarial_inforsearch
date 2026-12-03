@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
-from ai_actuarial.publication_dates import NEW_PUBLICATION_MAX_AGE_DAYS
+from ai_actuarial.publication_dates import NEW_PUBLICATION_MAX_AGE_DAYS, normalize_date
 from ai_actuarial.shared_runtime import coerce_bool, parse_int_clamped
 from ai_actuarial.storage import Storage
 
@@ -171,8 +171,8 @@ def eastern_intake_day(first_seen: str | None) -> date | None:
     return timestamp.astimezone(_EASTERN_TIME).date()
 
 
-def publication_timing(row: Mapping[str, Any], reviewed: Any = None) -> tuple[str, str | None]:
-    """Compare the verified publication date with the Eastern intake day."""
+def reviewed_catalog_publication_date(row: Mapping[str, Any], reviewed: Any = None) -> str | None:
+    """Read a reviewed publication date that agrees with the catalog record."""
     value = row.get("published_time")
     enrichment = (row.get("bilingual_metadata") or {}).get("hub_enrichment")
     facts = enrichment.get("date_facts") if isinstance(enrichment, dict) else None
@@ -185,7 +185,7 @@ def publication_timing(row: Mapping[str, Any], reviewed: Any = None) -> tuple[st
     ):
         fact, value = reviewed, reviewed.get("value")
     if not isinstance(value, str) or len(value) not in {4, 7, 10}:
-        return "other", None
+        return None
     if not (
         isinstance(fact, dict)
         and fact.get("semantic") == "publication"
@@ -194,8 +194,14 @@ def publication_timing(row: Mapping[str, Any], reviewed: Any = None) -> tuple[st
         and isinstance(fact.get("evidence"), str)
         and fact["evidence"].strip()
     ):
-        return "other", None
-    return _verified_publication_timing(row, value)
+        return None
+    return value if normalize_date(value) == value else None
+
+
+def publication_timing(row: Mapping[str, Any], reviewed: Any = None) -> tuple[str, str | None]:
+    """Compare the verified publication date with the Eastern intake day."""
+    value = reviewed_catalog_publication_date(row, reviewed)
+    return _verified_publication_timing(row, value) if value else ("other", None)
 
 
 def _verified_publication_timing(row, value):

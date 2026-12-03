@@ -11,6 +11,7 @@ from ai_actuarial.api.services.weekly_updates import (
     current_utc_iso_week_period,
     eastern_intake_day,
     publication_timing,
+    reviewed_catalog_publication_date,
     weekly_intake,
 )
 from ai_actuarial.shared_runtime import get_categories_config_path, load_yaml, parse_int_clamped
@@ -60,6 +61,7 @@ SENSITIVE_FILE_FIELDS: tuple[str, ...] = (
 FILE_LIST_FIELDS: tuple[str, ...] = PUBLIC_FILE_LIST_FIELDS + SENSITIVE_FILE_FIELDS
 
 PUBLIC_FILE_DETAIL_FIELDS: tuple[str, ...] = PUBLIC_FILE_LIST_FIELDS + (
+    "publication_date",
     "has_local_original",
     "catalog_status",
     "catalog_version",
@@ -442,15 +444,20 @@ def get_file_detail(
             from ai_actuarial.report_material_site import site_material_links
 
             file_data["has_local_original"] = has_local_original(file_data)
-            if storage._conn.table_exists("original_date_events"):
-                dates = site_file_date_projection(storage, file_data)
-                if dates:
-                    file_data["date_evidence"] = (
-                        dates
-                        if include_sensitive
-                        else {key: public_date_decision(value) for key, value in dates.items()}
-                    )
-                    file_data["published_time"] = dates["publication"].get("value")
+            dates = (
+                site_file_date_projection(storage, file_data)
+                if storage._conn.table_exists("original_date_events")
+                else None
+            )
+            if dates:
+                file_data["date_evidence"] = (
+                    dates
+                    if include_sensitive
+                    else {key: public_date_decision(value) for key, value in dates.items()}
+                )
+                file_data["publication_date"] = file_data["published_time"] = dates["publication"].get("value")
+            else:
+                file_data["publication_date"] = reviewed_catalog_publication_date(file_data)
             links = site_material_links(
                 storage, file_data, allow_material_markdown=allow_material_markdown
             )

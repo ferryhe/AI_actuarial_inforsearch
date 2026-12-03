@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -382,6 +383,15 @@ def test_fastapi_sources_file_detail_and_markdown_match_legacy_contract(
     tmp_path: Path, monkeypatch
 ) -> None:
     client, app, _seed = _build_test_client(tmp_path, monkeypatch, require_auth=False)
+    alpha_url = "https://alpha.example/doc-a.pdf"
+    storage = Storage(app.state.database)
+    try:
+        with storage.transaction():
+            storage._conn.execute(
+                "UPDATE files SET published_time = ? WHERE url = ?", ("2024-02", alpha_url)
+            )
+    finally:
+        storage.close()
 
     sources = client.get("/api/sources")
     assert sources.status_code == 200
@@ -405,16 +415,38 @@ def test_fastapi_sources_file_detail_and_markdown_match_legacy_contract(
     assert "local_path" not in detail_body["file"]
     assert "sha256" not in detail_body["file"]
     assert "markdown_content" not in detail_body["file"]
+    assert detail_body["file"]["published_time"] == "2024-02"
+    assert detail_body["file"]["publication_date"] is None
 
     storage = Storage(app.state.database)
     try:
-        alpha_id = int(storage.get_file_by_url("https://alpha.example/doc-a.pdf")["id"])
+        alpha_id = int(storage.get_file_by_url(alpha_url)["id"])
         deleted_id = int(storage.get_file_by_url("https://gamma.example/doc-c.pdf")["id"])
+        review = {
+            "hub_enrichment": {
+                "date_facts": {
+                    "publication_date": {
+                        "value": "2024-02",
+                        "precision": "month",
+                        "semantic": "publication",
+                        "evidence": "February 2024",
+                    },
+                },
+            },
+        }
+        with storage.transaction():
+            storage._conn.execute(
+                "UPDATE catalog_items SET bilingual_metadata_json = ? WHERE file_url = ?",
+                (json.dumps(review), alpha_url),
+            )
     finally:
         storage.close()
     by_id = client.get(f"/api/files/detail?file_id={alpha_id}")
     assert by_id.status_code == 200
     assert by_id.json()["file"]["url"] == "https://alpha.example/doc-a.pdf"
+    assert by_id.json()["file"]["publication_date"] == "2024-02"
+    by_url = client.get("/api/files/detail", params={"url": alpha_url})
+    assert by_url.json()["file"]["publication_date"] == "2024-02"
     invalid_id = client.get("/api/files/detail?file_id=not-a-number")
     assert invalid_id.status_code == 400
     mixed_identity = client.get(
