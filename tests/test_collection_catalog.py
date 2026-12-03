@@ -2766,7 +2766,15 @@ def test_catalog_counts_exact_target_first_seen_independently_of_hub_events():
 
 
 def _write_iaba_intake_receipt(
-    runtime, root, run_id, observed, events, acknowledgement_counts, *, target_outcomes=None
+    runtime,
+    root,
+    run_id,
+    observed,
+    events,
+    acknowledgement_counts,
+    *,
+    target_outcomes=None,
+    date_local=None,
 ):
     site_id = "iaba"
     scopes = [
@@ -2785,7 +2793,7 @@ def _write_iaba_intake_receipt(
     run = {
         "site_id": site_id,
         "run_id": run_id,
-        "date_local": observed[:10],
+        "date_local": date_local or observed[:10],
         "observed_at": observed,
         "status": "complete",
         "observation_only": False,
@@ -2842,6 +2850,143 @@ def _iaba_matched_report(flow, root, receipt, **options):
     report = flow.make_report(day, flow.read_receipts(root), runtime_output=manifest, **options)
     assert report["coverage"]["runtime_attempts_with_receipts"] == ["iaba"]
     return report
+
+
+@pytest.mark.parametrize("backlog", [False, True])
+def test_matched_daily_intake_follows_confirmed_execution_across_midnight(tmp_path, backlog):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    day, following = dt.date(2026, 12, 6), dt.date(2026, 12, 7)
+    observed = "2026-12-07T04:59:00+00:00"
+    seen = "2026-12-07T05:01:00+00:00"
+    run_id, execution_id = "a" * 64, "b" * 32
+    origin = {"run_id": run_id, "site_id": "iaba", "date_local": str(day), "observed_at": observed}
+    row = {
+        "url": "https://www.blackactuaries.org/public-meeting.pdf",
+        "version_id": "1",
+        "raw_sha256": "c" * 64,
+        "material_id": "1",
+        "origin": origin,
+        "relationship_status": "standalone",
+        "event": "intake",
+    }
+    receipt_id = runtime._target_ack_key("overseas", {**row, "content_version_id": "1"})
+    ack = {
+        "status": "acknowledged",
+        "material_status": "confirmed",
+        "receipt_id": receipt_id,
+        "first_seen": seen,
+        "original_first_seen": seen,
+        "first_seen_local_date": str(following),
+        "ack_received_at": seen,
+    }
+    scan_ack = ack
+    followups = {}
+    stage = None
+    if backlog:
+        scan_ack = {"status": "pending", "material_status": "pending"}
+        stage = {"execution_id": execution_id, "phase": "daily_backlog"}
+        ack["backlog_write"] = {
+            **stage,
+            "catalog_run_id": run_id,
+            "url": row["url"],
+            "receipt_id": receipt_id,
+            "first_seen": seen,
+            "ack_received_at": seen,
+        }
+        followups["iaba:1"] = {**row, "followup_at": seen, "targets": {"overseas": ack}}
+    receipt = _write_iaba_intake_receipt(
+        runtime,
+        tmp_path,
+        run_id,
+        observed,
+        [{**row, "targets": {"overseas": scan_ack}}],
+        {"overseas": int(not backlog)},
+        date_local=str(day),
+    )
+    manifest = flow._normalize_runtime_output(
+        {"schema_version": 1, "date_local": str(day), "runs": [receipt], "backlog": stage},
+        day,
+        tmp_path / "run.json",
+    )
+    loaded = flow.read_receipts(tmp_path)
+    matched = flow.make_report(day, loaded, runtime_output=manifest, catalog_followups=followups)
+    assert matched["coverage"]["runtime_attempts_with_receipts"] == ["iaba"]
+    [actual] = matched["material_intake"]["events"]["overseas"]
+    assert actual["first_seen_utc"] == seen
+    for language, needle in (("en", "Overseas first intake: 1"), ("zh", "海外首次收录 1")):
+        main, round_detail = flow.render_markdown(matched, language).split(run_id, 1)
+        assert needle in main
+        assert needle in round_detail
+    daily = [
+        flow.make_report(date, loaded, catalog_followups=followups) for date in (day, following)
+    ]
+    assert [len(report["material_intake"]["events"]["overseas"]) for report in daily] == [0, 1]
+
+
+@pytest.mark.parametrize("legacy_catalog", [False, True])
+def test_daily_mixed_legacy_and_complete_intake_reports_missing_coverage(tmp_path, legacy_catalog):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    day = dt.date(2026, 12, 6)
+    stamp = f"{day}T14:00:00+00:00"
+    run_id = "1" * 64
+    if legacy_catalog:
+        _write_iaba_intake_receipt(runtime, tmp_path, run_id, stamp, [], {})
+        [path] = tmp_path.rglob("*.json")
+        raw = flow.json.loads(path.read_text(encoding="utf-8"))
+        del raw["catalog_runs"][0]["catalog_rules"]
+        del raw["catalog_runs"][0]["material_events"]
+        runtime._atomic_json(path, raw)
+    else:
+        runtime._write_receipt(
+            tmp_path,
+            str(day),
+            "soa",
+            {"downloaded": runtime._receipt_stage("succeeded", count=1)},
+            [],
+            None,
+        )
+    _write_iaba_intake_receipt(runtime, tmp_path, "2" * 64, f"{day}T15:00:00+00:00", [], {})
+    report = flow.make_report(day, flow.read_receipts(tmp_path))
+    summary = report["material_intake"]
+    assert summary["status"] == "partial"
+    assert summary["target_intake_status"] == {"china": "partial", "overseas": "partial"}
+    assert flow._material_intake_text(summary, "zh") == (
+        "国内部分首次收录未记录 · 海外部分首次收录未记录"
+    )
+    assert "China first intake partly unrecorded" in flow._material_intake_text(summary, "en")
+    assert summary["targets"]["china"]["other"] == 0
+    if not legacy_catalog:
+        assert summary["sites"]["soa"]["status"] == "not_recorded"
+        assert summary["sites"]["iaba"]["status"] == "complete"
+    seen = f"{day}T16:02:00+00:00"
+    known = {
+        "event": "intake",
+        "url": "https://www.blackactuaries.org/public-meeting.pdf",
+        "version_id": "1",
+        "raw_sha256": "c" * 64,
+        "material_id": "1",
+        "relationship_status": "standalone",
+        "targets": {
+            "china": {
+                "status": "acknowledged",
+                "material_status": "confirmed",
+                "receipt_id": "china:1",
+                "first_seen": seen,
+                "first_seen_local_date": str(day),
+            }
+        },
+    }
+    _write_iaba_intake_receipt(
+        runtime, tmp_path, "3" * 64, f"{day}T16:00:00+00:00", [known], {"china": 1}
+    )
+    updated = flow.make_report(day, flow.read_receipts(tmp_path))["material_intake"]
+    assert updated["targets"]["china"]["other"] == 1
+    text = flow._material_intake_text(updated, "zh")
+    assert "国内首次收录 1" in text and "国内部分首次收录未记录" in text
 
 
 def test_target_send_timeout_and_retry_count_first_intake_in_its_actual_run(tmp_path, monkeypatch):

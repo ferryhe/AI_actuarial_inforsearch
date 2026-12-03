@@ -2296,12 +2296,7 @@ def _catalog_week(
                 backlog_firsts.get((key, rank[0]), (None, {}))[1] if intake_run_id is None else {}
             )
             intake_run_id = intake_run_id or write.get("catalog_run_id")
-            in_scope = (
-                (intake_run_id or run_id) in source_run_ids
-                if source_run_ids is not None
-                else in_period(ack.get("first_seen_local_date"), ack.get("first_seen"))
-            )
-            if key in known_revisions or not in_scope:
+            if key in known_revisions:
                 continue
             if run_ids is not None:
                 if write:
@@ -2309,6 +2304,11 @@ def _catalog_week(
                         continue
                 elif intake_run_id not in run_ids:
                     continue
+            elif source_run_ids is not None:
+                if (intake_run_id or run_id) not in source_run_ids:
+                    continue
+            elif not in_period(ack.get("first_seen_local_date"), ack.get("first_seen")):
+                continue
             received[key] = {"timing": timing, "receipt_id": ack["receipt_id"]}
             origin = event.get("origin") or {}
             first_intakes.append(
@@ -2406,25 +2406,37 @@ def _pending_catalog_targets(events):
     }
 
 
-def _material_totals(intakes, actions, rounds, pending_targets=()):
-    ledger_states = {row["material_ledger"]["status"] for row in rounds}
+def _material_totals(intakes, actions, rounds, pending_targets=(), *, missing_ledger=False):
+    ledger_states = {
+        row["material_ledger"]["status"]
+        for row in rounds
+        if not row.get("observation_only") or row["material_ledger"]["status"] != "unknown"
+    }
+    recorded = "complete" in ledger_states
+    unrecorded = missing_ledger or "unknown" in ledger_states
     if (
         pending_targets
         or "pending" in ledger_states
-        or ("complete" not in ledger_states and any(intakes.values()))
+        or (recorded and unrecorded)
+        or (not recorded and any(intakes.values()))
     ):
         status = "partial"
     else:
-        status = "complete" if intakes and "complete" in ledger_states else "not_recorded"
+        status = "complete" if intakes and recorded else "not_recorded"
     return {
         "status": status,
+        **({"has_unrecorded": True} if unrecorded else {}),
         "target_intake_status": {
             target: (
                 "pending"
                 if target in pending_targets or "pending" in ledger_states
-                else "complete" if "complete" in ledger_states else "not_recorded"
+                else (
+                    "partial"
+                    if unrecorded and (recorded or rows)
+                    else "complete" if recorded else "not_recorded"
+                )
             )
-            for target in intakes
+            for target, rows in intakes.items()
         },
         "targets": {
             target: {kind: counts.get(kind, 0) for kind in ("new", "backfill", "other")}
@@ -2454,6 +2466,13 @@ def _daily_material_intake(day, receipts, followups, actual, matched_sites, back
         backlog_execution_id=backlog_execution_id,
     )
     rounds, intakes, actions = ledger["rounds"], ledger["intakes"], ledger["original_actions"]
+    sites_without_ledger = {
+        site
+        for site, receipt in actual.items()
+        if (matched_sites is None or site in matched_sites)
+        and "monitor" not in receipt["stages"]
+        and not receipt.get("catalog_runs")
+    }
     if run_ids is None:
         pending_by_site = {
             site: _pending_catalog_targets(
@@ -2468,7 +2487,13 @@ def _daily_material_intake(day, receipts, followups, actual, matched_sites, back
             if (runs := actual[site].get("catalog_runs"))
         }
     return {
-        **_material_totals(intakes, actions, rounds, set().union(*pending_by_site.values())),
+        **_material_totals(
+            intakes,
+            actions,
+            rounds,
+            set().union(*pending_by_site.values()),
+            missing_ledger=bool(sites_without_ledger),
+        ),
         "period": "current_run" if run_ids is not None else "eastern_day",
         "events": intakes,
         "originals": actions,
@@ -2487,6 +2512,7 @@ def _daily_material_intake(day, receipts, followups, actual, matched_sites, back
                 },
                 [row for row in rounds if row["site_id"] == site],
                 pending_by_site.get(site, ()),
+                missing_ledger=site in sites_without_ledger,
             )
             for site in SITES
         },
@@ -2709,8 +2735,12 @@ def _material_intake_text(summary, language):
         total = sum(counts.values())
         target_status = summary["target_intake_status"][target]
         pending = _text(language, f"{zh}首次收录待确认", f"{en} first intake pending confirmation")
+        partial = _text(language, f"{zh}部分首次收录未记录", f"{en} first intake partly unrecorded")
         if target_status == "pending" and not total:
             parts.append(pending)
+            continue
+        if target_status == "partial" and not total:
+            parts.append(partial)
             continue
         if target_status == "not_recorded" and not total:
             parts.append(_text(language, f"{zh}首次收录未记录", f"{en} first intake not recorded"))
@@ -2724,6 +2754,8 @@ def _material_intake_text(summary, language):
         )
         if target_status == "pending":
             parts.append(pending)
+        elif target_status == "partial":
+            parts.append(partial)
     actions = summary["original_actions"]
     for key, zh, en in (
         ("supplement_page", "补介绍页", "Introduction pages added"),
@@ -2734,7 +2766,9 @@ def _material_intake_text(summary, language):
     ):
         if actions.get(key):
             parts.append(_text(language, f"{zh} {actions[key]} 份", f"{en}: {actions[key]}"))
-    if summary["status"] == "partial":
+    if summary.get("has_unrecorded") and "pending" in summary["target_intake_status"].values():
+        parts.append(_text(language, "部分回执未记录", "Some receipt evidence is unrecorded"))
+    elif summary["status"] == "partial" and not summary.get("has_unrecorded"):
         parts.append(_text(language, "部分回执待核", "Some receipt evidence pending"))
     return " · ".join(parts)
 
@@ -4110,6 +4144,11 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
         run for receipt in report["receipts"] for run in receipt.get("catalog_runs", [])
     ]
     catalog_week = report["catalog_week"]
+    matched_catalog_runs = (
+        {row["run_id"] for row in material_intake.get("rounds", [])}
+        if material_intake.get("period") == "current_run"
+        else set()
+    )
     if catalog_rounds:
         lines.extend(
             ["", _text(language, "## 栏目变化和历史停点", "## Catalog changes and history")]
@@ -4158,17 +4197,21 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                 )
             )
             run_id = run["run_id"]
-            run_totals = _material_totals(
-                {
-                    key: [row for row in rows if row.get("intake_run_id") == run_id]
-                    for key, rows in catalog_week.get("intakes", {}).items()
-                },
-                {
-                    key: [row for row in rows if row["run_id"] == run_id]
-                    for key, rows in catalog_week.get("original_actions", {}).items()
-                },
-                [row for row in catalog_week["rounds"] if row["run_id"] == run_id],
-                catalog_week["pending_targets_by_run"].get(run_id, ()),
+            run_totals = (
+                material_intake["sites"].get(run["site_id"])
+                if run_id in matched_catalog_runs
+                else _material_totals(
+                    {
+                        key: [row for row in rows if row.get("intake_run_id") == run_id]
+                        for key, rows in catalog_week.get("intakes", {}).items()
+                    },
+                    {
+                        key: [row for row in rows if row["run_id"] == run_id]
+                        for key, rows in catalog_week.get("original_actions", {}).items()
+                    },
+                    [row for row in catalog_week["rounds"] if row["run_id"] == run_id],
+                    catalog_week["pending_targets_by_run"].get(run_id, ()),
+                )
             )
             lines.append(f"  - {_material_intake_text(run_totals, language)}")
             if progress := run.get("collection_progress"):

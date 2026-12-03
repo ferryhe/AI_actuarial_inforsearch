@@ -493,8 +493,9 @@ def test_weekly_catalog_added_during_retry_reports_the_frozen_acknowledged_ledge
     verify(run_ids, duplicate)
 
 
+@pytest.mark.parametrize("legacy_material_projection", [False, True])
 def test_material_week_uses_frozen_china_members_and_retries_identical_projection(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, legacy_material_projection
 ):
     monkeypatch.setitem(globals(), "PERIOD_START", "2026-12-07T00:00:00+00:00")
     monkeypatch.setitem(globals(), "PERIOD_END", "2026-12-14T00:00:00+00:00")
@@ -583,6 +584,51 @@ def test_material_week_uses_frozen_china_members_and_retries_identical_projectio
     assert saved[0]["materials"][0]["member_urls"] == [original(0)[0], original(1)[0]]
     assert saved[0]["target_differences"][0]["overseas"] == overseas_seen
     assert saved[0]["recommended_material_ids"] == ["42"]
+
+    if legacy_material_projection:
+        for site in (china, overseas):
+            with closing(Storage(site)) as db:
+                snapshot = db.get_weekly_snapshot(snapshot_id=SNAPSHOT_ID, include_detail=True)
+                metadata = snapshot["metadata"]
+                del metadata[relay._MATERIAL_WEEK]["member_material_ids"]
+                db._conn.execute(
+                    "UPDATE weekly_snapshots SET metadata_json = ? WHERE id = ?",
+                    (json.dumps(metadata), SNAPSHOT_ID),
+                )
+                db._conn.commit()
+        saved[0].pop("member_material_ids")
+        assert relay.run_weekly_publication(**kwargs)["status"] == "unchanged"
+    else:
+        week["originals_by_target"]["china"].pop("44")
+
+    recommended = [original(index)[0] for index in (0, 1, 3)]
+    zh, en = _guide(recommended)
+    with closing(Storage(china)) as db:
+        guide = db.get_weekly_explanation(snapshot_id=SNAPSHOT_ID)
+        generated_at = (
+            datetime.fromisoformat(guide["generated_at"]) + timedelta(seconds=1)
+        ).isoformat()
+        db._conn.execute(
+            "UPDATE weekly_explanations SET explanation_zh = ?, explanation_en = ?, "
+            "generated_at = ? WHERE snapshot_id = ?",
+            (zh, en, generated_at, SNAPSHOT_ID),
+        )
+        db._conn.commit()
+
+    revised = relay.run_weekly_publication(**kwargs)
+    assert revised["status"] == "succeeded"
+    assert revised["bundle_sha256"] != result["bundle_sha256"]
+    for site in (china, overseas):
+        with closing(Storage(site)) as db:
+            snapshot = db.get_weekly_snapshot(snapshot_id=SNAPSHOT_ID, include_detail=True)
+            assert snapshot["file_count"] == 7
+            intake = snapshot["metadata"][relay._MATERIAL_WEEK]
+            assert intake == {**saved[0], "recommended_material_ids": ["42", "44"]}
+    repeated = relay.run_weekly_publication(**kwargs)
+    assert (repeated["status"], repeated["bundle_sha256"]) == (
+        "unchanged",
+        revised["bundle_sha256"],
+    )
 
 
 @pytest.mark.parametrize(

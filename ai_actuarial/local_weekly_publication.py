@@ -261,7 +261,7 @@ def _snapshot_catalog_week(week: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _snapshot_material_intake(week, members, recommendations, frozen_dates):
+def _frozen_member_material_ids(week, members, frozen_dates):
     from ai_actuarial.publication_date_site import _frozen_weekly_matches
     from ai_actuarial.storage import Storage
 
@@ -285,13 +285,30 @@ def _snapshot_material_intake(week, members, recommendations, frozen_dates):
                 )
             ):
                 candidates_by_url.setdefault(url, set()).add(material)
+    return {
+        url: next(iter(candidates))
+        for url, candidates in sorted(candidates_by_url.items())
+        if len(candidates) == 1
+    }
+
+
+def _recommended_material_ids(member_material_ids, recommendations):
+    recommended = {
+        material for url, material in member_material_ids.items() if url in recommendations
+    }
+    return [
+        material
+        for material in dict.fromkeys(member_material_ids.values())
+        if material in recommended
+    ]
+
+
+def _snapshot_material_intake(week, members, recommendations, frozen_dates):
+    member_material_ids = _frozen_member_material_ids(week, members, frozen_dates)
     members_by_material = {}
-    unbound = set(member_by_url)
-    for url, candidates in sorted(candidates_by_url.items()):
-        if len(candidates) == 1:
-            material = next(iter(candidates))
-            members_by_material.setdefault(material, []).append(url)
-            unbound.remove(url)
+    for url, material in member_material_ids.items():
+        members_by_material.setdefault(material, []).append(url)
+    unbound = len(members) - len(member_material_ids)
     matched = {
         row["material_id"]: {**row, "member_urls": members_by_material[row["material_id"]]}
         for row in week["intakes"]["china"]
@@ -308,16 +325,13 @@ def _snapshot_material_intake(week, members, recommendations, frozen_dates):
         "timing": timings,
         "status": (
             "not_recorded"
-            if unbound and len(unbound) == len(members)
+            if unbound and unbound == len(members)
             else "partial" if unbound else "complete"
         ),
-        "unmatched_file_count": len(unbound),
+        "unmatched_file_count": unbound,
+        "member_material_ids": member_material_ids,
         "materials": list(matched.values()),
-        "recommended_material_ids": [
-            key
-            for key, urls in members_by_material.items()
-            if any(url in recommendations for url in urls)
-        ],
+        "recommended_material_ids": _recommended_material_ids(member_material_ids, recommendations),
         "target_differences": [
             {"material_id": material, "china": china, "overseas": overseas}
             for material in sorted(
@@ -507,10 +521,10 @@ def run_weekly_publication(
             )
         bundle, digest = exported["bundle"], exported["bundle_sha256"]
         original_metadata = bundle["snapshot"]["metadata"]
+        metadata = dict(original_metadata)
         week_start = _parse_period(*period)[0].date()
         if week_start != _FROZEN_LEGACY_WEEK and _MATERIAL_WEEK not in original_metadata:
             week = _catalog_week_for_period(config, period)
-            metadata = dict(original_metadata)
             if week["rounds"] or week["material_events"]:
                 metadata[_CATALOG_WEEK] = _snapshot_catalog_week(week)
             if week_start >= _MATERIAL_WEEK_START:
@@ -521,6 +535,27 @@ def run_weekly_publication(
                     summary["recommendation_urls"],
                     original_metadata.get("weekly_original_dates_v1") or {},
                 )
+        elif week_start >= _MATERIAL_WEEK_START and isinstance(
+            intake := original_metadata.get(_MATERIAL_WEEK), dict
+        ):
+            summary = target_worker.validate_weekly_publication_bundle(bundle)
+            bindings = intake.get("member_material_ids")
+            if bindings is None:
+                bindings = _frozen_member_material_ids(
+                    _catalog_week_for_period(config, period),
+                    bundle["members"],
+                    original_metadata.get("weekly_original_dates_v1") or {},
+                )
+                for material in intake.get("materials", []):
+                    for url in material["member_urls"]:
+                        bindings[url] = material["material_id"]
+            recommendation_ids = _recommended_material_ids(bindings, summary["recommendation_urls"])
+            if recommendation_ids != intake.get("recommended_material_ids"):
+                metadata[_MATERIAL_WEEK] = {
+                    **intake,
+                    "recommended_material_ids": recommendation_ids,
+                }
+        if metadata != original_metadata:
             bundle = {**bundle, "snapshot": {**bundle["snapshot"], "metadata": metadata}}
             digest = target_worker.weekly_publication_bundle_sha256(bundle)
         catalog_revision = bundle["snapshot"]["metadata"].get(_CATALOG_WEEK)
