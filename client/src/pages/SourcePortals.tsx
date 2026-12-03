@@ -59,7 +59,7 @@ interface PortalCatalogRun {
   originals: {
     url: string; event: string; lane?: string; relation_role?: string; material_id?: string; version_id?: string;
     observed_on?: string; observation_run_id?: string;
-    targets: Record<string, { first_seen_local_date?: string; version_first_seen?: string; ack_received_at?: string; status: string; material_status: string; timing?: string; confirmed_first_seen?: { first_seen_local_date?: string; version_first_seen?: string }; backlog_write?: { phase: "daily_backlog" | "backlog"; execution_id: string } }>;
+    targets: Record<string, { first_seen_local_date?: string; version_first_seen?: string; ack_received_at?: string; status: string; material_status: string; timing?: string; confirmed_first_seen?: { first_seen_local_date?: string; version_first_seen?: string }; backlog_write?: { phase: "daily_backlog" | "backlog"; execution_id: string }; intake_run_pending?: boolean }>;
   }[];
   targets: Record<string, { material_id: string; timing: "new" | "backfill" | "other" }[]>;
   target_intake_status?: Record<string, "complete" | "pending" | "not_recorded">;
@@ -236,7 +236,8 @@ function PortalCatalogDetails({ run }: { run: PortalCatalogRun }) {
           const status = run.target_intake_status?.[target];
           const unrecorded = status === "not_recorded"
             || (!status && (run.reason === "unrecorded" || run.reason === "readback"));
-          const pending = t("source_portals.catalog_reason_readback");
+          const attributionPending = run.originals.some((item) => item.targets[target]?.intake_run_pending);
+          const pending = t(attributionPending ? "source_portals.catalog_reason_attribution" : "source_portals.catalog_reason_readback");
           const counts = `${t("weekly.first_material_count").replace("{count}", String(rows.length))} · ${t("weekly.material_breakdown")
             .replace("{recent}", String(rows.filter((row) => row.timing === "new").length))
             .replace("{history}", String(rows.filter((row) => row.timing === "backfill").length))
@@ -274,6 +275,7 @@ function PortalCatalogDetails({ run }: { run: PortalCatalogRun }) {
                   {original ? ` · ${t("weekly.catalog_version_first_seen")} ${formatDateTime(original, lang, { year: "numeric", month: "short", day: "numeric", timeZone: "America/New_York" })}`
                     : ack.status === "acknowledged" ? ` · ${t("weekly.catalog_version_first_seen_unknown")}` : null}
                   {ack.ack_received_at ? ` · ${t("source_portals.catalog_ack_time")} ${ack.ack_received_at}` : null}
+                  {ack.intake_run_pending ? ` · ${t("source_portals.catalog_reason_attribution")}` : null}
                   {ack.backlog_write ? <> · {t(`source_portals.catalog_${ack.backlog_write.phase}`)} <code>{ack.backlog_write.execution_id}</code></> : null}
                 </p>;
               })}

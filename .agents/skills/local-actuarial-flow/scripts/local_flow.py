@@ -2161,6 +2161,7 @@ def _catalog_week(
     }
     target_intake = {}
     intakes = {}
+    unassigned_intakes = {"china": [], "overseas": []}
     originals_by_target = {}
     first_times = {}
     previous_by_url = {}
@@ -2305,7 +2306,15 @@ def _catalog_week(
                 elif intake_run_id not in run_ids:
                     continue
             elif source_run_ids is not None:
-                if (intake_run_id or run_id) not in source_run_ids:
+                if intake_run_id not in source_run_ids:
+                    if intake_run_id is None and not write and run_id in source_run_ids:
+                        unassigned_intakes[target].append(
+                            {
+                                "url": event["url"],
+                                "version_id": event.get("version_id"),
+                                "run_id": run_id,
+                            }
+                        )
                     continue
             elif not in_period(ack.get("first_seen_local_date"), ack.get("first_seen")):
                 continue
@@ -2380,6 +2389,7 @@ def _catalog_week(
         ),
         "targets": target_intake,
         "intakes": intakes,
+        **({"unassigned_intakes": unassigned_intakes} if source_run_ids is not None else {}),
         "pending_targets_by_run": pending_targets_by_run,
         "original_actions": _catalog_original_actions(current_originals.values()),
         "first_times": first_times,
@@ -2447,7 +2457,9 @@ def _material_totals(intakes, actions, rounds, pending_targets=(), *, missing_le
     }
 
 
-def _daily_material_intake(day, receipts, followups, actual, matched_sites, backlog_execution_id):
+def _daily_material_intake(
+    day, receipts, followups, actual, matched_sites, backlog_execution_id, missing_runtime_sites=()
+):
     run_ids = (
         None
         if matched_sites is None
@@ -2466,7 +2478,7 @@ def _daily_material_intake(day, receipts, followups, actual, matched_sites, back
         backlog_execution_id=backlog_execution_id,
     )
     rounds, intakes, actions = ledger["rounds"], ledger["intakes"], ledger["original_actions"]
-    sites_without_ledger = {
+    sites_without_ledger = set(missing_runtime_sites) | {
         site
         for site, receipt in actual.items()
         if (matched_sites is None or site in matched_sites)
@@ -2629,6 +2641,7 @@ def make_report(
             actual,
             matched_runtime_sites if runtime_output is not None else None,
             (runtime_output or {}).get("backlog_execution_id"),
+            missing_runtime_sites=missing_runtime_receipts,
         ),
         "monitoring_only": {
             "planned_sites": [

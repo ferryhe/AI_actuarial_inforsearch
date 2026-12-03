@@ -2852,6 +2852,242 @@ def _iaba_matched_report(flow, root, receipt, **options):
     return report
 
 
+@pytest.mark.parametrize("known", [False, True])
+def test_same_run_missing_receipt_marks_report_totals_incomplete(tmp_path, known):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    day = dt.date(2026, 12, 6)
+    stamp = f"{day}T11:02:00+00:00"
+    event = {
+        "event": "intake",
+        "url": "https://www.blackactuaries.org/public-meeting.pdf",
+        "version_id": "1",
+        "raw_sha256": "c" * 64,
+        "material_id": "1",
+        "relationship_status": "standalone",
+        "targets": {
+            "china": {
+                "status": "acknowledged",
+                "material_status": "confirmed",
+                "receipt_id": "china:1",
+                "first_seen": stamp,
+                "first_seen_local_date": str(day),
+            }
+        },
+    }
+    rc = _write_iaba_intake_receipt(
+        runtime,
+        tmp_path,
+        "a" * 64,
+        f"{day}T11:00:00+00:00",
+        [event] if known else [],
+        {"china": int(known)},
+    )
+    manifest = flow._normalize_runtime_output(
+        {
+            "schema_version": 1,
+            "date_local": str(day),
+            "runs": [
+                rc,
+                {"site_id": "eaa", "error": "RuntimeError: before writing receipt"},
+            ],
+        },
+        day,
+        tmp_path / "run-daily.json",
+    )
+    loaded = flow.read_receipts(tmp_path)
+    report = flow.make_report(day, loaded, runtime_output=manifest)
+    assert report["coverage"]["runtime_attempts_without_receipts"] == ["eaa"]
+    summary = report["material_intake"]
+    assert summary["status"] == "partial"
+    assert summary["target_intake_status"] == {"china": "partial", "overseas": "partial"}
+    assert summary["sites"]["iaba"]["status"] == "complete"
+    assert summary["sites"]["eaa"]["status"] == "not_recorded"
+    assert summary["targets"]["china"]["other"] == int(known)
+    original = flow.make_report(day, loaded)
+    assert report["stages"] == original["stages"]
+    assert report["telemetry"]["targets"] == original["telemetry"]["targets"]
+    headline_en = next(
+        line
+        for line in flow.render_markdown(report, "en").splitlines()
+        if "China first intake" in line
+    )
+    headline_zh = next(
+        line
+        for line in flow.render_markdown(report, "zh").splitlines()
+        if "国内" in line and "部分首次收录未记录" in line
+    )
+    assert "Overseas first intake partly unrecorded" in headline_en
+    assert "国内部分首次收录未记录" in headline_zh
+    assert ("China first intake: 1" in headline_en) == known
+    assert "Overseas first intake: 0" not in headline_en
+
+
+@pytest.mark.parametrize("known_run", [False, True])
+def test_source_card_counts_only_firsts_with_exact_run_evidence_on_both_sites(
+    tmp_path, monkeypatch, known_run
+):
+    import hashlib
+    from contextlib import closing
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import local_collection_target_worker as worker
+    from ai_actuarial.api.services.read import list_source_portals
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _write_original
+
+    flow = runtime._load_flow_module()
+    day, next_day = dt.date(2026, 12, 6), dt.date(2026, 12, 7)
+    observed, executed = f"{day}T19:00:00+00:00", f"{next_day}T14:00:00+00:00"
+    seen, received = f"{next_day}T15:00:00+00:00", f"{next_day}T15:30:00+00:00"
+    run_a, run_b = "a" * 64, "b" * 64
+    url = "https://www.blackactuaries.org/public-meeting.pdf"
+    raw, markdown = b"%PDF-1.4\npublic fixture\n", "AI research"
+    sha = hashlib.sha256(raw).hexdigest()
+    row = {
+        "event": "intake",
+        "url": url,
+        "version_id": "1",
+        "raw_sha256": sha,
+        "material_id": "1",
+        "relationship_status": "standalone",
+        "standalone": True,
+        "members": ["1"],
+        "markdown_sha256": hashlib.sha256(markdown.encode()).hexdigest(),
+        "origin": {
+            "run_id": run_a,
+            "site_id": "iaba",
+            "date_local": str(day),
+            "observed_at": observed,
+        },
+    }
+    root = tmp_path / "receipts"
+    receipt_a = _write_iaba_intake_receipt(
+        runtime,
+        root,
+        run_a,
+        observed,
+        [{**row, "targets": {"overseas": {"status": "pending", "material_status": "pending"}}}],
+        {},
+    )
+    dbs = {
+        target: postgres_url_for_path(tmp_path / target / "site")
+        for target in ("china", "overseas")
+    }
+
+    def storage(target):
+        return Storage(dbs[target], data_root=tmp_path / target)
+
+    identity = {"content_version_id": 1, "raw_sha256": sha}
+    with closing(storage("overseas")) as store:
+        _write_original(store, url, raw, identity, seen, markdown=markdown)
+
+    def invoke(_config, target, payload):
+        def factory():
+            return storage(target)
+
+        if payload["operation"] == "sync_source_portals":
+            return worker.apply_source_portals(payload, storage_factory=factory)
+        return worker.read_catalog_material_receipts(payload, storage_factory=factory)
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            stamp = cls.fromisoformat(received)
+            return stamp.astimezone(tz) if tz else stamp.replace(tzinfo=None)
+
+    monkeypatch.setattr(runtime, "_invoke_target_worker", invoke)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "state.json")
+    monkeypatch.setattr(runtime.dt, "datetime", Clock)
+    state = {
+        "target_acks": {
+            runtime._target_ack_key("overseas", identity): {
+                "status": "acknowledged",
+                "ack": {"first_seen": seen},
+                "ready_pending": False,
+                "ack_received_at": received,
+            }
+        }
+    }
+    confirmed = {**row, "targets": {}, "followup_at": received}
+    runtime._catalog_target_evidence(
+        [confirmed], state, {"targets": {"overseas": {"host": "overseas"}}}
+    )
+    assert confirmed["targets"]["overseas"]["first_seen"] == seen
+    assert confirmed["targets"]["china"]["status"] == "unconfigured"
+    followups = {"iaba:1": confirmed}
+    runs = list(receipt_a["catalog_runs"])
+    if known_run:
+        receipt_b = _write_iaba_intake_receipt(
+            runtime,
+            root,
+            run_b,
+            executed,
+            [{**confirmed, "event": "reused", "origin_event": "intake"}],
+            {"overseas": 1},
+        )
+        runs.extend(receipt_b["catalog_runs"])
+    raw_receipts = {path: path.read_bytes() for path in root.glob("*.json")}
+    runtime._atomic_json(
+        root / flow.CATALOG_FOLLOWUPS_FILE, {"schema_version": 1, "events": followups}
+    )
+    runtime._queue_source_catalog_runs(state, root, runs)
+    config = {"targets": {name: {"host": name} for name in dbs}}
+    sync = runtime._sync_source_portals(state, config, None)
+    assert sync["status"] == "succeeded", sync
+    for db_url in dbs.values():
+        card = next(
+            portal
+            for portal in list_source_portals(db_path=db_url)["portals"]
+            if portal["portal_key"] == "iaba-official-site"
+        )
+        projected = {run["run_id"]: run for run in card["catalog_runs"]}
+        original = projected[run_a]
+        assert original["date_local"] == str(day)
+        assert original["targets"]["overseas"] == []
+        [original_file] = original["originals"]
+        assert original_file["url"] == url
+        evidence = original_file["targets"]["overseas"]
+        assert (
+            evidence["first_seen"],
+            evidence["first_seen_local_date"],
+            evidence["ack_received_at"],
+        ) == (
+            seen,
+            str(next_day),
+            received,
+        )
+        if known_run:
+            [actual] = projected[run_b]["targets"]["overseas"]
+            assert actual["first_seen_utc"] == seen
+            assert original["target_intake_status"]["overseas"] == "complete"
+            assert "intake_run_pending" not in evidence
+        else:
+            assert original["target_intake_status"]["overseas"] == "pending"
+            assert evidence["intake_run_pending"] is True
+    assert all(path.read_bytes() == value for path, value in raw_receipts.items())
+
+    loaded = flow.read_receipts(root)
+    daily = [
+        flow.make_report(date, loaded, catalog_followups=followups) for date in (day, next_day)
+    ]
+    assert not daily[0]["material_intake"]["events"]["overseas"]
+    [actual] = daily[1]["material_intake"]["events"]["overseas"]
+    assert actual["intake_run_id"] == (run_b if known_run else None)
+    boundary = dt.datetime.fromisoformat("2026-12-07T00:00:00+00:00")
+    week = dt.timedelta(days=7)
+    before = flow._catalog_week(
+        day, loaded, followups=followups, utc_period=(boundary - week, boundary)
+    )
+    after = flow._catalog_week(
+        next_day, loaded, followups=followups, utc_period=(boundary, boundary + week)
+    )
+    assert before["intakes"]["overseas"] == []
+    assert after["intakes"]["overseas"] == [actual]
+
+
 @pytest.mark.parametrize("backlog", [False, True])
 def test_matched_daily_intake_follows_confirmed_execution_across_midnight(tmp_path, backlog):
     from ai_actuarial import local_collection_runtime as runtime
@@ -3412,8 +3648,11 @@ def test_default_daily_backlog_records_its_exact_write_on_both_sites(tmp_path, m
     runtime._sync_source_portals(state, config, None)
     final = report(result)["material_intake"]
     assert len(final["events"]["overseas"]) == int(expect_matched)
-    assert final["target_intake_status"]["overseas"] == (
+    assert final["sites"]["iaba"]["target_intake_status"]["overseas"] == (
         "complete" if expect_matched else "pending"
+    )
+    assert final["target_intake_status"]["overseas"] == (
+        "partial" if expect_matched else "pending"
     )
     assert all(path.read_bytes() == body for path, body in saved.items())
     assert archive.read_bytes() == archived_bytes
@@ -3467,10 +3706,19 @@ def test_default_daily_backlog_records_its_exact_write_on_both_sites(tmp_path, m
             if row["portal_key"] == "iaba-official-site"
         )
         [projected] = card["catalog_runs"]
-        [first_intake] = projected["targets"]["overseas"]
-        assert first_intake["first_seen_utc"] == seen["overseas"]
+        if expect_matched:
+            [first_intake] = projected["targets"]["overseas"]
+            assert first_intake["first_seen_utc"] == seen["overseas"]
+        else:
+            assert projected["targets"]["overseas"] == []
         [original] = projected["originals"]
-        public_write = original["targets"]["overseas"].get("backlog_write")
+        evidence = original["targets"]["overseas"]
+        assert evidence["first_seen"] == seen["overseas"]
+        assert evidence.get("intake_run_pending", False) is (write is None)
+        assert projected["target_intake_status"]["overseas"] == (
+            "pending" if write is None else "complete"
+        )
+        public_write = evidence.get("backlog_write")
         assert public_write == (
             {field: write[field] for field in ("execution_id", "phase")} if write else None
         )
@@ -3939,8 +4187,10 @@ def test_readback_recovery_reprojects_the_exact_ack_run_on_both_sites(tmp_path, 
     fallback = flow._catalog_week(
         local_day, receipts, followups={key: mismatched}, source_run_ids={run_a}
     )
-    [original_intake] = fallback["intakes"]["overseas"]
-    assert (original_intake["run_id"], original_intake["intake_run_id"]) == (run_a, None)
+    assert fallback["intakes"]["overseas"] == []
+    assert fallback["unassigned_intakes"]["overseas"] == [
+        {"url": url, "version_id": "1", "run_id": run_a}
+    ]
 
 
 def test_acknowledged_file_with_target_readback_timeout_keeps_intake_pending(tmp_path, monkeypatch):

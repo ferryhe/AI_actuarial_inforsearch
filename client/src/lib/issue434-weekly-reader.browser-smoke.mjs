@@ -70,7 +70,12 @@ try {
         catalog_runs: [{ run_id: "iaba-failed-download", site_id: "iaba", date_local: "2026-10-21",
           baseline: "partial", reason: "check_failed", history_remaining: 1, history_cursor: null,
           request_count: 2, request_limit: 30, discoveries: [],
-          originals: [{ ...supplement, observed_on: "2026-10-17", observation_run_id: "iaba-first-observation" }],
+          originals: [
+            { ...supplement, observed_on: "2026-10-17", observation_run_id: "iaba-first-observation" },
+            { event: "intake", url: "https://www.blackactuaries.org/unassigned-report.pdf",
+              targets: { overseas: { status: "acknowledged", material_status: "confirmed",
+                first_seen_local_date: "2026-10-23", intake_run_pending: true } } },
+          ],
           targets: { china: [{ material_id: "42", timing: "other" }], overseas: [] },
           target_intake_status: { china: "complete", overseas: "pending" },
           stops: [failedDownload, ...stoppedPages.map((scope) => ({
@@ -188,7 +193,8 @@ try {
       assert.ok(sourceDates.includes(lang === "zh" ? "日采集内积压补写" : "Daily run backlog write"));
       assert.ok(sourceDates.includes("d".repeat(32)));
       assert.ok(sourceDates.includes(lang === "zh" ? "国内 · 对应首次收录资料 1 篇" : "China · First material intake: 1"));
-      assert.ok(sourceDates.includes(lang === "zh" ? "海外 · 入库确认待核" : "Overseas · Intake confirmation pending"));
+      assert.ok(sourceDates.includes(lang === "zh" ? "海外 · 入库轮次归属待核" : "Overseas · Intake run attribution pending"));
+      assert.ok(sourceDates.includes(lang === "zh" ? "资料本站首见 2026年10月23日" : "Material first seen Oct 23, 2026"));
       assert.ok(!sourceDates.includes(lang === "zh" ? "海外 · 对应首次收录资料 0 篇" : "Overseas · First material intake: 0"));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
       results.push({ width, lang, path: "/source-portals/iaba-official-site", mode, modelCalls: 0, pass: true });

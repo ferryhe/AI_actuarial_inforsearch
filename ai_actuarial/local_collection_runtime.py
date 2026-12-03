@@ -8256,11 +8256,19 @@ def _queue_source_catalog_runs(state, directory, runs):
 
                 originals = [row for row in events.values() if attributed(row)]
                 pending_targets = flow._pending_catalog_targets(originals)
+                unassigned = {
+                    (row["url"], row["version_id"], target)
+                    for target, rows in ledger["unassigned_intakes"].items()
+                    for row in rows
+                    if row["run_id"] == run_id
+                    and attributed(originals_by_version.get((row["url"], row["version_id"]), row))
+                }
+                pending_assignments = {target for _, _, target in unassigned}
                 targets = {
                     target: [
                         row
                         for row in rows
-                        if (row["intake_run_id"] or row["run_id"]) == run_id
+                        if row["intake_run_id"] == run_id
                         and attributed(
                             originals_by_version.get((row["url"], row.get("version_id")), row)
                         )
@@ -8294,7 +8302,7 @@ def _queue_source_catalog_runs(state, directory, runs):
                     reason = "unrecorded"
                 elif any(stop["reason"] == "download_failed" for stop in collection_stops.values()):
                     reason = "download_failed"
-                elif pending_targets:
+                elif pending_targets or pending_assignments:
                     reason = "readback"
                 elif not any(targets.values()):
                     reason = "budget" if collection_stops and budget_reached else "empty"
@@ -8317,7 +8325,9 @@ def _queue_source_catalog_runs(state, directory, runs):
                     "target_intake_status": {
                         target: (
                             "pending"
-                            if target in pending_targets or run.get("material_events_error")
+                            if target in pending_targets
+                            or target in pending_assignments
+                            or run.get("material_events_error")
                             else "complete" if "material_events" in run else "not_recorded"
                         )
                         for target in targets
@@ -8373,6 +8383,11 @@ def _queue_source_catalog_runs(state, directory, runs):
                                 | (
                                     {"readback_status": "retry"}
                                     if ack.get("readback_status") == "retry"
+                                    else {}
+                                )
+                                | (
+                                    {"intake_run_pending": True}
+                                    if (row["url"], row.get("version_id"), target) in unassigned
                                     else {}
                                 )
                                 | (
