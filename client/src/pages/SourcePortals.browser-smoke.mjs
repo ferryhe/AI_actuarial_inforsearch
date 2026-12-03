@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
 
 const browser = await chromium.launch({
@@ -49,17 +50,40 @@ portals[0].intake_updates = [{
     published_on: "2026-10-31",
   }],
 }];
+portals[1].portal_key = "soa-research-topics";
+const original = "https://www.soa.org/globalassets/assets/files/resources/research-report/2025/2025-10-provider-use-ai-healthcare.pdf";
+const sharedRun = {
+  run_id: "a".repeat(64), site_id: "soa", date_local: "2026-12-02",
+  history_remaining: 1, history_cursor: original,
+  request_count: 1, request_limit: 30,
+  progress: { changed: { finished: 0 }, history: { finished: 1 } },
+  discoveries: [], originals: [], stops: [], targets: { china: [], overseas: [] },
+};
+portals[0].catalog_runs = [{ ...sharedRun, baseline: "first" }];
+portals[1].catalog_runs = [{
+  ...sharedRun, baseline: "not_recorded",
+  originals: [{ url: original, event: "intake", targets: {} }],
+}];
+const otherCursor = "https://actuaries.org/paper/example/";
+portals[2].catalog_runs = [{ ...sharedRun, site_id: "iaa", baseline: "first", history_cursor: otherCursor }];
+const fixture = process.env.SOA_ROTATION_REPLAY;
+const replays = fixture ? JSON.parse(await readFile(fixture, "utf8")) : [null];
 
 try {
-  for (const language of ["en", "zh"]) {
+  for (const [index, replay] of replays.entries()) for (const language of ["en", "zh"]) {
     for (const viewport of [{ width: 1280, height: 800 }, { width: 375, height: 812 }]) {
       const page = await browser.newPage({ viewport });
+      const portalRows = replay
+        ? portals.map((portal) => ({ ...portal, catalog_runs: replay[portal.portal_key] ?? portal.catalog_runs }))
+        : portals;
+      const calls = [];
       await page.addInitScript((value) => localStorage.setItem("lang", value), language);
       await page.route("**/api/**", (route) => {
         const { pathname } = new URL(route.request().url());
+        calls.push({ method: route.request().method(), pathname });
         const body = pathname === "/api/auth/me"
           ? { data: { require_auth: false, authenticated: true, user: { id: 1, role: "admin", is_active: true }, permissions: ["files.read", "stats.read"] } }
-          : pathname === "/api/source-portals" ? { portals } : {};
+          : pathname === "/api/source-portals" ? { portals: portalRows } : {};
         return route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
       });
 
@@ -88,10 +112,10 @@ try {
       }
       assert.equal(await page.getByText(language === "zh" ? portals[0].updates[0].description_zh : portals[0].updates[0].description_en).count(), 1);
       const activity = page.getByTestId("source-portal-activity-day");
-      assert.deepEqual(await activity.locator("time").evaluateAll((nodes) => nodes.map((node) => node.dateTime)), ["2026-11-02", "2026-11-01"]);
-      assert.equal(await activity.first().locator("details").count(), 0);
-      assert.ok((await activity.first().innerText()).includes(language === "zh" ? "当天入库 0 条" : "0 collected records"));
-      const intake = activity.nth(1).getByTestId("source-portal-intake-details");
+      assert.deepEqual(await activity.locator("time").evaluateAll((nodes) => nodes.map((node) => node.dateTime)), ["2026-12-02", "2026-11-02", "2026-11-01"]);
+      assert.equal(await activity.nth(1).locator("details").count(), 0);
+      assert.ok((await activity.nth(1).innerText()).includes(language === "zh" ? "当天入库 0 条" : "0 collected records"));
+      const intake = activity.nth(2).getByTestId("source-portal-intake-details");
       const file = intake.getByText("New AI Study", { exact: true });
       assert.equal(await file.isVisible(), false);
       await intake.locator("summary").focus();
@@ -100,6 +124,37 @@ try {
       await intake.locator("summary").click();
       await file.waitFor({ state: "hidden" });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+      const zh = language === "zh";
+      const sharedLabel = zh ? "SOA 轮转共用" : "Shared across the SOA rotation";
+      const history = zh ? "历史队列剩余 1" : "Historical queue remaining: 1";
+      const progress = zh ? "增量完成 0 项、历史完成 1 项" : "Completed work: 0 incremental and 1 historical";
+      const cursor = zh ? "历史续采位置" : "Historical cursor";
+      const discoveries = zh ? "新链接 0 个网页、0 份文件" : "New links: 0 pages and 0 files";
+      for (const [key, baseline, originalCount] of [
+        ["soa-artificial-intelligence", zh ? "首次基线" : "First baseline", 0],
+        ["soa-research-topics", zh ? "未记录" : "Not recorded", 1],
+        ["source-3", zh ? "首次基线" : "First baseline", 0],
+      ]) {
+        await page.goto(`${base}/source-portals/${key}`);
+        const run = page.getByTestId("source-portal-catalog-run");
+        await run.locator("summary").click();
+        assert.ok((await run.locator("summary").innerText()).includes(baseline));
+        const shared = run.getByRole("group", { name: sharedLabel });
+        if (key === "source-3") {
+          assert.equal(await shared.count(), 0);
+          const summary = await run.innerText();
+          for (const expected of [history, progress, cursor, otherCursor]) assert.ok(summary.includes(expected));
+        } else {
+          assert.equal(await shared.count(), 1, `${key} ${language} ${viewport.width} shared rotation scope`);
+          const summary = await shared.innerText();
+          for (const expected of [sharedLabel, history, progress, cursor, original]) assert.ok(summary.includes(expected));
+          assert.ok(!summary.includes(discoveries));
+          assert.equal(await shared.locator("a").count(), 0);
+        }
+        assert.ok((await run.innerText()).includes(discoveries));
+        assert.equal(await run.locator(`a[href="${original}"]`).count(), originalCount);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+      }
       await page.goto(`${base}/source-portals`);
       await page.getByTestId("source-portals-list").waitFor();
       if (viewport.width === 375) {
@@ -152,7 +207,9 @@ try {
       await page.getByTestId("source-portal-not-found").waitFor();
       await page.getByTestId("source-portal-back").click();
       await page.waitForURL(`${base}/source-portals`);
+      assert.ok(calls.every(({ method, pathname }) => method === "GET" && !/generate|retry/.test(pathname)));
       await page.close();
+      console.log(`Source portal scope passed for ${replay ? `target ${index + 1}` : "fixture"}, ${language}, ${viewport.width}px.`);
     }
   }
   console.log("Source portal list/detail smoke passed in English and Chinese at desktop and mobile widths.");

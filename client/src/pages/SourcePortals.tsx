@@ -222,6 +222,13 @@ function PortalCatalogDetails({ run }: { run: PortalCatalogRun }) {
   const discoveries = [...new Map(run.discoveries.filter((item) => item.change === "new_url" || item.change === "initial").map((item) => [item.url, item])).values()];
   const pages = discoveries.filter((item) => item.kind === "page").length;
   const files = discoveries.length - pages;
+  const sharedRotation = run.site_id === "soa";
+  const sharedLabel = t("source_portals.catalog_soa_shared");
+  const remaining = t("weekly.catalog_history").replace("{count}", String(run.history_remaining ?? t("weekly.catalog_unknown")));
+  const progress = run.progress ? t("source_portals.catalog_progress", {
+    recent: run.progress.changed.finished, history: run.progress.history.finished,
+  }) : null;
+  const cursor = run.history_cursor ? `${t("source_portals.catalog_cursor")} · ${run.history_cursor}` : null;
   return (
     <details className="mt-2 min-w-0" data-testid="source-portal-catalog-run">
       <summary className="cursor-pointer py-2 text-sm font-medium text-primary">
@@ -230,8 +237,16 @@ function PortalCatalogDetails({ run }: { run: PortalCatalogRun }) {
       </summary>
       <div className="space-y-1 text-xs [overflow-wrap:anywhere]">
         <p>{run.site_id} · <code>{run.run_id}</code> · HTTP {run.request_count}/{run.request_limit}</p>
-        <p>{t("source_portals.catalog_discoveries", { pages, files })} · {t("weekly.catalog_history").replace("{count}", String(run.history_remaining ?? t("weekly.catalog_unknown")))}</p>
-        {run.progress ? <p>{t("source_portals.catalog_progress", { recent: run.progress.changed.finished, history: run.progress.history.finished })}</p> : null}
+        {sharedRotation ? (
+          <div role="group" aria-label={sharedLabel} className="space-y-1 rounded-md border border-border px-2 py-1">
+            <p className="font-medium">{sharedLabel}</p>
+            <p>{remaining}</p>
+            {progress ? <p>{progress}</p> : null}
+            {cursor ? <p>{cursor}</p> : null}
+          </div>
+        ) : null}
+        <p>{t("source_portals.catalog_discoveries", { pages, files })}{sharedRotation ? null : ` · ${remaining}`}</p>
+        {!sharedRotation && progress ? <p>{progress}</p> : null}
         {Object.entries(run.targets).map(([target, rows]) => {
           const status = run.target_intake_status?.[target];
           const unrecorded = status === "not_recorded"
@@ -251,7 +266,7 @@ function PortalCatalogDetails({ run }: { run: PortalCatalogRun }) {
           );
         })}
         <ul className="space-y-1">
-          {run.history_cursor ? <li>{t("source_portals.catalog_cursor")} · {run.history_cursor}</li> : null}
+          {!sharedRotation && cursor ? <li>{cursor}</li> : null}
           {run.stops.map((item) => <li key={item.url}>
             {t("weekly.catalog_stop")} · <a href={item.url}>{item.url}</a>
             {item.reason ? ` · ${t(`source_portals.catalog_reason_${item.reason}`)}` : null}

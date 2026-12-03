@@ -2309,6 +2309,10 @@ def test_soa_actual_ai_scopes_publish_legacy_research_intake_to_both_sites(tmp_p
     assert {runtime.source_portal_for_observation("soa", scope["url"]) for scope in scopes} == {
         "soa-artificial-intelligence"
     }
+    inventory["candidates"][original]["state"] = "captured"
+    cursor = runtime._queue_identity(next(row for row in frontier if row["url"] == original))
+    crawler = runtime._new_crawler(tmp_path)
+    crawler._account_http(original)
     run = runtime._catalog_run_summary(
         inventory,
         {
@@ -2321,9 +2325,13 @@ def test_soa_actual_ai_scopes_publish_legacy_research_intake_to_both_sites(tmp_p
             "scopes": scopes,
             "changes": [],
         },
-        runtime._new_crawler(tmp_path),
-        capture_state={"queue": [stop]},
+        crawler,
+        capture_state={"queue": [stop], "history_progress": {"after": cursor, "finished": 1}},
     )
+    run["collection_progress"] = {
+        "changed": {"attempted": 0, "finished": 0, "retries": 0, "failed": 0, "requests": 0},
+        "history": {"attempted": 1, "finished": 1, "retries": 0, "failed": 0, "requests": 1},
+    }
     raw, markdown = b"%PDF-1.4\nIsolated SOA original fixture\n", "Actuarial research"
     sha = hashlib.sha256(raw).hexdigest()
     markdown_sha = hashlib.sha256(markdown.encode()).hexdigest()
@@ -2420,6 +2428,10 @@ def test_soa_actual_ai_scopes_publish_legacy_research_intake_to_both_sites(tmp_p
         [ai] = cards["soa-artificial-intelligence"]["catalog_runs"]
         assert ordinary["run_id"] == ai["run_id"] == run_id
         assert ordinary["baseline"] == "not_recorded" and ai["baseline"] == "first"
+        for projected in (ordinary, ai):
+            assert projected["history_cursor"] == cursor
+            assert projected["history_remaining"] == 1
+            assert projected["progress"] == run["collection_progress"]
         assert ordinary["discoveries"] == []
         [original_row] = ordinary["originals"]
         assert (original_row["url"], original_row["lane"]) == (original, "history")
