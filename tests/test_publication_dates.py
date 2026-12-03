@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from pypdf import PdfWriter
+from pypdf import PageObject, PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, TextStringObject
 
 from ai_actuarial import content_hub as hub
@@ -34,6 +34,8 @@ from ai_actuarial.publication_dates import (
 )
 from ai_actuarial.report_material_site import apply_material_projection
 from ai_actuarial.report_materials import (
+    _pdf_title_proof,
+    _title,
     material_projection_page,
     observe_report_page,
     read_report_artifact,
@@ -2965,6 +2967,21 @@ def test_unreadable_pdf_cover_has_a_distinct_review_reason():
         extract_original_dates(b"%PDF-1.6\ntruncated\n", URL, TITLE)["reason"]
         == "pdf_cover_read_failed"
     )
+
+
+def test_pdf_cover_with_an_unsupported_font_stays_unverified():
+    raw = _cover(TITLE, TITLE, "Published: November 9, 2026")
+    with patch.object(
+        PageObject, "extract_text", side_effect=LookupError("unknown encoding: /SymbolSetEncoding")
+    ):
+        extraction = extract_original_dates(raw, PDF, TITLE)
+        assert not _pdf_title_proof(PdfReader(io.BytesIO(raw)), _title(TITLE))
+    assert extraction["evidence"] == []
+    assert extraction["reason"] == "pdf_cover_read_failed"
+    undated = extract_original_dates(_cover(TITLE, TITLE), PDF, TITLE)
+    assert undated["reason"] == "original_publication_date_unconfirmed"
+    dated = extract_original_dates(raw, PDF, TITLE)
+    assert date_decision(dated["evidence"])["publication"]["value"] == "2026-11-09"
 
 
 @pytest.mark.parametrize(

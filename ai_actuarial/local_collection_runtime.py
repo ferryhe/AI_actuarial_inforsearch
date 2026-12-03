@@ -7123,6 +7123,22 @@ def _ack_stage(value: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _receipt_discovery(row):
+    if not isinstance(row, dict):
+        return row
+    result = dict(row)
+    for field in ("url", "parent_url"):
+        link = row.get(field)
+        # Publishers sometimes leave spaces in PDF paths. Keep the original inventory key.
+        if (
+            isinstance(link, str)
+            and " " in link
+            and re.fullmatch(r"https?://[^\s/?#]+/[^?#]*(?:[?#]\S*)?", link)
+        ):
+            result[field] = link.replace(" ", "%20")
+    return result
+
+
 def _write_receipt(
     receipts_dir: Path,
     date_text: str,
@@ -7254,6 +7270,10 @@ def _write_receipt(
             raise RuntimeErrorSafe("new catalog receipt does not use the active site rules")
         if recorded is None and not recovered_catalog:
             catalog_run = {**catalog_run, "catalog_rules": active_rules}
+        catalog_run = dict(catalog_run)
+        for field in ("baseline_discoveries", "changes"):
+            if isinstance(catalog_run.get(field), list):
+                catalog_run[field] = [_receipt_discovery(row) for row in catalog_run[field]]
         record["catalog_runs"] = [*(old or {}).get("catalog_runs", []), catalog_run]
     elif old and "catalog_runs" in old:
         record["catalog_runs"] = old["catalog_runs"]

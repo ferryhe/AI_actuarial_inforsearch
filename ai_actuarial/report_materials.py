@@ -436,7 +436,7 @@ def _pdf_title_proof(reader, expected, *, cover_title=None):
         lines = [
             _text(line) for line in reader.pages[0].extract_text().splitlines() if _title(line)
         ]
-    except (PyPdfError, OSError, ValueError, IndexError, TypeError):
+    except (PyPdfError, OSError, ValueError, LookupError, TypeError):
         return False
     if not expected or (title and title != expected):
         return False
@@ -511,7 +511,7 @@ def _soa_report_cover(reader, page_title, card_title):
             for line in (reader.pages[0].extract_text() or "").splitlines()
             if _title(line)
         ]
-    except (PyPdfError, OSError, ValueError, IndexError, TypeError):
+    except (PyPdfError, OSError, ValueError, LookupError, TypeError):
         return False
     if metadata_title and metadata_title not in aliases:
         return False

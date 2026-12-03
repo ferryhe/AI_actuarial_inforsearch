@@ -833,7 +833,9 @@ def test_promoted_periodic_pdf_checks_survive_a_real_503_in_the_normal_entry(
     assert new_origin["parent_sha256"] == hashlib.sha256(article(intro, body)[2]).hexdigest()
 
 
-def test_soa_official_download_cards_distinguish_cover_titles_and_exclude_related_documents():
+def test_soa_official_download_cards_distinguish_cover_titles_and_exclude_related_documents(
+    monkeypatch,
+):
     from io import BytesIO
 
     from ai_actuarial import report_materials as materials
@@ -888,12 +890,19 @@ def test_soa_official_download_cards_distinguish_cover_titles_and_exclude_relate
     def read_pdf(data):
         return materials.PdfReader(BytesIO(data))
 
-    cover = read_pdf(
-        _cover(
-            "", "1", "Actuarial Assessment of Predictive Models", "Findings from the First Study"
-        )
+    cover_bytes = _cover(
+        "", "1", "Actuarial Assessment of Predictive Models", "Findings from the First Study"
     )
-    assert materials._role(main, title, language, valid, cover) == "primary"
+    bad_cover, cover = read_pdf(cover_bytes), read_pdf(cover_bytes)
+
+    def unsupported_font():
+        raise LookupError("unknown encoding: /SymbolSetEncoding")
+
+    monkeypatch.setattr(bad_cover.pages[0], "extract_text", unsupported_font)
+    assert [materials._role(main, title, language, valid, pdf) for pdf in (bad_cover, cover)] == [
+        "unclassified",
+        "primary",
+    ]
     assert materials._role(translated, title, language, valid, cover) == "translation"
     assert materials._role(supplement, title, language, valid, cover) == "attachment"
     assert materials._role(other, title, language, valid, cover) == "unclassified"
