@@ -362,6 +362,10 @@ def list_source_portals(*, db_path: str) -> dict[str, list[dict[str, Any]]]:
             "SELECT portal_key, acquired_on, description_zh, description_en "
             "FROM source_portal_updates ORDER BY portal_key, acquired_on DESC"
         ).fetchall()
+        catalog_rows = storage._conn.execute(
+            "SELECT portal_key, detail_json FROM source_portal_catalog_runs "
+            "ORDER BY observed_on DESC, projected_at DESC, run_id"
+        ).fetchall()
         portal_keys = {str(row[0]) for row in card_rows} or {
             portal.portal_key for portal in SOURCE_PORTALS
         }
@@ -402,6 +406,9 @@ def list_source_portals(*, db_path: str) -> dict[str, list[dict[str, Any]]]:
                 "description_en": str(row[3]),
             }
         )
+    for portal_key, run in catalog_rows:
+        if str(portal_key) in by_key:
+            by_key[str(portal_key)].setdefault("catalog_runs", []).append(run)
     return {"portals": cards, "other_intake_updates": intake_updates.get(None, [])}
 
 

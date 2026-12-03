@@ -33,6 +33,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from ai_actuarial.codex_environment import codex_environment
@@ -91,7 +92,11 @@ from ai_actuarial.report_materials import (
     report_primary_candidate,
 )
 from ai_actuarial.security import resolve_safe_http_url
-from ai_actuarial.source_portal_daily import is_generic_material_label
+from ai_actuarial.source_portal_daily import (
+    is_generic_material_label,
+    public_collection_stop,
+    public_scope_stop,
+)
 from ai_actuarial.source_portals import (
     SOA_AI_ENTRY_LINKS,
     SOURCE_PORTALS,
@@ -5756,7 +5761,7 @@ def _sync_original_dates(config, hub, *, pending_after_version=0):
 
 
 def _stream_source_portals(
-    config: dict[str, Any], target: str, updates: list[dict[str, Any]]
+    config: dict[str, Any], target: str, updates: list[dict[str, Any]], *, catalog_runs=None
 ) -> dict[str, Any]:
     return _invoke_target_worker(
         config,
@@ -5770,6 +5775,7 @@ def _stream_source_portals(
                 {key: value for key, value in update.items() if key != "capture_kind"}
                 for update in updates
             ],
+            **({"catalog_runs": catalog_runs} if catalog_runs else {}),
         },
     )
 
@@ -6073,6 +6079,7 @@ def _sync_source_portals(
 ) -> dict[str, Any]:
     pending_captures = state.setdefault("pending_source_portal_captures", [])
     pending_updates = state.setdefault("pending_source_portal_publications", {})
+    pending_rounds = state.get("pending_source_portal_catalog_runs", {}) if only_key is None else {}
     pending_versions = state.setdefault("pending_source_portal_projection_versions", [])
     if projection_versions and not only_key:
         for version_id in projection_versions:
@@ -6308,7 +6315,7 @@ def _sync_source_portals(
             if acknowledged.get(f"{update['portal_key']}|{update['acquired_on']}")
             != update["capture_id"]
         ]
-        if target_hashes.get(target) == catalog_hash and not target_updates:
+        if target_hashes.get(target) == catalog_hash and not target_updates and not pending_rounds:
             target_results[target] = {"status": "already_current"}
             continue
         try:
@@ -6347,6 +6354,11 @@ def _sync_source_portals(
                     ]
                 if _ACTIVE_STATE_PATH is not None:
                     _atomic_json(_state_path_for_data(state), state)
+            for offset in range(0, len(pending_rounds), 16):
+                rounds = list(pending_rounds.values())[offset : offset + 16]
+                reply = _stream_source_portals(config, target, [], catalog_runs=rounds)
+                if reply.get("catalog_runs_synced") != len(rounds):
+                    raise RuntimeErrorSafe("target did not verify source catalog run readback")
             target_hashes[target] = catalog_hash
             target_results[target] = {"status": "succeeded", "batches": len(replies)}
         except Exception as exc:
@@ -6354,6 +6366,7 @@ def _sync_source_portals(
             errors.append(f"{target}: {type(exc).__name__}: {exc}")
             target_results[target] = {"status": "pending", "error": str(exc)}
     if all_targets_current:
+        pending_rounds.clear()
         for identity in update_keys:
             pending_updates.pop(identity, None)
             for acknowledged in target_update_ids.values():
@@ -6887,6 +6900,7 @@ def _process_articles(
                 (row.get("content_version_id"), row.get("raw_sha256")): row
                 for row in reply.get("acknowledgements") or []
             }
+            ack_received_at = dt.datetime.now(dt.timezone.utc).isoformat()
             for item in prepared:
                 ack = ack_by_version.get((item["content_version_id"], item["raw_sha256"]))
                 state_key = _target_ack_key(target, item)
@@ -6919,6 +6933,7 @@ def _process_articles(
                         "metadata_fingerprint": ack["metadata_fingerprint"],
                         "ready_pending": reply.get("ready_status") != "succeeded",
                         "ack": ack,
+                        "ack_received_at": ack_received_at,
                     }
                     summary["target"][target]["acknowledged"] += 1
                 elif (
@@ -8088,6 +8103,14 @@ def _retain_soa_bulletin_cursor(inventory, site_id, row):
         candidate.update(attempts=row["attempts"], last_error=row.get("last_error"))
 
 
+def _catalog_legacy_sources(candidate):
+    return [
+        source
+        for source in candidate.get("sources", [])
+        if source.get("source") == "legacy_discovery_cursor"
+    ]
+
+
 def _catalog_run_summary(
     inventory: dict[str, Any],
     observation: dict[str, Any],
@@ -8104,6 +8127,27 @@ def _catalog_run_summary(
     frontier = _pending_capture_frontier(capture_state or {})
     for row in frontier:
         pending.setdefault(row["url"], (_catalog_work_lane(row), bool(row.get("attempts"))))
+    stops = []
+    for row in sorted(
+        {row["url"]: row for row in reversed(frontier)}.values(),
+        key=lambda item: (_catalog_work_lane(item) != "changed", not item.get("last_error")),
+    )[:8]:
+        url = row["url"]
+        stop = {
+            "url": url,
+            "lane": _catalog_work_lane(row),
+            "attempts": row.get("attempts", 0),
+            "error": row.get("last_error"),
+        }
+        parent = row.get("referrer")
+        if not parent or parent == url:
+            parents = {
+                source["parent_url"] for source in _catalog_legacy_sources(candidates.get(url, {}))
+            }
+            parent = next(iter(parents)) if len(parents) == 1 else None
+        if parent and parent != url:
+            stop["parent_url"] = parent
+        stops.append(stop)
     history = sum(lane == "history" for lane, _ in pending.values())
     bulletin_sources = {
         (row["parent_url"], row.get("source_site"), row.get("title")): row
@@ -8123,8 +8167,31 @@ def _catalog_run_summary(
                 for row in observation["scopes"]
             ],
         }
+    discovered = {
+        (entry["url"], entry.get("parent_url")): entry
+        for scope in observation.get("scopes", [])
+        if "previous_snapshot_id" in scope and scope["previous_snapshot_id"] is None
+        for entry in (
+            inventory.get("scopes", {})
+            .get(scope["scope_id"], {})
+            .get("snapshots", {})
+            .get(scope.get("snapshot_id"), {})
+            .get("entries", [])
+        )
+    }
     return {
         **observation,
+        **(
+            {
+                "baseline_discoveries": [
+                    {key: row.get(key) for key in ("url", "kind", "title", "parent_url")}
+                    | {"change": "initial"}
+                    for row in discovered.values()
+                ]
+            }
+            if discovered
+            else {}
+        ),
         "request_count": getattr(crawler, "site_attempts", 0),
         "request_limit": getattr(crawler, "site_budget", MAX_SITE_REQUESTS),
         "request_breakdown": dict(getattr(crawler, "request_counts", {})),
@@ -8133,27 +8200,277 @@ def _catalog_run_summary(
         "changed_remaining": sum(lane == "changed" for lane, _ in pending.values()),
         "retry_remaining": sum(retry for _, retry in pending.values()),
         "history_cursor": (capture_state or {}).get("history_progress"),
-        "collection_stops": [
-            {
-                "url": row["url"],
-                "lane": _catalog_work_lane(row),
-                "attempts": row.get("attempts", 0),
-                "error": row.get("last_error"),
-            }
-            for row in sorted(
-                {row["url"]: row for row in reversed(frontier)}.values(),
-                key=lambda item: (
-                    _catalog_work_lane(item) != "changed",
-                    not item.get("last_error"),
-                ),
-            )[:8]
-        ],
+        "collection_stops": stops,
         "translation_reviews": [
             review
             for review in inventory.get("translation_reviews", {}).values()
             if review["status"] == "pending"
         ],
     }
+
+
+def _queue_source_catalog_runs(state, directory, runs):
+    flow = _load_flow_module()
+    receipts = _load_receipts(directory)
+    followups = flow.read_catalog_followups(directory)
+    readbacks = flow._catalog_confirmed_readbacks(followups.values())
+    backlog_readbacks = flow._catalog_backlog_readbacks(readbacks)
+    by_day = {}
+    for run in runs:
+        key = (run["date_local"], run["site_id"])
+        receipt = receipts.setdefault(key, {})
+        receipt["catalog_runs"] = [
+            past for past in receipt.get("catalog_runs", []) if past["run_id"] != run["run_id"]
+        ] + [run]
+        by_day.setdefault(key[0], []).append(run)
+    pending = state.setdefault("pending_source_portal_catalog_runs", {})
+    for day, day_runs in by_day.items():
+        ledger = flow._catalog_week(
+            dt.date.fromisoformat(day),
+            receipts,
+            local_days=1,
+            followups=followups,
+            source_run_ids={run["run_id"] for run in day_runs},
+        )
+        for run in day_runs:
+            site, run_id = run["site_id"], run["run_id"]
+            scopes = run.get("scopes", [])
+            scope_keys = {source_portal_for_observation(site, scope["url"]) for scope in scopes}
+            if not scope_keys:
+                scope_keys = {source_portal_for_observation(site, "")}
+            events = {
+                (event["url"], event.get("raw_sha256")): {
+                    **event,
+                    "targets": flow._catalog_resolved_targets(
+                        event, readbacks, backlog_readbacks, run_id
+                    ),
+                }
+                for event in run.get("material_events", [])
+            }
+            for event in ledger["material_events"]:
+                if event["run_id"] == run_id:
+                    events[(event["url"], event.get("raw_sha256"))] = event
+            originals_by_version = {
+                (event["url"], event.get("version_id")): event for event in events.values()
+            }
+            budget_reached = (
+                bool(run.get("request_limit")) and run.get("request_count") == run["request_limit"]
+            )
+            stops = run.get("collection_stops", [])
+
+            def portal_for(row):
+                parents = (
+                    [row["parent_url"]]
+                    if row.get("parent_url")
+                    else [
+                        source["parent_url"]
+                        for source in row.get("sources", [])
+                        if source.get("parent_url")
+                    ]
+                )
+                key = source_portal_for_observation(site, row["url"], next(iter(parents), ""))
+                # A generic SOA URL alone cannot establish a new ordinary research projection.
+                if site == "soa" and key == "soa-research-topics" and key not in scope_keys:
+                    if not parents or any(
+                        parent == row["url"]
+                        or not _allowed_host(parent, SITES[site])
+                        or source_portal_for_observation(site, row["url"], parent) != key
+                        for parent in parents
+                    ):
+                        return None
+                return key
+
+            keys = scope_keys | {portal_for(row) for row in (*events.values(), *stops)}
+            for key in keys - {None}:
+
+                def attributed(row):
+                    return portal_for(row) == key
+
+                card_scopes = [row for row in scopes if attributed(row)]
+                changes = [row for row in run["changes"] if attributed(row)]
+                baseline = "not_recorded"
+                if card_scopes:
+                    baseline = flow._catalog_baseline(
+                        {
+                            **run,
+                            "status": (
+                                "complete"
+                                if all(row["status"] == "complete" for row in card_scopes)
+                                else "pending"
+                            ),
+                            "scopes": card_scopes,
+                            "changes": changes,
+                        }
+                    )
+                originals = [row for row in events.values() if attributed(row)]
+                pending_targets = flow._pending_catalog_targets(originals)
+                unassigned = {
+                    (row["url"], row["version_id"], target)
+                    for target, rows in ledger["unassigned_intakes"].items()
+                    for row in rows
+                    if row["run_id"] == run_id
+                    and attributed(originals_by_version.get((row["url"], row["version_id"]), row))
+                }
+                pending_assignments = {target for _, _, target in unassigned}
+                targets = {
+                    target: [
+                        row
+                        for row in rows
+                        if row["intake_run_id"] == run_id
+                        and attributed(
+                            originals_by_version.get((row["url"], row.get("version_id")), row)
+                        )
+                    ]
+                    for target, rows in ledger["intakes"].items()
+                }
+                scope_stops = {
+                    stop["url"]: stop
+                    for row in card_scopes
+                    if row["status"] == "pending"
+                    for stop in [public_scope_stop(row)]
+                }
+                collection_stops = {
+                    row["url"]: public_collection_stop(row, budget_reached=budget_reached)
+                    for row in stops
+                    if attributed(row)
+                }
+                reason = None
+                if scope_stops:
+                    reasons = {stop["reason"] for stop in scope_stops.values()}
+                    reason = next(
+                        kind
+                        for kind in ("check_failed", "placeholder", "budget", "pending")
+                        if kind in reasons
+                    )
+                elif run.get("observation_only"):
+                    reason = "observed"
+                elif run.get("material_events_error"):
+                    reason = "readback"
+                elif "material_events" not in run:
+                    reason = "unrecorded"
+                elif any(stop["reason"] == "download_failed" for stop in collection_stops.values()):
+                    reason = "download_failed"
+                elif pending_targets or pending_assignments:
+                    reason = "readback"
+                elif not any(targets.values()):
+                    reason = "budget" if collection_stops and budget_reached else "empty"
+                history = run.get("history_cursor") or {}
+                projection = {
+                    "schema_version": 1,
+                    "portal_key": key,
+                    "run_id": run_id,
+                    "site_id": site,
+                    "date_local": day,
+                    "observed_at": run["observed_at"],
+                    "projected_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "baseline": baseline,
+                    "reason": reason,
+                    "request_count": run.get("request_count", 0),
+                    "request_limit": run.get("request_limit", 0),
+                    "history_remaining": run.get("history_remaining"),
+                    "history_cursor": history.get("after"),
+                    "progress": run.get("collection_progress"),
+                    "target_intake_status": {
+                        target: (
+                            "pending"
+                            if target in pending_targets
+                            or target in pending_assignments
+                            or run.get("material_events_error")
+                            else "complete" if "material_events" in run else "not_recorded"
+                        )
+                        for target in targets
+                    },
+                    "stops": sorted(
+                        (collection_stops | scope_stops).values(), key=lambda stop: stop["url"]
+                    ),
+                    "discoveries": [
+                        {
+                            field: row.get(field)
+                            for field in ("url", "parent_url", "title", "change", "kind")
+                        }
+                        for row in (
+                            *(
+                                row
+                                for row in run.get("baseline_discoveries", [])
+                                if attributed(row)
+                            ),
+                            *changes,
+                        )
+                    ],
+                    "originals": [
+                        {
+                            field: row.get(field)
+                            for field in (
+                                "url",
+                                "version_id",
+                                "material_id",
+                                "event",
+                                "lane",
+                                "relation_role",
+                                "file_type",
+                            )
+                        }
+                        | (
+                            {
+                                "observed_on": row["origin"]["date_local"],
+                                "observation_run_id": row["origin"]["run_id"],
+                            }
+                            if row.get("origin") and row["origin"]["run_id"] != run_id
+                            else {}
+                        )
+                        | {
+                            "targets": {
+                                target: {
+                                    field: ack.get(field)
+                                    for field in (
+                                        "status",
+                                        "material_status",
+                                        "first_seen_local_date",
+                                        "first_seen",
+                                        "version_first_seen",
+                                        "ack_received_at",
+                                        "confirmed_first_seen",
+                                        "timing",
+                                        "ready_pending",
+                                    )
+                                }
+                                | (
+                                    {"readback_status": "retry"}
+                                    if ack.get("readback_status") == "retry"
+                                    else {}
+                                )
+                                | (
+                                    {"intake_run_pending": True}
+                                    if (row["url"], row.get("version_id"), target) in unassigned
+                                    else {}
+                                )
+                                | (
+                                    {
+                                        "backlog_write": {
+                                            field: write[field]
+                                            for field in ("execution_id", "phase")
+                                        }
+                                    }
+                                    if (write := flow._catalog_backlog_write(row, ack))
+                                    else {}
+                                )
+                                for target, ack in (row.get("targets") or {}).items()
+                            }
+                        }
+                        for row in originals
+                    ],
+                    "targets": {
+                        target: [
+                            {
+                                field: row[field]
+                                for field in ("url", "material_id", "timing", "first_seen_utc")
+                            }
+                            for row in rows
+                        ]
+                        for target, rows in targets.items()
+                    },
+                }
+                pending[f"{key}|{run_id}"] = projection
 
 
 def _publish_catalog_receipt(
@@ -8551,6 +8868,7 @@ def _catalog_target_evidence(events, state, config):
         "material_status",
         "date_status",
         "first_seen",
+        "version_first_seen",
         "first_seen_local_date",
         "verified_publication_date",
         "publication_evidence",
@@ -8570,6 +8888,11 @@ def _catalog_target_evidence(events, state, config):
                 "material_status": "pending",
                 "date_status": "pending",
                 "ready_pending": saved.get("ready_pending"),
+                **(
+                    {"ack_received_at": saved["ack_received_at"]}
+                    if saved.get("ack_received_at")
+                    else {}
+                ),
             }
             if (
                 event["material_id"]
@@ -8628,6 +8951,11 @@ def _catalog_target_evidence(events, state, config):
                         "date_status": row["date_status"],
                         "first_seen": row["first_seen"],
                         "first_seen_local_date": intake_day.isoformat(),
+                        **(
+                            {"version_first_seen": row["version_first_seen"]}
+                            if "version_first_seen" in row
+                            else {}
+                        ),
                         "verified_publication_date": publication,
                         "publication_evidence": row.get("publication_evidence", []),
                         "timing": timing,
@@ -8859,6 +9187,11 @@ def _catalog_material_events(
                     "evidence_kind": "prior_discovery",
                 },
             )
+        elif not sources:
+            sources = [
+                {**source, "url": row["url"], "evidence_kind": "prior_discovery"}
+                for source in _catalog_legacy_sources(catalog_row)
+            ]
         reused_in_round = (
             kind in {"intake", "revision", "supplement"}
             and current_run_id
@@ -8914,9 +9247,27 @@ def _publish_catalog_followups(state, config, hub):
     flow = _load_flow_module()
     path = directory / flow.CATALOG_FOLLOWUPS_FILE
     latest = flow.read_catalog_followups(directory)
+    target_acks = state.get("target_acks") or {}
     changed = False
+    changed_origins = set()
+    changed_readbacks = set()
+    changed_backlog_runs = set()
     for key, event in zip(articles, events, strict=True):
         previous = pending.pop(key)
+        prior = latest.get(key, previous)
+        for target, ack in event["targets"].items():
+            saved = target_acks.get(
+                _target_ack_key(target, {**event, "content_version_id": event["version_id"]}), {}
+            )
+            write = saved.get("backlog_write") or prior.get("targets", {}).get(target, {}).get(
+                "backlog_write"
+            )
+            if write and (write["url"], write["receipt_id"], write["first_seen"]) == (
+                event["url"],
+                ack.get("receipt_id"),
+                ack.get("original_first_seen"),
+            ):
+                ack["backlog_write"] = write
         if event["material_id"] and event["material_id"] == previous.get("material_id"):
             event["event"] = previous["event"]
             event["origin_event"] = previous["event"]
@@ -8924,7 +9275,6 @@ def _publish_catalog_followups(state, config, hub):
             event[field] != previous.get(field)
             for field in ("event", "material_id", "original_publication", "targets")
         ) or (event.get("sources") or []) != (previous.get("sources") or []):
-            prior = latest.get(key, previous)
             now = dt.datetime.now(dt.timezone.utc).isoformat()
             prior_facts = flow._catalog_confirmation_facts(prior)
             prior_times = prior.get("confirmation_times", {})
@@ -8936,6 +9286,16 @@ def _publish_catalog_followups(state, config, hub):
             event["followup_at"] = now
             latest[key] = event
             changed = True
+            changed_readbacks.update(flow._catalog_confirmed_readbacks([event]))
+            changed_backlog_runs.update(
+                write["catalog_run_id"]
+                for ack in event["targets"].values()
+                if (write := flow._catalog_backlog_write(event, ack))
+                and write.get("catalog_run_id")
+            )
+            origin = event.get("origin")
+            if origin:
+                changed_origins.add((origin["date_local"], origin["site_id"], origin["run_id"]))
         if not event["material_id"] or any(
             ack["status"] != "unconfigured"
             and (
@@ -8949,6 +9309,23 @@ def _publish_catalog_followups(state, config, hub):
             pending[key] = event
     if changed:
         _atomic_json(path, {"schema_version": 1, "events": latest})
+    if changed_origins or changed_readbacks or changed_backlog_runs:
+        receipts = _load_receipts(directory)
+        updated_runs = [
+            run
+            for (day, site), receipt in sorted(receipts.items())
+            for run in receipt.get("catalog_runs", [])
+            if (day, site, run["run_id"]) in changed_origins
+            or run["run_id"] in changed_backlog_runs
+            or any(
+                ack.get("material_status") != "confirmed"
+                and flow._catalog_file_ack_key(event, target, ack) in changed_readbacks
+                for event in run.get("material_events", [])
+                for target, ack in event.get("targets", {}).items()
+            )
+        ]
+        if updated_runs:
+            _queue_source_catalog_runs(state, directory, updated_runs)
     state["catalog_material_pending_after"] = selected[-1]
     _atomic_json(_state_path_for_data(state), state)
 
@@ -9393,60 +9770,6 @@ def _run_site(
         for value in (processed.get("database") or {}).get(field, [])
     ]
     projection_versions = list(dict.fromkeys(processed_versions))
-    portal_sync = (
-        {
-            "status": "preview",
-            "captures_previewed": len(captured.get("portal_captures") or []),
-            "targets": {},
-            "errors": [],
-        }
-        if preview
-        else _sync_source_portals(
-            state,
-            config,
-            hub,
-            **({"projection_versions": projection_versions} if projection_versions else {}),
-        )
-    )
-    if scan_error:
-        portal_sync.setdefault("errors", []).append(scan_error)
-        if portal_sync.get("status") == "succeeded":
-            portal_sync["status"] = "partial"
-    if portal_sync.get("status") == "deferred":
-        missing_targets = portal_sync.get("missing_targets") or ["unknown target configuration"]
-        evidence.append(
-            "Source portal reader projection is deferred: "
-            f"{portal_sync.get('updates_pending', 0)} update(s) remain pending; "
-            f"{portal_sync.get('captures_pending', 0)} capture(s) await Hub persistence; "
-            "no serving target received them because configuration is missing for "
-            f"{', '.join(str(target) for target in missing_targets)}."
-        )
-    if portal_sync.get("errors"):
-        evidence.append(
-            "Source portal reader updates are queued for retry: "
-            + "; ".join(str(error) for error in portal_sync["errors"][:3])
-        )
-    if portal_sync.get("projection_versions_pending"):
-        evidence.append(
-            "Source portal projection versions pending bounded date pages: "
-            f"{portal_sync['projection_versions_pending']}."
-        )
-    for digest in portal_sync.get("digests") or []:
-        target_status = (
-            "; ".join(
-                f"{target}={result['status']}"
-                for target, result in portal_sync.get("targets", {}).items()
-            )
-            or "targets=deferred"
-        )
-        evidence.append(
-            f"Source portal {digest['portal_key']} {digest['acquired_on']}: digest_count={digest['digest_count']}; "
-            f"capture_id={digest['capture_id']}; {target_status}."
-        )
-    if not preview and not captured.get("daily_run_id"):
-        evidence.append(
-            "Source portal digest_count=0 for this attempt: no verified source observation; pending retries are reported separately."
-        )
     source_errors = captured["errors"]
     downloaded = captured["downloads"]
     budget_pause = {
@@ -9549,6 +9872,64 @@ def _run_site(
             stages["catalog"] = _receipt_stage(
                 "partial", error=error, evidence=catalog_stage["evidence"]
             )
+    if not preview and catalog_run is not None:
+        _queue_source_catalog_runs(state, receipts_dir, [catalog_run])
+        if _ACTIVE_STATE_PATH is not None:
+            _atomic_json(_state_path_for_data(state), state)
+    portal_sync = (
+        {
+            "status": "preview",
+            "captures_previewed": len(captured.get("portal_captures") or []),
+            "targets": {},
+            "errors": [],
+        }
+        if preview
+        else _sync_source_portals(
+            state,
+            config,
+            hub,
+            **({"projection_versions": projection_versions} if projection_versions else {}),
+        )
+    )
+    if scan_error:
+        portal_sync.setdefault("errors", []).append(scan_error)
+        if portal_sync.get("status") == "succeeded":
+            portal_sync["status"] = "partial"
+    if portal_sync.get("status") == "deferred":
+        missing_targets = portal_sync.get("missing_targets") or ["unknown target configuration"]
+        evidence.append(
+            "Source portal reader projection is deferred: "
+            f"{portal_sync.get('updates_pending', 0)} update(s) remain pending; "
+            f"{portal_sync.get('captures_pending', 0)} capture(s) await Hub persistence; "
+            "no serving target received them because configuration is missing for "
+            f"{', '.join(str(target) for target in missing_targets)}."
+        )
+    if portal_sync.get("errors"):
+        evidence.append(
+            "Source portal reader updates are queued for retry: "
+            + "; ".join(str(error) for error in portal_sync["errors"][:3])
+        )
+    if portal_sync.get("projection_versions_pending"):
+        evidence.append(
+            "Source portal projection versions pending bounded date pages: "
+            f"{portal_sync['projection_versions_pending']}."
+        )
+    for digest in portal_sync.get("digests") or []:
+        target_status = (
+            "; ".join(
+                f"{target}={result['status']}"
+                for target, result in portal_sync.get("targets", {}).items()
+            )
+            or "targets=deferred"
+        )
+        evidence.append(
+            f"Source portal {digest['portal_key']} {digest['acquired_on']}: digest_count={digest['digest_count']}; "
+            f"capture_id={digest['capture_id']}; {target_status}."
+        )
+    if not preview and not captured.get("daily_run_id"):
+        evidence.append(
+            "Source portal digest_count=0 for this attempt: no verified source observation; pending retries are reported separately."
+        )
     telemetry = {
         "elapsed_seconds": time.perf_counter() - site_started,
         "source": captured.get("telemetry") or {"request_count": captured["request_count"]},
@@ -9790,8 +10171,17 @@ def _recover_one_source(
 
 
 def reconcile_backlog(
-    config: dict[str, Any], state: dict[str, Any], hub: DatabaseConfig, *, limit: int = 10
+    config: dict[str, Any],
+    state: dict[str, Any],
+    hub: DatabaseConfig,
+    *,
+    limit: int = 10,
+    daily_catalog_runs: dict[tuple[str, str, str, str], set[str]] | None = None,
 ) -> dict[str, Any]:
+    execution = {
+        "execution_id": uuid4().hex,
+        "phase": "backlog" if daily_catalog_runs is None else "daily_backlog",
+    }
     limit = min(MAX_RECONCILE_PAGE - 1, max(1, int(limit)))
     cursor = int(state.get("backlog_cursor") or 0)
     data_root = Path(config["data_root"]).resolve()
@@ -9831,6 +10221,7 @@ def reconcile_backlog(
         _publish_catalog_followups(state, config, hub)
         _atomic_json(_state_path_for_data(state), state)
         return {
+            **execution,
             "processed": 0,
             "cursor": cursor,
             "has_more": page.get("has_more"),
@@ -9939,7 +10330,8 @@ def reconcile_backlog(
             for item in keys_by_version.values():
                 ack = by_version.get((item["content_version_id"], item["raw_sha256"]))
                 key = _target_ack_key(target, item)
-                prior_pending_ready = (state["target_acks"].get(key) or {}).get("ready_pending")
+                prior = state["target_acks"].get(key) or {}
+                prior_pending_ready = prior.get("ready_pending")
                 if (
                     ack
                     and ack.get("status") in {"written", "already_current"}
@@ -9964,11 +10356,41 @@ def reconcile_backlog(
                         )
                     )
                 ):
+                    ack_received_at = dt.datetime.now(dt.timezone.utc).isoformat()
+                    first_seen = ack.get("first_seen")
+                    prior_seen = (prior.get("ack") or {}).get("first_seen")
+                    write = prior.get("backlog_write") if prior_seen == first_seen else None
+                    if (
+                        ack["status"] == "written"
+                        and not ack.get("metadata_only")
+                        and ack.get("original_written") is not False
+                        and first_seen
+                        and first_seen != prior_seen
+                    ):
+                        original = (
+                            item["url"],
+                            str(item["content_version_id"]),
+                            item["raw_sha256"],
+                        )
+                        source_runs = (daily_catalog_runs or {}).get((*original, target), set())
+                        write = {
+                            **execution,
+                            "catalog_run_id": (
+                                next(iter(source_runs)) if len(source_runs) == 1 else None
+                            ),
+                            "url": item["url"],
+                            "receipt_id": key,
+                            "first_seen": first_seen,
+                            "ack_received_at": ack_received_at,
+                        }
+                        _queue_catalog_ready_followup(state, item)
                     state["target_acks"][key] = {
                         "status": "acknowledged",
                         "metadata_fingerprint": ack["metadata_fingerprint"],
                         "ready_pending": reply.get("ready_status") != "succeeded",
                         "ack": ack,
+                        "ack_received_at": ack_received_at,
+                        **({"backlog_write": write} if write else {}),
                     }
                 elif reply.get("ready_status") == "succeeded":
                     # A previous run may have committed the item's row but
@@ -10006,6 +10428,7 @@ def reconcile_backlog(
     if ready_errors:
         _atomic_json(_state_path_for_data(state), state)
         return {
+            **execution,
             "processed": 0,
             "cursor": cursor,
             "has_more": True,
@@ -10025,6 +10448,7 @@ def reconcile_backlog(
         state["reconciled_version_ids"] = sorted(set(state["reconciled_version_ids"]))
     _atomic_json(_state_path_for_data(state), state)
     return {
+        **execution,
         "processed": len(keys_by_version),
         "cursor": int(state.get("backlog_cursor") or cursor),
         "has_more": page.get("has_more"),
@@ -10228,9 +10652,26 @@ def _daily_run(
         backlog = None
         if not (preview or observe_only) and limit_reconcile > 0:
             try:
-                backlog = reconcile_backlog(config, state, hub, limit=limit_reconcile)
+                daily_catalog_runs = {}
+                for receipt in results:
+                    runs = receipt.get("catalog_runs")
+                    if not runs or receipt.get("error"):
+                        continue
+                    run = runs[-1]
+                    for event in run.get("material_events", []):
+                        identity = (event["url"], event.get("version_id"), event.get("raw_sha256"))
+                        for target, ack in event.get("targets", {}).items():
+                            if ack.get("status") == "pending" and all(identity):
+                                daily_catalog_runs.setdefault((*identity, target), set()).add(
+                                    run["run_id"]
+                                )
+                backlog = reconcile_backlog(
+                    config, state, hub, limit=limit_reconcile, daily_catalog_runs=daily_catalog_runs
+                )
             except Exception as exc:
                 backlog = {"error": f"{type(exc).__name__}: {exc}", "remaining_estimate": None}
+        if not (preview or observe_only) and state.get("pending_source_portal_catalog_runs"):
+            _sync_source_portals(state, config, hub)
         return {
             "schema_version": 1,
             "date_local": date_text,

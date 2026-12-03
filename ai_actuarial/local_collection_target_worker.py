@@ -946,6 +946,7 @@ def _write_item_locked(
             "hub_markdown_sha256_kind": item["hub_markdown_sha256_kind"],
             "metadata_fingerprint": item["metadata_fingerprint"],
             "status": "written",
+            "original_written": not existing or existing["sha256"] != item["raw_sha256"],
             "source_site": row.get("source_site"),
             **_source_ack(item, row),
             "published_time_status": (
@@ -2247,7 +2248,14 @@ def apply_source_portals(
             }
         )
 
+    from ai_actuarial.source_portal_daily import validate_catalog_projection
     from ai_actuarial.storage import Storage
+
+    catalog_runs = payload.get("catalog_runs", [])
+    if not isinstance(catalog_runs, list) or len(catalog_runs) > 16:
+        raise ValueError("source portal sync exceeds its catalog run limit")
+    for run in catalog_runs:
+        validate_catalog_projection(run, card_keys)
 
     if storage_factory is None:
         probe = Storage.open_read_only()
@@ -2344,11 +2352,33 @@ def apply_source_portals(
                             "description_en": actual[3],
                         }
                     )
+            for run in catalog_runs:
+                storage._conn.execute(
+                    "INSERT INTO source_portal_catalog_runs "
+                    "(portal_key, run_id, observed_on, projected_at, detail_json) "
+                    "VALUES (?, ?, ?, ?, ?::jsonb) ON CONFLICT (portal_key, run_id) DO UPDATE SET "
+                    "projected_at = excluded.projected_at, detail_json = excluded.detail_json "
+                    "WHERE excluded.projected_at > source_portal_catalog_runs.projected_at",
+                    (
+                        run["portal_key"],
+                        run["run_id"],
+                        run["date_local"],
+                        run["projected_at"],
+                        _canonical_json(run),
+                    ),
+                )
+                saved = storage._conn.execute(
+                    "SELECT detail_json FROM source_portal_catalog_runs WHERE portal_key = ? AND run_id = ?",
+                    (run["portal_key"], run["run_id"]),
+                ).fetchone()
+                if saved[0] != run:
+                    raise ValueError("source catalog run failed exact target readback")
         return {
             "schema_version": 1,
             "target": target,
             "cards_synced": len(normalized_cards),
             "updates_synced": len(normalized_updates),
+            **({"catalog_runs_synced": len(catalog_runs)} if catalog_runs else {}),
             "updates_skipped": skipped_updates,
             "failures": [],
         }
@@ -2750,6 +2780,7 @@ def _weekly_base_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
             _WEEKLY_RECOMMENDATION_CARD_FIELD,
             _WEEKLY_RECOMMENDATION_CARD_OWNER_FIELD,
             "collection_catalog_week_v1",
+            "collection_material_intake_v1",
         }
     }
 
@@ -4789,6 +4820,12 @@ def read_catalog_material_receipts(payload, *, storage_factory=None):
                     "material_id": material_id,
                     "raw_sha256": sha256,
                     "first_seen": min(stamps).isoformat(),
+                    "version_first_seen": (
+                        version_seen.isoformat()
+                        if (version_seen := storage._parse_iso_to_utc(current[version_id][2]))
+                        is not None
+                        else None
+                    ),
                     "date_status": publication.get("status", "pending"),
                     "published_time": (
                         publication.get("value")

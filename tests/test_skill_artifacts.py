@@ -845,7 +845,7 @@ def test_migration_failure_rolls_back_and_rerun_is_idempotent(tmp_path: Path, mo
         assert db.table_exists("agent_skill_releases")
         assert (
             db.execute("SELECT MAX(version) FROM ai_actuarial_schema_migrations").fetchone()[0]
-            == 10
+            == postgres.POSTGRES_SCHEMA_VERSION
         )
     finally:
         db.close()
@@ -920,7 +920,7 @@ def test_v7_to_v8_preserves_chat_rag_and_feedback_rows(tmp_path: Path, monkeypat
         )
         assert (
             db.execute("SELECT MAX(version) FROM ai_actuarial_schema_migrations").fetchone()[0]
-            == 10
+            == postgres.POSTGRES_SCHEMA_VERSION
         )
     finally:
         db.close()

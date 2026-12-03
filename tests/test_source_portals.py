@@ -2250,3 +2250,534 @@ def test_deferred_portal_projection_is_receipt_evidence_without_failing_article_
     assert "1 update(s) remain pending" in portal_evidence
     assert "overseas" in portal_evidence
     assert "no serving target received them" in portal_evidence
+
+
+def test_soa_actual_ai_scopes_publish_legacy_research_intake_to_both_sites(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from ai_actuarial import collection_catalog as catalog
+    from ai_actuarial import local_collection_target_worker as worker
+    from ai_actuarial import publication_date_hub
+    from ai_actuarial.api.services.read import list_source_portals
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _write_original
+
+    # Public fields retained in the local SOA discovery queue.
+    parent = "https://www.soa.org/resources/research-reports/2025/provider-use-ai-healthcare/"
+    public_files = "https://www.soa.org/globalassets/assets/files/resources/research-report/2025/"
+    original = public_files + "2025-10-provider-use-ai-healthcare.pdf"
+    supplement = public_files + "provider-use-ai-healthcare-sc.pdf"
+    title = "Provider Use of AI in Healthcare"
+    queued = [
+        {"url": url, "kind": "document", "depth": 2, "referrer": parent, "title": title}
+        for url in (original, supplement)
+    ]
+    day, run_id = "2026-12-02", "a" * 64
+    stamp = f"{day}T14:00:00+00:00"
+    seen = {"china": f"{day}T14:02:00+00:00", "overseas": f"{day}T14:03:00+00:00"}
+    config = {"targets": {target: {"host": target} for target in seen}}
+    dbs = {target: postgres_url_for_path(tmp_path / target / "site") for target in seen}
+    state = {"target_acks": {}}
+    inventory = {}
+    runtime._retain_legacy_catalog_work(runtime.SITES["soa"], {"queue": queued}, inventory)
+    frontier = runtime._catalog_frontier(inventory, {}, {}, day)
+    assert {row["url"] for row in frontier} == {original, supplement}
+    assert all(row["discovery_metadata"]["catalog_lane"] == "history" for row in frontier)
+    assert all(
+        candidate["sources"][0]["parent_url"] == parent
+        for candidate in inventory["candidates"].values()
+    )
+    assert inventory["candidates"][original]["generation"] == "legacy"
+    [stop] = [row for row in frontier if row["url"] == supplement]
+    stop.update(attempts=1, last_error="HTTP Error 404 while reading an isolated fixture")
+    scopes = [
+        {
+            "scope_id": catalog.scope_key(scope),
+            "url": scope.url,
+            "status": "complete",
+            "snapshot_id": run_id,
+            "previous_snapshot_id": None,
+            "observation_run_id": run_id,
+            "observation_owner": "soa",
+            "page_count": 1,
+            "entry_count": 1,
+        }
+        for scope in runtime.SITE_SKILLS["soa"][1]
+    ]
+    assert len(scopes) == 2
+    assert {runtime.source_portal_for_observation("soa", scope["url"]) for scope in scopes} == {
+        "soa-artificial-intelligence"
+    }
+    inventory["candidates"][original]["state"] = "captured"
+    cursor = runtime._queue_identity(next(row for row in frontier if row["url"] == original))
+    crawler = runtime._new_crawler(tmp_path)
+    crawler._account_http(original)
+    run = runtime._catalog_run_summary(
+        inventory,
+        {
+            "site_id": "soa",
+            "run_id": run_id,
+            "date_local": day,
+            "observed_at": stamp,
+            "status": "complete",
+            "observation_only": False,
+            "scopes": scopes,
+            "changes": [],
+        },
+        crawler,
+        capture_state={"queue": [stop], "history_progress": {"after": cursor, "finished": 1}},
+    )
+    run["collection_progress"] = {
+        "changed": {"attempted": 0, "finished": 0, "retries": 0, "failed": 0, "requests": 0},
+        "history": {"attempted": 1, "finished": 1, "retries": 0, "failed": 0, "requests": 1},
+    }
+    raw, markdown = b"%PDF-1.4\nIsolated SOA original fixture\n", "Actuarial research"
+    sha = hashlib.sha256(raw).hexdigest()
+    markdown_sha = hashlib.sha256(markdown.encode()).hexdigest()
+    artifact = tmp_path / "provider.pdf"
+    artifact.write_bytes(raw)
+    file_identity = {
+        "url": original,
+        "raw_sha256": sha,
+        "content_version_id": 1,
+    }
+    article_key = runtime._file_key(original, sha)
+    article = {
+        **file_identity,
+        "site_id": "soa",
+        "detected_kind": "pdf",
+        "artifact_path": str(artifact),
+        "hub_version": {**file_identity, "blob_available": True, "markdown_sha256": markdown_sha},
+        "catalog_material_origin": {
+            "run_id": run_id,
+            "observed_at": stamp,
+            "site_id": "soa",
+            "date_local": day,
+            "new_version": "1",
+        },
+    }
+    state["articles"] = {article_key: article}
+    inventory["candidates"][original].update(state="captured", article_key=article_key)
+
+    def storage(target):
+        return Storage(dbs[target], data_root=tmp_path / target)
+
+    def invoke(_config, target, payload):
+        def factory():
+            return storage(target)
+
+        if payload["operation"] == "sync_source_portals":
+            return worker.apply_source_portals(payload, storage_factory=factory)
+        assert payload["operation"] == "read_catalog_material_receipts"
+        return worker.read_catalog_material_receipts(payload, storage_factory=factory)
+
+    monkeypatch.setattr(runtime, "_invoke_target_worker", invoke)
+    monkeypatch.setattr(
+        runtime, "catalog_material_members", lambda *_: {"1": {"relationship_pending": False}}
+    )
+    monkeypatch.setattr(publication_date_hub, "catalog_original_publications", lambda *_: {})
+    for target in seen:
+        with closing(storage(target)) as store:
+            _write_original(
+                store,
+                original,
+                raw,
+                {"content_version_id": 1, "raw_sha256": sha},
+                seen[target],
+                title=title,
+                markdown=markdown,
+            )
+        key = runtime._target_ack_key(target, file_identity)
+        state["target_acks"][key] = {
+            "status": "acknowledged",
+            "ack": {"first_seen": seen[target]},
+            "ready_pending": False,
+        }
+    [event] = runtime._catalog_material_events(
+        state,
+        inventory,
+        {"downloads": [article]},
+        {"database": {"new_version_ids": [1]}},
+        config,
+        None,
+        preview=False,
+        current_run_id=run_id,
+    )
+    assert {target: row["first_seen"] for target, row in event["targets"].items()} == seen
+    assert all(row["material_status"] == "confirmed" for row in event["targets"].values())
+    run["material_events"] = [event]
+    root = tmp_path / "receipts"
+    stages = {"catalog": runtime._receipt_stage("succeeded")}
+    receipt = runtime._write_receipt(root, day, "soa", stages, [], None, catalog_run=run)
+    flow = runtime._load_flow_module()
+    path = root / day / "soa.json"
+    stored = path.read_bytes()
+    report = flow.make_report(dt.date.fromisoformat(day), flow.read_receipts(root))
+    assert report["material_intake"]["sites"]["soa"]["targets"] == {
+        target: {"new": 0, "backfill": 0, "other": 1} for target in seen
+    }
+
+    for _ in range(2):
+        runtime._queue_source_catalog_runs(state, root, receipt["catalog_runs"])
+        sync = runtime._sync_source_portals(state, config, None)
+        assert sync["status"] == "succeeded", sync
+    for db in dbs.values():
+        cards = {row["portal_key"]: row for row in list_source_portals(db_path=db)["portals"]}
+        [ordinary] = cards["soa-research-topics"]["catalog_runs"]
+        [ai] = cards["soa-artificial-intelligence"]["catalog_runs"]
+        assert ordinary["run_id"] == ai["run_id"] == run_id
+        assert ordinary["baseline"] == "not_recorded" and ai["baseline"] == "first"
+        for projected in (ordinary, ai):
+            assert projected["history_cursor"] == cursor
+            assert projected["history_remaining"] == 1
+            assert projected["progress"] == run["collection_progress"]
+        assert ordinary["discoveries"] == []
+        [original_row] = ordinary["originals"]
+        assert (original_row["url"], original_row["lane"]) == (original, "history")
+        assert ordinary["targets"] == {
+            target: [{"url": original, "material_id": "1", "timing": "other", "first_seen_utc": at}]
+            for target, at in seen.items()
+        }
+        assert ordinary["stops"] == [
+            {"url": supplement, "reason": "download_failed", "http_status": 404}
+        ]
+        assert ai["originals"] == ai["stops"] == []
+        assert ai["targets"] == {"china": [], "overseas": []}
+    assert path.read_bytes() == stored
+
+
+@pytest.mark.parametrize("parent_type", ["none", "conflicting", "foreign", "ordinary", "ai"])
+def test_soa_stops_can_add_a_projection_only_with_known_source(tmp_path, parent_type):
+    ai, ordinary = "soa-artificial-intelligence", "soa-research-topics"
+    ai_scopes = runtime.SITE_SKILLS["soa"][1]
+    parent = "https://www.soa.org/resources/research-reports/2025/provider-use-ai-healthcare/"
+    url = "https://www.soa.org/globalassets/assets/files/provider-use-ai-healthcare.pdf"
+    generic_stop = {"url": url, "lane": "history", "attempts": 1, "error": "HTTP Error 404"}
+    if parent_type == "ordinary":
+        generic_stop["parent_url"] = parent
+    elif parent_type == "ai":
+        generic_stop["parent_url"] = ai_scopes[0].url
+    elif parent_type == "foreign":
+        generic_stop["parent_url"] = "https://actuaries.org/publications/papers/"
+    elif parent_type == "conflicting":
+        generic_stop["sources"] = [{"parent_url": value} for value in (parent, ai_scopes[0].url)]
+    run = {
+        "site_id": "soa",
+        "run_id": "c" * 64,
+        "date_local": "2026-12-02",
+        "observed_at": "2026-12-02T14:00:00+00:00",
+        "status": "complete",
+        "observation_only": False,
+        "scopes": [
+            {"url": scope.url, "status": "complete", "snapshot_id": "c" * 64} for scope in ai_scopes
+        ],
+        "changes": [],
+        "material_events": [],
+        "collection_stops": [generic_stop],
+    }
+    state = {}
+    runtime._queue_source_catalog_runs(state, tmp_path, [run])
+    cards = {
+        record["portal_key"]: record
+        for record in state["pending_source_portal_catalog_runs"].values()
+    }
+    assert set(cards) == ({ai, ordinary} if parent_type == "ordinary" else {ai})
+    expected = [{"url": url, "reason": "download_failed", "http_status": 404}]
+    assert cards[ai]["baseline"] == "first"
+    assert cards[ai]["stops"] == (expected if parent_type == "ai" else [])
+    if parent_type == "ordinary":
+        assert cards[ordinary]["baseline"] == "not_recorded"
+        assert cards[ordinary]["stops"] == expected
+        assert cards[ordinary]["originals"] == []
+
+
+def test_soa_topic_intake_keeps_the_exact_originals_source_portal(tmp_path):
+    from ai_actuarial.source_portals import SOURCE_PORTALS_BY_KEY
+
+    ai_key, general_key = "soa-artificial-intelligence", "soa-research-topics"
+    ai_url, general_url = (SOURCE_PORTALS_BY_KEY[key].url for key in (ai_key, general_key))
+    report_url = (
+        "https://www.soa.org/resources/research-reports/2026/ai-defined-contribution-plans/"
+    )
+    general_report = "https://www.soa.org/resources/research-reports/2026/pension-risk/"
+    day, stamp, run_id = "2026-12-02", "2026-12-02T14:00:00+00:00", "a" * 64
+
+    def event(url, parent, version, target):
+        return {
+            "event": "intake",
+            "url": url,
+            "version_id": version,
+            "material_id": version,
+            "raw_sha256": version * 64,
+            "sources": [{"parent_url": parent, "run_id": run_id}],
+            "targets": {
+                target: {
+                    "status": "acknowledged",
+                    "material_status": "confirmed",
+                    "first_seen": stamp,
+                    "first_seen_local_date": day,
+                    "receipt_id": f"{target}:{version}",
+                }
+            },
+        }
+
+    run = {
+        "site_id": "soa",
+        "run_id": run_id,
+        "date_local": day,
+        "observed_at": stamp,
+        "status": "complete",
+        "observation_only": False,
+        "changes": [],
+        "scopes": [{"url": url, "status": "complete"} for url in (ai_url, general_url)],
+        "material_events": [
+            event(report_url, ai_url, "1", "china"),
+            event(general_report, general_url, "2", "overseas"),
+            {**event(report_url, general_url, "3", "china"), "targets": {}},
+        ],
+    }
+    state = {}
+    runtime._queue_source_catalog_runs(state, tmp_path, [run])
+    cards = state["pending_source_portal_catalog_runs"]
+    for key, url, target, other in (
+        (ai_key, report_url, "china", "overseas"),
+        (general_key, general_report, "overseas", "china"),
+    ):
+        card = cards[f"{key}|{run_id}"]
+        assert [row["url"] for row in card["originals"]] == (
+            [url] if key == ai_key else [url, report_url]
+        )
+        assert [row["url"] for row in card["targets"][target]] == [url]
+        assert card["targets"][other] == []
+
+
+@pytest.mark.parametrize(
+    ("error", "requests", "summary", "reason", "status"),
+    [
+        (
+            "HTTP Error 404 while reading C:/private/attachment.pdf",
+            2,
+            "download_failed",
+            "download_failed",
+            404,
+        ),
+        (
+            "HTTP Error 404 while reading C:/private/attachment.pdf",
+            30,
+            "download_failed",
+            "download_failed",
+            404,
+        ),
+        ("read timeout from local state", 2, "download_failed", "download_failed", None),
+        (None, 30, "budget", "budget", None),
+        (None, 2, "empty", "pending", None),
+    ],
+)
+def test_source_and_weekly_projections_keep_public_collection_stop_reason(
+    tmp_path, error, requests, summary, reason, status
+):
+    from ai_actuarial.local_weekly_publication import _snapshot_material_intake
+    from ai_actuarial.source_portal_daily import validate_catalog_projection
+
+    url = "https://www.blackactuaries.org/public-meeting.pdf"
+    day, stamp, run_id = "2026-12-02", "2026-12-02T14:00:00+00:00", "a" * 64
+    stop = {"url": url, "error": error, "lane": "changed", "attempts": 1}
+    run = {
+        "site_id": "iaba",
+        "run_id": run_id,
+        "date_local": day,
+        "observed_at": stamp,
+        "status": "complete",
+        "observation_only": False,
+        "changes": [],
+        "material_events": [],
+        "request_count": requests,
+        "request_limit": 30,
+        "collection_stops": [stop],
+    }
+    state = {}
+    runtime._queue_source_catalog_runs(state, tmp_path, [run])
+    [projected] = state["pending_source_portal_catalog_runs"].values()
+    expected = {"url": url, "reason": reason}
+    if status:
+        expected["http_status"] = status
+    assert projected["reason"] == summary and projected["stops"] == [expected]
+    validate_catalog_projection(projected, {"iaba-official-site"})
+    if status == 404 and requests == 2:
+        with pytest.raises(ValueError, match="invalid public collection stop reason"):
+            validate_catalog_projection(
+                {**projected, "stops": [{**expected, "error": error}]}, {"iaba-official-site"}
+            )
+    flow = runtime._load_flow_module()
+    ledger = flow._catalog_week(
+        dt.date.fromisoformat(day), {(day, "iaba"): {"catalog_runs": [run]}}
+    )
+    weekly = _snapshot_material_intake(ledger, [], [], {})
+    assert weekly["rounds"][0]["collection_stops"] == [
+        {**expected, "lane": "changed", "attempts": 1}
+    ]
+    assert run["collection_stops"] == [stop] and stop["error"] == error
+
+
+def test_catalog_source_runs_read_back_on_both_sites_with_replay(tmp_path, monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial.api.services.read import list_source_portals
+    from ai_actuarial.local_collection_target_worker import apply_source_portals
+    from ai_actuarial.source_portals import SOURCE_PORTALS_BY_KEY, source_portal_cards
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    urls = {
+        target: postgres_url_for_path(tmp_path / target / "index.db")
+        for target in ("china", "overseas")
+    }
+    config = {"targets": {target: {"host": target} for target in urls}}
+    options = [
+        ("iaba", "iaba-official-site"),
+        ("eaa", "eaa-official-site"),
+        ("istituto-italiano-degli-attuari", "istituto-historical-site"),
+    ]
+    runs = []
+    for index, (site, key) in enumerate(options):
+        url = SOURCE_PORTALS_BY_KEY[key].url
+        stamp = "2026-12-01T11:00:00+00:00"
+        blocked = site == "istituto-italiano-degli-attuari"
+        scope = {"status": "pending" if blocked else "complete", "url": url, "scope_id": str(index)}
+        if blocked:
+            scope.update(
+                error="ValueError: publisher entry is an incomplete archive demo", resume_url=url
+            )
+        runs.append(
+            {
+                "site_id": site,
+                "run_id": str(index + 1) * 64,
+                "date_local": "2026-12-01",
+                "observed_at": stamp,
+                "status": scope["status"],
+                "observation_only": False,
+                "scopes": [scope],
+                "history_remaining": 0 if not blocked else None,
+                "request_count": 1,
+                "request_limit": 30,
+                "changes": (
+                    []
+                    if blocked
+                    else [{"url": url + "study.pdf", "kind": "file", "change": "new_url"}]
+                ),
+                "material_events": [],
+            }
+        )
+    state = {}
+    iaba = runs[0]
+    observed_on, confirmed_on = iaba["date_local"], "2026-12-02"
+    first_seen = f"{confirmed_on}T18:00:00+00:00"
+    iaba_original = {
+        "event": "intake",
+        "version_id": "1",
+        "material_id": "1",
+        "url": iaba["changes"][0]["url"],
+        "raw_sha256": "a" * 64,
+        "origin": {
+            field: iaba[field] for field in ("run_id", "site_id", "date_local", "observed_at")
+        },
+        "targets": {"china": {"status": "not_sent", "material_status": "pending"}},
+    }
+    iaba["material_events"].append(iaba_original)
+    runtime._queue_source_catalog_runs(state, tmp_path, runs)
+    original = dict(state["pending_source_portal_catalog_runs"])
+    failed = False
+
+    def stream(_config, target, updates, *, catalog_runs=None):
+        nonlocal failed
+        if catalog_runs and target == "overseas" and not failed:
+            failed = True
+            raise OSError("isolated target unavailable")
+        return apply_source_portals(
+            {
+                "target": target,
+                "cards": source_portal_cards(),
+                "updates": updates,
+                **({"catalog_runs": catalog_runs} if catalog_runs else {}),
+            },
+            storage_factory=lambda: Storage(urls[target]),
+        )
+
+    monkeypatch.setattr(runtime, "_stream_source_portals", stream)
+    assert runtime._sync_source_portals(state, config, None)["status"] == "partial"
+    assert state["pending_source_portal_catalog_runs"] == original
+    result = runtime._sync_source_portals(state, config, None)
+    assert result["status"] == "succeeded", result["errors"]
+    assert not state["pending_source_portal_catalog_runs"]
+    for db in urls.values():
+        cards = {card["portal_key"]: card for card in list_source_portals(db_path=db)["portals"]}
+        for source, portal in options:
+            [projected] = cards[portal]["catalog_runs"]
+            assert projected["site_id"] == source
+            assert projected["targets"] == {"china": [], "overseas": []}
+            if source == "istituto-italiano-degli-attuari":
+                assert projected["reason"] == "placeholder" and projected["stops"]
+                assert not projected["discoveries"]
+            else:
+                assert projected["reason"] == "empty" and projected["discoveries"]
+
+    flow = runtime._load_flow_module()
+    received = {
+        **iaba_original,
+        "followup_at": first_seen,
+        "targets": {
+            "china": {
+                "status": "acknowledged",
+                "material_status": "confirmed",
+                "receipt_id": "china:1",
+                "first_seen": first_seen,
+                "first_seen_local_date": confirmed_on,
+            }
+        },
+    }
+    runtime._atomic_json(
+        tmp_path / flow.CATALOG_FOLLOWUPS_FILE,
+        {"schema_version": 1, "events": {"iaba-study": received}},
+    )
+    runtime._queue_source_catalog_runs(state, tmp_path, [iaba])
+    assert runtime._sync_source_portals(state, config, None)["status"] == "succeeded"
+    for db in urls.values():
+        card = next(
+            card
+            for card in list_source_portals(db_path=db)["portals"]
+            if card["portal_key"] == "iaba-official-site"
+        )
+        [projected] = card["catalog_runs"]
+        assert projected["date_local"] == observed_on and projected["run_id"] == iaba["run_id"]
+        assert projected["reason"] == "readback"
+        assert projected["target_intake_status"] == {"china": "pending", "overseas": "complete"}
+        assert projected["targets"] == {"china": [], "overseas": []}
+        [original] = projected["originals"]
+        assert original["targets"]["china"]["first_seen"] == first_seen
+        assert original["targets"]["china"]["first_seen_local_date"] == confirmed_on
+        assert original["targets"]["china"]["intake_run_pending"] is True
+    receipts = {(observed_on, "iaba"): {"catalog_runs": [iaba]}}
+    followups = {"iaba-study": received}
+    assert not flow._catalog_week(
+        dt.date.fromisoformat(observed_on), receipts, local_days=1, followups=followups
+    )["intakes"]["china"]
+    assert (
+        len(
+            flow._catalog_week(
+                dt.date.fromisoformat(confirmed_on), receipts, local_days=1, followups=followups
+            )["intakes"]["china"]
+        )
+        == 1
+    )
+    week = (
+        dt.datetime(2026, 11, 30, tzinfo=dt.timezone.utc),
+        dt.datetime(2026, 12, 7, tzinfo=dt.timezone.utc),
+    )
+    assert (
+        len(
+            flow._catalog_week(week[1].date(), receipts, utc_period=week, followups=followups)[
+                "intakes"
+            ]["china"]
+        )
+        == 1
+    )

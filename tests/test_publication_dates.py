@@ -2371,33 +2371,37 @@ def test_generated_weekly_freezes_current_version_after_normal_same_week_replace
     site_with_dates,
 ):
     storage, db, capture, sync = site_with_dates
+    first = "2026-12-07T12:00:00+00:00"
+    revised = "2026-12-09T12:00:00+00:00"
+    period = {"period_start": "2026-12-07T00:00:00Z", "period_end": "2026-12-14T00:00:00Z"}
+    closed = datetime.fromisoformat(period["period_end"])
     original = capture(URL, "2026-11-08")
     replacement = capture(URL, "2024-10-01")
-    _write_original(storage, URL, *original, V1_SEEN)
+    _write_original(storage, URL, *original, first)
     sync(limit=1)
     old = generate_weekly_update_summary(
         db_path=db,
         storage=storage,
-        now=WEEK_CLOSE,
-        **{**WEEK, "period_start": "2026-11-22T00:00:00Z"},
+        now=closed,
+        **{**period, "period_start": "2026-12-06T00:00:00Z"},
     )
     assert (
         old["metadata"]["weekly_original_dates_v1"][URL]["version"]["version_id"]
         == original[1]["content_version_id"]
     )
-    _write_original(storage, URL, *replacement, V2_SEEN)
+    _write_original(storage, URL, *replacement, revised)
     sync(after=1)
     current = storage.get_file_with_catalog(URL)
     assert (current["sha256"], current["first_seen"], current["last_seen"]) == (
         replacement[1]["raw_sha256"],
-        V1_SEEN,
-        V2_SEEN,
+        first,
+        revised,
     )
-    newer = generate_weekly_update_summary(db_path=db, storage=storage, now=WEEK_CLOSE, **WEEK)
-    assert newer["files"][0]["first_seen"] == V1_SEEN
-    for snapshot, expected, day, timing, first in (
-        (newer, replacement, "2024-10-01", "backfill", V2_SEEN),
-        (old, original, "2026-11-08", "new", V1_SEEN),
+    newer = generate_weekly_update_summary(db_path=db, storage=storage, now=closed, **period)
+    assert newer["files"][0]["first_seen"] == first
+    for snapshot, expected, day, timing, version_seen in (
+        (newer, replacement, "2024-10-01", "backfill", revised),
+        (old, original, "2026-11-08", "new", first),
     ):
         version_id = expected[1]["content_version_id"]
         frozen = snapshot["metadata"]["weekly_original_dates_v1"][URL]
@@ -2408,14 +2412,63 @@ def test_generated_weekly_freezes_current_version_after_normal_same_week_replace
                 item["published_time"],
                 item["timing"],
                 item["first_seen"],
-            ) == (version_id, day, timing, first)
-            assert item["snapshot_first_seen"] == V1_SEEN
+            ) == (version_id, day, timing, version_seen)
+            assert item["snapshot_first_seen"] == first
     assert (
         get_weekly_update_summary_files(db_path=db, snapshot_id=newer["id"], published_only=True)[
             "backfill_count"
         ]
         == 1
     )
+    from ai_actuarial.local_weekly_publication import _snapshot_material_intake
+
+    flow = runtime._load_flow_module()
+    for same_identity in (True, False):
+        ids = [str(item[1]["content_version_id"]) for item in (original, replacement)]
+        receipts = {}
+        for index, ((_, version), seen) in enumerate(
+            zip((original, replacement), (first, revised), strict=True)
+        ):
+            run_id, day = str(index + 1) * 64, seen[:10]
+            run = {
+                "run_id": run_id,
+                "observed_at": seen,
+                "status": "complete",
+                "observation_only": False,
+                "changes": [],
+                "material_events": [
+                    {
+                        "event": "intake" if index == 0 else "revision",
+                        "version_id": ids[index],
+                        "material_id": ids[0] if same_identity else ids[index],
+                        "url": URL,
+                        "raw_sha256": version["raw_sha256"],
+                        "targets": {
+                            "china": {
+                                "status": "acknowledged",
+                                "material_status": "confirmed",
+                                "receipt_id": f"china:{ids[index]}",
+                                "first_seen": seen,
+                                "first_seen_local_date": day,
+                                "version_first_seen": seen,
+                            }
+                        },
+                    }
+                ],
+            }
+            receipts[(day, "soa")] = {"catalog_runs": [run]}
+        utc_period = tuple(
+            datetime.fromisoformat(period[key]) for key in ("period_start", "period_end")
+        )
+        week = flow._catalog_week(
+            datetime.fromisoformat(revised).date(), receipts, utc_period=utc_period
+        )
+        projected = _snapshot_material_intake(
+            week, newer["files"], [URL], newer["metadata"]["weekly_original_dates_v1"]
+        )
+        assert projected["file_count"] == projected["material_count"] == 1
+        assert projected["materials"][0]["first_seen_utc"] == first
+        assert projected["recommended_material_ids"] == [ids[0]]
 
 
 def test_versioned_snapshot_freezes_late_members_before_their_date_delivery(site_with_dates):

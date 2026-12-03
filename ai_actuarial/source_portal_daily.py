@@ -176,6 +176,132 @@ def validate_daily_evidence(evidence: dict[str, Any]) -> tuple[dt.datetime, dt.d
     return captured_at.astimezone(dt.timezone.utc), acquired_on, hashlib.sha256(encoded).hexdigest()
 
 
+def _public_http_status(error: str) -> int | None:
+    match = re.match(r"^(?:\w+: )?HTTP(?: Error)? ([45]\d{2})\b", error)
+    return int(match[1]) if match else None
+
+
+def public_scope_stop(scope: dict[str, Any]) -> dict[str, Any]:
+    stop = {"url": scope.get("resume_url") or scope["url"], "reason": "pending"}
+    error = scope.get("error") or ""
+    if "incomplete archive demo" in error:
+        stop["reason"] = "placeholder"
+    elif error.startswith("RequestBudgetExceeded:"):
+        stop["reason"] = "budget"
+    elif status := _public_http_status(error):
+        stop.update(reason="check_failed", http_status=status)
+    return stop
+
+
+def public_collection_stop(stop: dict[str, Any], *, budget_reached: bool) -> dict[str, Any]:
+    error = stop.get("error")
+    if error:
+        public = {"url": stop["url"], "reason": "download_failed"}
+        if status := _public_http_status(error):
+            public["http_status"] = status
+        return public
+    return {"url": stop["url"], "reason": "budget" if budget_reached else "pending"}
+
+
+def validate_catalog_projection(run: dict[str, Any], portal_keys: set[str]) -> None:
+    """Validate the separate source-log projection without changing raw daily evidence v1."""
+    if not isinstance(run, dict) or set(run) - {"target_intake_status"} != {
+        "schema_version",
+        "portal_key",
+        "run_id",
+        "date_local",
+        "observed_at",
+        "projected_at",
+        "site_id",
+        "baseline",
+        "reason",
+        "history_remaining",
+        "history_cursor",
+        "progress",
+        "discoveries",
+        "originals",
+        "targets",
+        "request_count",
+        "request_limit",
+        "stops",
+    }:
+        raise ValueError("invalid source catalog projection shape")
+    if (
+        type(run["schema_version"]) is not int
+        or run["schema_version"] != 1
+        or run["portal_key"] not in portal_keys
+        or not re.fullmatch(r"[0-9a-f]{64}", run["run_id"])
+        or run["baseline"] not in {"first", "changed", "unchanged", "partial", "not_recorded"}
+        or run["reason"]
+        not in {
+            None,
+            "pending",
+            "placeholder",
+            "budget",
+            "readback",
+            "observed",
+            "empty",
+            "unrecorded",
+            "download_failed",
+            "check_failed",
+        }
+        or any(
+            type(run[key]) is not int or run[key] < 0 for key in ("request_count", "request_limit")
+        )
+        or run["request_count"] > run["request_limit"]
+        or source_portal_for_observation(run["site_id"], "") is None
+    ):
+        raise ValueError("invalid source catalog projection identity or status")
+    observed = dt.datetime.fromisoformat(run["observed_at"])
+    projected = dt.datetime.fromisoformat(run["projected_at"])
+    dt.date.fromisoformat(run["date_local"])
+    if observed.tzinfo is None or projected.tzinfo is None or projected < observed:
+        raise ValueError("invalid source catalog projection timestamp")
+    if set(run["targets"]) != {"china", "overseas"}:
+        raise ValueError("invalid source catalog target lists")
+    if "target_intake_status" in run:
+        statuses = run["target_intake_status"]
+        if (
+            not isinstance(statuses, dict)
+            or set(statuses) != set(run["targets"])
+            or any(
+                value not in ("complete", "pending", "not_recorded") for value in statuses.values()
+            )
+        ):
+            raise ValueError("invalid source catalog target intake status")
+    for field, rows in (
+        *((field, run[field]) for field in ("discoveries", "originals", "stops")),
+        *(("target", rows) for rows in run["targets"].values()),
+    ):
+        if not isinstance(rows, list):
+            raise ValueError(f"invalid source catalog {field} list")
+        for row in rows:
+            if field == "stops" and (
+                set(row) - {"url", "reason", "http_status"}
+                or row.get("reason")
+                not in {None, "pending", "budget", "placeholder", "download_failed", "check_failed"}
+                or (
+                    "http_status" in row
+                    and (
+                        type(row["http_status"]) is not int
+                        or not 400 <= row["http_status"] <= 599
+                        or row.get("reason") not in {"download_failed", "check_failed"}
+                    )
+                )
+            ):
+                raise ValueError("invalid public collection stop reason")
+            url = urlsplit(row["url"])
+            if (
+                url.scheme not in {"http", "https"}
+                or not url.hostname
+                or url.username
+                or url.password
+            ):
+                raise ValueError(f"invalid source catalog {field} URL")
+    if len(json.dumps(run, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 2_000_000:
+        raise ValueError("source catalog projection exceeds its byte limit")
+
+
 def daily_description(
     evidence: list[dict[str, Any]],
     previous: list[dict[str, Any]],
