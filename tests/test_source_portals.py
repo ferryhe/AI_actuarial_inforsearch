@@ -2509,14 +2509,13 @@ def test_catalog_source_runs_read_back_on_both_sites_with_replay(tmp_path, monke
         )
         [projected] = card["catalog_runs"]
         assert projected["date_local"] == observed_on and projected["run_id"] == iaba["run_id"]
-        assert projected["reason"] is None
-        assert projected["targets"]["overseas"] == []
-        [material] = projected["targets"]["china"]
+        assert projected["reason"] == "readback"
+        assert projected["target_intake_status"] == {"china": "pending", "overseas": "complete"}
+        assert projected["targets"] == {"china": [], "overseas": []}
         [original] = projected["originals"]
-        assert (
-            material["first_seen_utc"] == original["targets"]["china"]["first_seen"] == first_seen
-        )
+        assert original["targets"]["china"]["first_seen"] == first_seen
         assert original["targets"]["china"]["first_seen_local_date"] == confirmed_on
+        assert original["targets"]["china"]["intake_run_pending"] is True
     receipts = {(observed_on, "iaba"): {"catalog_runs": [iaba]}}
     followups = {"iaba-study": received}
     assert not flow._catalog_week(
