@@ -1614,6 +1614,7 @@ def test_schema_cli_plans_all_migrations_for_an_empty_postgresql_schema(tmp_path
         "0008_agent_skill_releases.sql",
         "0009_report_materials.sql",
         "0010_publication_dates.sql",
+        "0011_source_portal_catalog_runs.sql",
     ][:POSTGRES_SCHEMA_VERSION]
     assert database_url not in plan_result.stdout
 
