@@ -39,7 +39,7 @@ export function parseDatabaseQueryState(search: string): DatabaseQueryState {
   const view = params.get("view") === "files" || snapshotId || intakeRange || params.get("include_deleted") === "true"
     ? "files"
     : "materials";
-  const defaultOrderBy = snapshotId ? "snapshot_order" : intakeRange ? "first_seen" : view === "materials" ? "publication_date" : "last_seen";
+  const defaultOrderBy = snapshotId ? "snapshot_order" : intakeRange ? "first_seen" : view === "materials" ? "first_seen" : "last_seen";
   const orderBy = VALID_SORT_FIELDS.includes(rawOrderBy as SortField) && (rawOrderBy !== "snapshot_order" || snapshotId)
     ? rawOrderBy as SortField
     : defaultOrderBy;
