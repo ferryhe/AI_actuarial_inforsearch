@@ -3534,7 +3534,7 @@ class Storage:
                     if material_view:
                         row["published_time"] = row["publication_date"]
                 elif (
-                    publication_order
+                    publication_query
                     and not snapshot_id
                     and row["local_path"]
                     and not row["deleted_at"]

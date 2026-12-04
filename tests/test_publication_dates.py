@@ -3496,6 +3496,13 @@ def test_publication_order_uses_reviewed_catalog_dates_before_date_replay(
             rows = list_files(db_path=db, query=query)["files"]
             assert [(row["url"], row["publication_date"]) for row in rows] == order
 
+    for order_by in ("publication_date", "first_seen"):
+        rows, total = storage.query_files_with_catalog(
+            order_by=order_by, published_time_from="2023-01-01", published_time_before="2027-01-01"
+        )
+        assert total == 1
+        assert [(row["url"], row["publication_date"]) for row in rows] == expected[:1]
+
 
 @pytest.mark.parametrize("intro_date_evidence", (True, False))
 def test_introduction_search_keeps_material_date_and_original_url(
