@@ -3,6 +3,7 @@
 import json
 import re
 from datetime import date, datetime
+from typing import Any, Mapping
 from urllib.parse import urljoin, urlsplit
 
 from pypdf.errors import PyPdfError
@@ -130,6 +131,33 @@ def normalize_date(value):
         day, month, year = match.groups()
         return normalize_date(f"{month} {day}, {year}")
     return None
+
+
+def reviewed_catalog_publication_date(row: Mapping[str, Any], reviewed: Any = None) -> str | None:
+    """Read a reviewed publication date that agrees with the catalog record."""
+    value = row.get("published_time")
+    enrichment = (row.get("bilingual_metadata") or {}).get("hub_enrichment")
+    facts = enrichment.get("date_facts") if isinstance(enrichment, dict) else None
+    fact = facts.get("publication_date") if isinstance(facts, dict) else None
+    if (
+        isinstance(reviewed, dict)
+        and "catalog_date" in reviewed
+        and reviewed["catalog_date"] == value
+        and re.fullmatch(r"https?://[^\s]+", str(reviewed.get("source_url") or ""))
+    ):
+        fact, value = reviewed, reviewed.get("value")
+    if not isinstance(value, str) or len(value) not in _PRECISION:
+        return None
+    if not (
+        isinstance(fact, dict)
+        and fact.get("semantic") == "publication"
+        and fact.get("precision") == _PRECISION[len(value)]
+        and fact.get("value") == value
+        and isinstance(fact.get("evidence"), str)
+        and fact["evidence"].strip()
+    ):
+        return None
+    return value if normalize_date(value) == value else None
 
 
 def _fact(semantic, value, excerpt, location, scope="original"):

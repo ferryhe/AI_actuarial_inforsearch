@@ -84,7 +84,7 @@ def _write_original(
             {
                 "publication_date": {
                     "value": date,
-                    "precision": "day",
+                    "precision": {4: "year", 7: "month", 10: "day"}[len(date)],
                     "semantic": "publication",
                     "evidence": f"Published: {date}",
                 }
@@ -3466,6 +3466,42 @@ def test_material_order_uses_verified_dates_across_pages(site_with_dates):
         )["files"][0]["url"]
         == URL + "old"
     )
+
+
+def test_publication_order_uses_reviewed_catalog_dates_before_date_replay(
+    site_with_dates,
+):
+    storage, db, capture, _ = site_with_dates
+    old, new, unreviewed = (URL + name for name in ("old", "new", "unreviewed"))
+    for url, value in (
+        (old, "2023-03-28"),
+        (new, "2026-11"),
+        (unreviewed, "2025-02-20"),
+    ):
+        raw, receipt = capture(url, value if url != unreviewed else "Unknown")
+        _write_original(storage, url, raw, receipt, V2_SEEN, date=value, bind=url != unreviewed)
+
+    expected = [(old, "2023-03-28"), (new, "2026-11"), (unreviewed, None)]
+    for url, value in expected:
+        assert get_file_detail(db_path=db, url=url)["publication_date"] == value
+
+    for view in ("materials", "files"):
+        for direction, order in (
+            ("asc", expected),
+            ("desc", [expected[1], expected[0], expected[2]]),
+        ):
+            query = parse_file_list_query(
+                {"view": view, "order_by": "publication_date", "order_dir": direction}
+            )
+            rows = list_files(db_path=db, query=query)["files"]
+            assert [(row["url"], row["publication_date"]) for row in rows] == order
+
+    for order_by in ("publication_date", "first_seen"):
+        rows, total = storage.query_files_with_catalog(
+            order_by=order_by, published_time_from="2023-01-01", published_time_before="2027-01-01"
+        )
+        assert total == 1
+        assert [(row["url"], row["publication_date"]) for row in rows] == expected[:1]
 
 
 @pytest.mark.parametrize("intro_date_evidence", (True, False))

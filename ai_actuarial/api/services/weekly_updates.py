@@ -6,7 +6,10 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
-from ai_actuarial.publication_dates import NEW_PUBLICATION_MAX_AGE_DAYS, normalize_date
+from ai_actuarial.publication_dates import (
+    NEW_PUBLICATION_MAX_AGE_DAYS,
+    reviewed_catalog_publication_date,
+)
 from ai_actuarial.shared_runtime import coerce_bool, parse_int_clamped
 from ai_actuarial.storage import Storage
 
@@ -169,33 +172,6 @@ def eastern_intake_day(first_seen: str | None) -> date | None:
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
     return timestamp.astimezone(_EASTERN_TIME).date()
-
-
-def reviewed_catalog_publication_date(row: Mapping[str, Any], reviewed: Any = None) -> str | None:
-    """Read a reviewed publication date that agrees with the catalog record."""
-    value = row.get("published_time")
-    enrichment = (row.get("bilingual_metadata") or {}).get("hub_enrichment")
-    facts = enrichment.get("date_facts") if isinstance(enrichment, dict) else None
-    fact = facts.get("publication_date") if isinstance(facts, dict) else None
-    if (
-        isinstance(reviewed, dict)
-        and "catalog_date" in reviewed
-        and reviewed["catalog_date"] == value
-        and re.fullmatch(r"https?://[^\s]+", str(reviewed.get("source_url") or ""))
-    ):
-        fact, value = reviewed, reviewed.get("value")
-    if not isinstance(value, str) or len(value) not in {4, 7, 10}:
-        return None
-    if not (
-        isinstance(fact, dict)
-        and fact.get("semantic") == "publication"
-        and fact.get("precision") == {4: "year", 7: "month", 10: "day"}[len(value)]
-        and fact.get("value") == value
-        and isinstance(fact.get("evidence"), str)
-        and fact["evidence"].strip()
-    ):
-        return None
-    return value if normalize_date(value) == value else None
 
 
 def publication_timing(row: Mapping[str, Any], reviewed: Any = None) -> tuple[str, str | None]:
