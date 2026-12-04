@@ -3499,7 +3499,7 @@ class Storage:
                 "markdown_updated_at": row[21],
                 "rag_chunk_count": row[22] or 0,
                 "rag_indexed_at": row[23],
-                "bilingual_metadata": row[24],
+                "bilingual_metadata": self._decode_bilingual_metadata(row[24]),
             }
             if material_view:
                 file_dict["material_key"] = row[25]
@@ -3508,6 +3508,7 @@ class Storage:
 
         if publication_query or material_view or include_publication_date:
             from .publication_date_site import site_file_date_projection
+            from .publication_dates import reviewed_catalog_publication_date
 
             date_urls = set()
             if files and not self._schema_only and self._conn.table_exists("original_date_events"):
@@ -3532,6 +3533,13 @@ class Storage:
                     row["date_evidence"] = dates
                     if material_view:
                         row["published_time"] = row["publication_date"]
+                elif (
+                    publication_order
+                    and not snapshot_id
+                    and row["local_path"]
+                    and not row["deleted_at"]
+                ):
+                    row["publication_date"] = reviewed_catalog_publication_date(row)
 
         if publication_window:
             start = self._parse_iso_to_utc(published_time_from)
@@ -3555,7 +3563,6 @@ class Storage:
 
         for row in files:
             row["keywords"] = self._decode_public_keywords(row["keywords"])
-            row["bilingual_metadata"] = self._decode_bilingual_metadata(row["bilingual_metadata"])
         return [self._project_source(row) for row in files], total
 
     @staticmethod

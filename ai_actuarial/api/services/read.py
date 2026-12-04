@@ -11,9 +11,9 @@ from ai_actuarial.api.services.weekly_updates import (
     current_utc_iso_week_period,
     eastern_intake_day,
     publication_timing,
-    reviewed_catalog_publication_date,
     weekly_intake,
 )
+from ai_actuarial.publication_dates import reviewed_catalog_publication_date
 from ai_actuarial.shared_runtime import get_categories_config_path, load_yaml, parse_int_clamped
 from ai_actuarial.source_portals import (
     SOA_AI_ENTRY_LINKS,
