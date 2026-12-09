@@ -3318,7 +3318,7 @@ def _capture(
                         "discovery_sites": [site.site_id],
                     }
                 article = state["articles"][key]
-                if article.get("stage") != "complete":
+                if article.get("stage") == "downloaded":
                     article["processing_due"] = True
                 downloads.append(article)
                 completed_lane = record_priority(state["articles"][key], item, raw)
@@ -3902,7 +3902,7 @@ def _capture(
                                     prior["discovery_sites"].append(site.site_id)
                                 retain_directory_period(prior, record)
                             article = state["articles"][key]
-                            if article.get("stage") != "complete":
+                            if article.get("stage") == "downloaded":
                                 article["processing_due"] = True
                             downloads.append(article)
                             item["catalog_result"] = key
@@ -9473,6 +9473,7 @@ def _run_site(
     capture_state = site_state
     selected_url = None
     process_url = None
+    resuming_exact_capture = False
     initial_frontier = None
     catalog_observation = None
     inventory: dict[str, Any] = {}
@@ -9502,6 +9503,10 @@ def _run_site(
             and saved_article.get("stage") != "complete"
         ):
             process_url = saved_article["url"]
+            if saved_article.get("processing_due"):
+                # Resume the verified original before reopening its exact URL frontier.
+                capture_state["completed_frontier"] = False
+                resuming_exact_capture = True
         exact_site = Site(
             site.site_id, site.action, (selected_url,), site.hosts, site.delay, 0, site.page_hints
         )
@@ -9832,7 +9837,11 @@ def _run_site(
     elif captured["budget_exhausted"]:
         source_error = "site reached its bounded HTTP request budget; discovery cursor was retained"
         source_status = "partial"
-    elif not catalog_observation and captured["request_count"] == 0:
+    elif (
+        not catalog_observation
+        and captured["request_count"] == 0
+        and not (resuming_exact_capture and processed["candidate_count"])
+    ):
         source_error = "source made no verified HTTP requests"
         source_status = "failed"
     elif (
@@ -9852,6 +9861,8 @@ def _run_site(
         evidence.append(
             f"HTTP requests={captured['request_count']}/{budget_pause['cap']}; frontier_remaining={captured['frontier_remaining']}; downloaded={len(downloaded)}"
         )
+    elif resuming_exact_capture and processed["candidate_count"]:
+        evidence.append("Resumed a verified exact download without another HTTP request.")
     stages = {
         "downloaded": _receipt_stage(
             source_status,

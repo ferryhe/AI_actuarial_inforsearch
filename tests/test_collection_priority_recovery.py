@@ -298,6 +298,22 @@ def test_every_download_gets_a_processing_attempt_after_restarting(publisher, mo
     assert attempts.count(failed_url) == 2
 
 
+def test_redownloading_a_failed_version_keeps_it_in_normal_retry(publisher):
+    _origin, replies, _sent, work, new_state, capture, state_path, _article = publisher
+    document = REPORTS + "retry.pdf"
+    replies[document] = [(200, "application/pdf", pdf_with_date("November 30, 2026"))] * 2
+    state = new_state([work(document, "changed")])
+    [captured] = capture(state)["downloads"]
+    assert captured.pop("processing_due") is True
+    captured["stage"] = "pending_retry"
+    runtime._atomic_json(state_path, state)
+
+    state = runtime._load_state(state_path)
+    [redownloaded] = capture(state)["downloads"]
+    assert redownloaded["stage"] == "pending_retry"
+    assert "processing_due" not in redownloaded
+
+
 def test_historical_conversion_retry_recovers_under_continuous_priority_pressure(
     tmp_path, monkeypatch
 ):

@@ -1213,24 +1213,19 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
 
 
 @pytest.mark.parametrize(
-    ("site_id", "requested_url", "final_url", "raw", "expected_url", "interrupt_after_capture"),
+    ("site_id", "requested_url", "final_url", "raw", "expected_url", "interrupt_at"),
     [
-        (
-            "iaa",
-            "https://actuaries.org/app/uploads/2026/10/Requested_AI_Paper_Final_Approved.pdf",
-            "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
-            b"%PDF-1.7\nverified same-host redirect payload",
-            "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
-            False,
-        ),
-        (
-            "iaa",
-            "https://actuaries.org/app/uploads/2026/10/Requested_AI_Paper_Final_Approved.pdf",
-            "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
-            b"%PDF-1.7\nverified same-host redirect payload",
-            "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
-            True,
-        ),
+        *[
+            (
+                "iaa",
+                "https://actuaries.org/app/uploads/2026/10/Requested_AI_Paper_Final_Approved.pdf",
+                "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
+                b"%PDF-1.7\nverified same-host redirect payload",
+                "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
+                checkpoint,
+            )
+            for checkpoint in (None, "capture", "frontier")
+        ],
         (
             "conac-mexico",
             "https://www.conacmexico.org.mx/s/RT-de-Fianzas.pdf",
@@ -1238,7 +1233,7 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "69b2c07f9d515c1d9c5ff6e0/1773322401221/RT+de+Fianzas.pdf",
             b"%PDF-1.7\nverified official CONAC mirror payload",
             "https://www.conacmexico.org.mx/s/RT-de-Fianzas.pdf",
-            False,
+            None,
         ),
         (
             "conac-mexico",
@@ -1247,7 +1242,7 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "69b2c07f9d515c1d9c5ff6e0/1773322401221/RT+de+Fianzas.pdf",
             b"%PDF-1.7\nother Squarespace account",
             None,
-            False,
+            None,
         ),
         (
             "conac-mexico",
@@ -1256,10 +1251,17 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "69b2c07f9d515c1d9c5ff6e0/1773322401221/RT+de+Fianzas.pdf",
             b"<html>Attachment unavailable</html>",
             None,
-            False,
+            None,
         ),
     ],
-    ids=["same-host", "restart-after-redirect", "conac-pdf-mirror", "other-tenant", "non-pdf"],
+    ids=[
+        "same-host",
+        "restart-after-redirect",
+        "restart-after-frontier",
+        "conac-pdf-mirror",
+        "other-tenant",
+        "non-pdf",
+    ],
 )
 def test_exact_url_processes_only_approved_document_redirects(
     tmp_path: Path,
@@ -1269,7 +1271,7 @@ def test_exact_url_processes_only_approved_document_redirects(
     final_url: str,
     raw: bytes,
     expected_url: str | None,
-    interrupt_after_capture: bool,
+    interrupt_at: str | None,
 ) -> None:
     monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
     state_path = tmp_path / "runtime-state.json"
@@ -1325,12 +1327,15 @@ def test_exact_url_processes_only_approved_document_redirects(
         "data_root": str(tmp_path / "data"),
     }
     state = runtime._load_state(state_path)
-    if interrupt_after_capture:
+    if interrupt_at:
         save_checkpoint = runtime._atomic_json
 
         def interrupt(path, state):
             save_checkpoint(path, state)
-            if state["articles"]:
+            [replay] = state["sites"][site_id]["exact_replays"].values()
+            if state["articles"] and (
+                interrupt_at == "capture" or replay.get("completed_frontier")
+            ):
                 raise KeyboardInterrupt
 
         with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
@@ -1355,8 +1360,13 @@ def test_exact_url_processes_only_approved_document_redirects(
         [expected_url] if expected_url else []
     )
     assert result["stages"]["downloaded"]["count"] == int(
-        expected_url is not None and not interrupt_after_capture
+        expected_url is not None and interrupt_at is None
     )
+    if interrupt_at:
+        assert result["stages"]["downloaded"]["status"] == "succeeded"
+        assert (
+            "Resumed a verified exact download without another HTTP request." in result["evidence"]
+        )
     if site_id == "conac-mexico":
         assert not runtime._allowed_host(final_url, runtime.SITES[site_id])
 
@@ -1440,8 +1450,13 @@ def test_exact_url_capture_does_not_repair_normal_site_frontier(
     monkeypatch.setattr(runtime, "_new_crawler", lambda _root: crawler)
     processed_urls: list[str | None] = []
 
-    def process_articles(*_args, **kwargs):
+    def process_articles(_site_id, state, *_args, **kwargs):
         processed_urls.append(kwargs["include_url"])
+        [article] = [
+            row for row in state["articles"].values() if row["url"] == kwargs["include_url"]
+        ]
+        article["stage"] = "complete"
+        article.pop("processing_due", None)
         return {
             "candidate_count": 1,
             "new_versions": 1,
