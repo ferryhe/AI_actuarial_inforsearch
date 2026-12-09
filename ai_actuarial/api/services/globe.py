@@ -87,7 +87,9 @@ def read_globe(
                 SELECT f.id, ({_INTAKE_DATE}) AS intake_date, {source_sql()} AS publisher
                 FROM files f LEFT JOIN catalog_items c ON c.file_url = f.url
                 WHERE {visible} AND EXTRACT(YEAR FROM ({_INTAKE_DATE})) = ?
-                AND (? = '' OR strpos(lower(concat_ws(' ', f.title, c.title, f.original_filename)), lower(?)) > 0)
+                AND (? = '' OR strpos(lower(concat_ws(' ', f.title, c.title, f.original_filename,
+                    ai_json_extract(c.bilingual_metadata_json, '$.zh.title'),
+                    ai_json_extract(c.bilingual_metadata_json, '$.en.title'))), lower(?)) > 0)
                 AND (? = '' OR EXISTS (
                     SELECT 1 FROM unnest(string_to_array(c.category, ';')) AS label
                     WHERE trim(label) = ?
@@ -106,6 +108,8 @@ def read_globe(
             ), (SELECT COUNT(*) FROM scoped), (
                 SELECT json_agg(json_build_object('url', f.url, 'title', COALESCE(NULLIF(f.title, ''),
                     NULLIF(c.title, ''), NULLIF(f.original_filename, ''), f.url),
+                    'title_zh', ai_json_extract(c.bilingual_metadata_json, '$.zh.title'),
+                    'title_en', ai_json_extract(c.bilingual_metadata_json, '$.en.title'),
                     'intake_date', page.intake_date, 'source', page.publisher, 'category', c.category)
                     ORDER BY page.intake_date DESC, page.id DESC)
                 FROM page JOIN files f ON f.id = page.id LEFT JOIN catalog_items c ON c.file_url = f.url

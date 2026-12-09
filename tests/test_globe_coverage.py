@@ -75,8 +75,17 @@ def test_globe_counts_publishers_and_pages_only_the_selected_year(tmp_path):
                     (url, title, first_seen, local_path, deleted_at),
                 )
             storage._conn.execute(
-                "INSERT INTO catalog_items (file_url, category, sha256, pipeline_version) VALUES (?, ?, ?, ?)",
-                ("https://www.soa.org/fixture-0", "AI; Risk & Capital", "fixture", "test"),
+                "INSERT INTO catalog_items (file_url, category, sha256, pipeline_version, "
+                "bilingual_metadata_json) VALUES (?, ?, ?, ?, ?)",
+                (
+                    "https://www.soa.org/fixture-0",
+                    "AI; Risk & Capital",
+                    "fixture",
+                    "test",
+                    json.dumps(
+                        {"zh": {"title": "智能费率研究"}, "en": {"title": "Machine learning rates"}}
+                    ),
+                ),
             )
     finally:
         storage.close()
@@ -110,3 +119,8 @@ def test_globe_counts_publishers_and_pages_only_the_selected_year(tmp_path):
         assert read(year=2025)["files"][0]["intake_date"] == "2025-12-31"
         assert read(category="Risk & Capital", q="pricing")["total"] == 1
         assert read(category="Risk", q="pricing")["total"] == 0
+        translated = read(q="智能费率")
+        assert translated["total"] == 1
+        assert translated["files"][0]["title_zh"] == "智能费率研究"
+        assert translated["sources"][0]["count"] == 1
+        assert read(q="machine learning")["files"][0]["title_en"] == "Machine learning rates"

@@ -11,7 +11,10 @@ type GlobeData = {
   years: number[];
   year: number | null;
   sources: { key: string; name_en: string | null; name_zh: string | null; location: string; count: number }[];
-  files: { url: string; title: string; source: string; category: string | null; intake_date: string }[];
+  files: {
+    url: string; title: string; title_zh?: string | null; title_en?: string | null;
+    source: string; category: string | null; intake_date: string;
+  }[];
   total: number;
 };
 
@@ -177,7 +180,9 @@ export default function Globe() {
             {data.files.map((item) => (
               <li key={item.url} className="flex flex-col gap-1 px-4 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
                 <div className="min-w-0 space-y-1">
-                  <Link href={buildFileDetailPath(item.url, returnPath)} className="break-words text-sm font-medium text-primary hover:underline">{item.title}</Link>
+                  <Link href={buildFileDetailPath(item.url, returnPath)} className="break-words text-sm font-medium text-primary hover:underline">
+                    {(lang === "zh" ? item.title_zh : item.title_en) || item.title}
+                  </Link>
                   <p className="break-words text-xs text-muted-foreground">
                     {[sources.get(item.source), ...((item.category || "").split(";").map((value) => value.trim())
                       .filter((value) => value && !value.startsWith("(")).map((value) => categoryDisplayName(value, lang)))].filter(Boolean).join(" · ")}
