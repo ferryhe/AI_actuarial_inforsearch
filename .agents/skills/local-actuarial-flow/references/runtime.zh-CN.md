@@ -27,8 +27,8 @@ python -m ai_actuarial.local_collection_runtime apply-hub-schema --config report
 先做下载和候选预览，再用同一 URL 小流量试跑。`--article-limit 1` 将历史积压的富信息工作限制为一篇。本轮成功下载的原件当轮处理。`--exact-url` 用于复核已知来源 URL，抓取仍经过站点 host、include/exclude、robots 与内容验证。
 
 ```powershell
-python -m ai_actuarial.local_collection_runtime run-site --site soa-ai-bulletin-focused --date 2026-10-25 --preview --article-limit 1 --json
-python -m ai_actuarial.local_collection_runtime run-site --site soa-ai-bulletin-focused --date 2026-10-25 --article-limit 1 --json
+python -m ai_actuarial.local_collection_runtime run-site --site soa-ai-bulletin-focused --date 2026-10-25 --preview --request-limit 3 --article-limit 1 --json
+python -m ai_actuarial.local_collection_runtime run-site --site soa-ai-bulletin-focused --date 2026-10-25 --request-limit 3 --article-limit 1 --json
 ```
 
 实现/回归测试也覆盖 IAA 当前论文和 CAS secondary-AI PDF，可按相同入口做低流量验收：

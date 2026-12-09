@@ -1213,7 +1213,7 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
 
 
 @pytest.mark.parametrize(
-    ("site_id", "requested_url", "final_url", "raw", "expected_url"),
+    ("site_id", "requested_url", "final_url", "raw", "expected_url", "interrupt_after_capture"),
     [
         (
             "iaa",
@@ -1221,6 +1221,15 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
             b"%PDF-1.7\nverified same-host redirect payload",
             "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
+            False,
+        ),
+        (
+            "iaa",
+            "https://actuaries.org/app/uploads/2026/10/Requested_AI_Paper_Final_Approved.pdf",
+            "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
+            b"%PDF-1.7\nverified same-host redirect payload",
+            "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
+            True,
         ),
         (
             "conac-mexico",
@@ -1229,6 +1238,7 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "69b2c07f9d515c1d9c5ff6e0/1773322401221/RT+de+Fianzas.pdf",
             b"%PDF-1.7\nverified official CONAC mirror payload",
             "https://www.conacmexico.org.mx/s/RT-de-Fianzas.pdf",
+            False,
         ),
         (
             "conac-mexico",
@@ -1237,6 +1247,7 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "69b2c07f9d515c1d9c5ff6e0/1773322401221/RT+de+Fianzas.pdf",
             b"%PDF-1.7\nother Squarespace account",
             None,
+            False,
         ),
         (
             "conac-mexico",
@@ -1245,9 +1256,10 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "69b2c07f9d515c1d9c5ff6e0/1773322401221/RT+de+Fianzas.pdf",
             b"<html>Attachment unavailable</html>",
             None,
+            False,
         ),
     ],
-    ids=["same-host", "conac-pdf-mirror", "other-tenant", "non-pdf"],
+    ids=["same-host", "restart-after-redirect", "conac-pdf-mirror", "other-tenant", "non-pdf"],
 )
 def test_exact_url_processes_only_approved_document_redirects(
     tmp_path: Path,
@@ -1257,9 +1269,11 @@ def test_exact_url_processes_only_approved_document_redirects(
     final_url: str,
     raw: bytes,
     expected_url: str | None,
+    interrupt_after_capture: bool,
 ) -> None:
     monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
-    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime-state.json")
+    state_path = tmp_path / "runtime-state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
 
     class RedirectCrawler:
         site_attempts = 0
@@ -1310,7 +1324,22 @@ def test_exact_url_processes_only_approved_document_redirects(
         "receipts_root": str(tmp_path / "receipts"),
         "data_root": str(tmp_path / "data"),
     }
-    state = {"sites": {}, "articles": {}, "target_acks": {}}
+    state = runtime._load_state(state_path)
+    if interrupt_after_capture:
+        save_checkpoint = runtime._atomic_json
+
+        def interrupt(path, state):
+            save_checkpoint(path, state)
+            if state["articles"]:
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr(runtime, "_atomic_json", interrupt)
+            runtime._run_site(
+                site_id, "2026-10-25", config, state, "unused-hub", exact_url=requested_url
+            )
+        state = runtime._load_state(state_path)
+        assert next(iter(state["articles"].values()))["processing_due"] is True
 
     result = runtime._run_site(
         site_id,
@@ -1325,7 +1354,9 @@ def test_exact_url_processes_only_approved_document_redirects(
     assert [item["url"] for item in state["articles"].values()] == (
         [expected_url] if expected_url else []
     )
-    assert result["stages"]["downloaded"]["count"] == int(expected_url is not None)
+    assert result["stages"]["downloaded"]["count"] == int(
+        expected_url is not None and not interrupt_after_capture
+    )
     if site_id == "conac-mexico":
         assert not runtime._allowed_host(final_url, runtime.SITES[site_id])
 

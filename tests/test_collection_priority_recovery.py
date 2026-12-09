@@ -240,17 +240,19 @@ def test_every_download_gets_a_processing_attempt_after_restarting(publisher, mo
     state = runtime._load_state(state_path)
     downloaded = {origin + path for path in [intro, *documents]}
     assert {row["url"] for row in state["articles"].values()} == downloaded
+    first_url, failed_url, interrupted_url = [row["url"] for row in state["articles"].values()][:3]
     backlog = {origin + f"/old-{number}.pdf" for number in range(2)}
     for url in sorted(backlog):
         row = {"url": url, "raw_sha256": "0" * 64, "stage": "downloaded", "discovery_sites": [SITE]}
         state["articles"][runtime._article_identity(row)] = row
     attempts = []
-    failed_url = origin + documents[-1]
 
     def prepare(row, *_args, **_kwargs):
         attempts.append(row["url"])
         if row["url"] == failed_url and attempts.count(failed_url) == 1:
             raise TimeoutError("conversion timed out")
+        if row["url"] == interrupted_url and attempts.count(interrupted_url) == 1:
+            raise KeyboardInterrupt
         return (
             {
                 "url": row["url"],
@@ -267,18 +269,28 @@ def test_every_download_gets_a_processing_attempt_after_restarting(publisher, mo
 
     monkeypatch.setattr(runtime, "content_hub_read_version", lambda *_args: None)
     monkeypatch.setattr(runtime, "_prepare_hub_article", prepare)
+    with pytest.raises(KeyboardInterrupt):
+        runtime._process_articles(
+            SITE, state, {}, None, preview=False, article_limit=1, prioritize_catalog=True
+        )
+    state = runtime._load_state(state_path)
+    assert attempts == [first_url, failed_url, interrupted_url]
+    still_due = downloaded - {first_url, failed_url}
+    assert {
+        row["url"] for row in state["articles"].values() if row.get("processing_due")
+    } == still_due
+    [failed] = [row for row in state["articles"].values() if row["stage"] == "pending_retry"]
+    assert failed["url"] == failed_url and failed["last_error"] == "conversion timed out"
+
     result = runtime._process_articles(
         SITE, state, {}, None, preview=False, article_limit=1, prioritize_catalog=True
     )
-    assert set(attempts[: len(downloaded)]) == downloaded
-    assert len(attempts) == len(downloaded) + 1
-    assert result["pending_article_count"] == 1
-    assert result["article_errors"] == [f"{failed_url}: TimeoutError: conversion timed out"]
+    assert set(attempts[3:-1]) == still_due
+    assert len(attempts) == len(downloaded) + 2
+    assert result["pending_article_count"] == 2
+    assert not result["article_errors"]
     state = runtime._load_state(state_path)
     assert all("processing_due" not in row for row in state["articles"].values())
-    assert {
-        row["url"] for row in state["articles"].values() if row["stage"] == "pending_retry"
-    } == {failed_url}
     runtime._process_articles(
         SITE, state, {}, None, preview=False, article_limit=2, prioritize_catalog=True
     )

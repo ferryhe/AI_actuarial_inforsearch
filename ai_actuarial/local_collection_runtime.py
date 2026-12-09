@@ -6850,11 +6850,13 @@ def _process_articles(
                     reason,
                 )
                 article["stage"] = "complete"
+            article.pop("processing_due", None)
             _atomic_json(_state_path_for_data(state), state)
         except Exception as exc:
             summary["article_errors"].append(f"{article.get('url')}: {type(exc).__name__}: {exc}")
             article["last_error"] = str(exc)[:500]
             article["stage"] = "pending_retry"
+            article.pop("processing_due", None)
             _atomic_json(_state_path_for_data(state), state)
     if preview:
         return summary
@@ -7043,7 +7045,6 @@ def _process_articles(
                     summary["target"][target]["invalidated_ready_ids"].append(state_key)
         _atomic_json(_state_path_for_data(state), state)
     for article in selected_articles:
-        article.pop("processing_due", None)
         if article.get("ai_candidate"):
             flags = [
                 state["target_acks"].get(_target_ack_key(target, article), {}).get("status")
@@ -9471,6 +9472,7 @@ def _run_site(
     site_state = state["sites"].setdefault(site_id, {})
     capture_state = site_state
     selected_url = None
+    process_url = None
     initial_frontier = None
     catalog_observation = None
     inventory: dict[str, Any] = {}
@@ -9491,6 +9493,15 @@ def _run_site(
         replay_key = hashlib.sha256(selected_url.encode("utf-8")).hexdigest()
         replay_states = site_state.setdefault("exact_replays", {})
         capture_state = replay_states.setdefault(replay_key, {"url": selected_url})
+        process_url = selected_url
+        saved_item = (capture_state.get("queue") or [{}])[0]
+        saved_article = state["articles"].get(saved_item.get("catalog_result"))
+        if (
+            saved_item.get("url") == selected_url
+            and saved_article
+            and saved_article.get("stage") != "complete"
+        ):
+            process_url = saved_article["url"]
         exact_site = Site(
             site.site_id, site.action, (selected_url,), site.hosts, site.delay, 0, site.page_hints
         )
@@ -9685,7 +9696,6 @@ def _run_site(
         _save_catalog_progress(inventory, capture_state)
         if _ACTIVE_STATE_PATH is not None:
             _atomic_json(_ACTIVE_STATE_PATH, state)
-    process_url = selected_url
     if selected_url and captured["downloads"]:
         # A validated redirect can change the article identity used for exact replay.
         process_url = _canonical_url(str(captured["downloads"][0]["url"]))
