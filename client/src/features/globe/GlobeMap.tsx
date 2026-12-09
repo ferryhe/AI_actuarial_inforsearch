@@ -1,0 +1,197 @@
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Minus, Plus, RotateCcw } from "lucide-react";
+import { useTranslation } from "@/components/Layout";
+import { IconButton } from "@/components/a11y/IconButton";
+import {
+  geoArea, geoCentroid, geoDistance, geoGraticule10, geoOrthographic, geoPath,
+} from "../../../vendor/globe/projection";
+
+type Point = [number, number];
+type Polygon = Point[][];
+type Country = {
+  id: string;
+  geometry: { type: "Polygon"; coordinates: Polygon } | { type: "MultiPolygon"; coordinates: Polygon[] };
+};
+type Camera = { lon: number; lat: number; zoom: number };
+
+const DEFAULT_CAMERA = { lon: -22, lat: 27, zoom: 1 };
+const GRID = geoGraticule10();
+const COLORS = ["#344a61", "#38917f", "#5ec6aa", "#b9f4cf"];
+const LOCATION_POINTS: Record<string, Point> = { HK: [114.17, 22.32] };
+const TURNS = new Map<string, Point>([
+  ["ArrowLeft", [-12, 0]], ["ArrowRight", [12, 0]], ["ArrowUp", [0, 12]], ["ArrowDown", [0, -12]],
+]);
+
+function normalizeCountry(feature: Country): Country {
+  const id = feature.id === "NE-1159321335" ? "TW" : feature.id;
+  const { geometry } = feature;
+  if (geoArea(feature) < 2 * Math.PI) return { ...feature, id };
+  const reverse = (polygon: Polygon) => polygon.map((ring) => [...ring].reverse());
+  return {
+    ...feature,
+    id,
+    geometry: geometry.type === "Polygon"
+      ? { ...geometry, coordinates: reverse(geometry.coordinates) }
+      : { ...geometry, coordinates: geometry.coordinates.map(reverse) },
+  };
+}
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+export default function GlobeMap({ counts, selection, name, onSelect }: {
+  counts: ReadonlyMap<string, number>;
+  selection: string;
+  name: (code: string) => string;
+  onSelect: (code: string) => void;
+}) {
+  const { t } = useTranslation();
+  const gradient = useId();
+  const help = useId();
+  const [countries, setCountries] = useState<Country[]>([]);
+  const [failed, setFailed] = useState(false);
+  const [view, setView] = useState<{ selection: string; camera: Camera }>();
+  const drag = useRef<{ id: number; x: number; y: number; base: Camera; code: string; moved: boolean } | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/globe/country-boundaries.json", { signal: controller.signal })
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Country boundaries unavailable");
+        const data = await response.json() as { features: Country[] };
+        if (!controller.signal.aborted) setCountries(data.features.map(normalizeCountry));
+      })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  }, []);
+
+  const points = useMemo(() => new Map([
+    ...countries.map((country) => [country.id, geoCentroid(country)] as const),
+    ...Object.entries(LOCATION_POINTS),
+  ]), [countries]);
+
+  const focus = points.get(selection);
+  const camera = view?.selection === selection ? view.camera : focus
+    ? { lon: focus[0], lat: focus[1], zoom: DEFAULT_CAMERA.zoom } : DEFAULT_CAMERA;
+
+  function move(next: Camera) {
+    setView({ selection, camera: next });
+  }
+
+  const radius = 192 * camera.zoom;
+  const geometry = useMemo(() => {
+    const projection = geoOrthographic().translate([300, 228]).scale(radius)
+      .rotate([-camera.lon, -camera.lat]).clipAngle(90).precision(0.65);
+    const path = geoPath(projection).digits(1);
+    return { projection, grid: path(GRID), paths: countries.map((country) => path(country)) };
+  }, [camera.lon, camera.lat, countries, radius]);
+
+  const markers = [...counts].flatMap(([code, count]) => {
+    const point = points.get(code);
+    if (!point || geoDistance([camera.lon, camera.lat], point) >= Math.PI / 2 - 0.05) return [];
+    return [{ code, count, point: geometry.projection(point) }];
+  });
+
+  function zoom(amount: number) {
+    move({ ...camera, zoom: clamp(camera.zoom + amount, 0.8, 2.2) });
+  }
+
+  if (failed) {
+    return <p className="p-5 text-sm text-muted-foreground" role="status">{t("globe.map_error")}</p>;
+  }
+
+  return (
+    <>
+      <div className="relative isolate overflow-hidden rounded-t-xl bg-[#0e1d30]">
+        <svg
+          className="mx-auto block aspect-[5/4] w-full max-w-[650px] cursor-grab touch-none active:cursor-grabbing sm:aspect-[600/456]"
+          aria-label={t("globe.map")}
+          aria-describedby={help}
+          data-testid="global-coverage-map"
+          role="img"
+          tabIndex={0}
+          viewBox="0 0 600 456"
+          onPointerDown={(event) => {
+            if (!event.isPrimary || event.button !== 0) return;
+            const code = (event.target as SVGElement).closest("[data-location]")?.getAttribute("data-location") || "";
+            drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, base: camera, code, moved: false };
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            const start = drag.current;
+            if (!start || event.pointerId !== start.id) return;
+            const dx = event.clientX - start.x;
+            const dy = event.clientY - start.y;
+            if (!start.moved && Math.hypot(dx, dy) < 5) return;
+            start.moved = true;
+            const step = 0.44 / start.base.zoom;
+            move({ ...start.base, lon: start.base.lon - dx * step, lat: clamp(start.base.lat + dy * step, -85, 85) });
+          }}
+          onPointerUp={(event) => {
+            const start = drag.current;
+            if (start?.id !== event.pointerId) return;
+            drag.current = null;
+            if (!start.moved && start.code) onSelect(start.code);
+          }}
+          onLostPointerCapture={() => { drag.current = null; }}
+          onKeyDown={(event) => {
+            const turn = TURNS.get(event.key);
+            if (turn) {
+              move({ ...camera, lon: camera.lon + turn[0], lat: clamp(camera.lat + turn[1], -85, 85) });
+            } else if (event.key === "+" || event.key === "=") zoom(0.2);
+            else if (event.key === "-") zoom(-0.2);
+            else if (event.key === "Home") move(DEFAULT_CAMERA);
+            else return;
+            event.preventDefault();
+          }}
+        >
+          <defs>
+            <radialGradient id={gradient} cx="35%" cy="28%" r="74%">
+              <stop offset="0%" stopColor="#2c556c" />
+              <stop offset="100%" stopColor="#162b44" />
+            </radialGradient>
+          </defs>
+          <circle cx="300" cy="228" r={radius + 12} fill="none" stroke="#355671" opacity=".5" />
+          <circle cx="300" cy="228" r={radius} fill={`url(#${gradient})`} stroke="#5b7d98" />
+          <path d={geometry.grid || undefined} fill="none" stroke="#6c97ad" strokeOpacity=".34" strokeWidth=".65" />
+          {countries.map((country, index) => {
+            const count = counts.get(country.id) || 0;
+            const active = selection === country.id;
+            const fill = COLORS[count === 0 ? 0 : count < 10 ? 1 : count < 50 ? 2 : 3];
+            return (
+              <path key={country.id} d={geometry.paths[index] || undefined} fill={fill}
+                stroke={active ? "#ffffff" : "#203b50"} strokeWidth={active ? 1.8 : 0.75}
+                className={count ? "cursor-pointer hover:brightness-125" : undefined}
+                data-location={count ? country.id : undefined}>
+                {count > 0 && <title>{name(country.id)} · {count}</title>}
+              </path>
+            );
+          })}
+          {markers.map(({ code, count, point: [x, y] }) => (
+            <g key={code} transform={`translate(${x} ${y})`} data-location={code} className="cursor-pointer">
+              <title>{name(code)} · {count}</title>
+              <circle r="8" fill="transparent" />
+              <circle r={selection === code ? 5.5 : 3.6} fill="#e8fff3" stroke="#173343" strokeWidth="1.5" />
+            </g>
+          ))}
+        </svg>
+        <div className="absolute right-3 top-3 flex flex-col gap-1 text-white">
+          <IconButton label={t("globe.zoom_in")} onClick={() => zoom(0.2)} className="bg-[#233a52] hover:bg-[#34516d]" disabled={camera.zoom >= 2.2}><Plus className="size-4" /></IconButton>
+          <IconButton label={t("globe.zoom_out")} onClick={() => zoom(-0.2)} className="bg-[#233a52] hover:bg-[#34516d]" disabled={camera.zoom <= 0.8}><Minus className="size-4" /></IconButton>
+          <IconButton label={t("globe.reset_view")} onClick={() => move(DEFAULT_CAMERA)} className="bg-[#233a52] hover:bg-[#34516d]"><RotateCcw className="size-4" /></IconButton>
+        </div>
+      </div>
+      <div className="space-y-2 px-4 py-3 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span>{t("globe.legend")}</span>
+          {["0", "1–9", "10–49", "50+"].map((label, index) => (
+            <span key={label} className="inline-flex items-center gap-1">
+              <span className="size-2.5 rounded-sm border border-border" style={{ backgroundColor: COLORS[index] }} />{label}
+            </span>
+          ))}
+        </div>
+        <p id={help}>{t("globe.map_help")}</p>
+        <a className="underline underline-offset-2" href="https://www.naturalearthdata.com/">Natural Earth</a>
+      </div>
+    </>
+  );
+}
