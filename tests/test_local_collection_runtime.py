@@ -1224,7 +1224,7 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
                 "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
                 checkpoint,
             )
-            for checkpoint in (None, "capture", "frontier")
+            for checkpoint in (None, "capture", "frontier", "retry", "retry-frontier")
         ],
         (
             "conac-mexico",
@@ -1258,6 +1258,8 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
         "same-host",
         "restart-after-redirect",
         "restart-after-frontier",
+        "restart-after-retry",
+        "restart-after-retry-frontier",
         "conac-pdf-mirror",
         "other-tenant",
         "non-pdf",
@@ -1276,6 +1278,7 @@ def test_exact_url_processes_only_approved_document_redirects(
     monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
     state_path = tmp_path / "runtime-state.json"
     monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    fail_source_once = interrupt_at in {"retry", "retry-frontier"}
 
     class RedirectCrawler:
         site_attempts = 0
@@ -1285,7 +1288,11 @@ def test_exact_url_processes_only_approved_document_redirects(
             self.site_attempts = 0
 
         def _download_file(self, _url: str, staging_dir: Path, **_kwargs):
+            nonlocal fail_source_once
             self.site_attempts += 1
+            if fail_source_once:
+                fail_source_once = False
+                raise RuntimeError("HTTP 503")
             staging_dir.mkdir(parents=True, exist_ok=True)
             staging_path = staging_dir / "redirected.pdf"
             staging_path.write_bytes(raw)
@@ -1327,6 +1334,12 @@ def test_exact_url_processes_only_approved_document_redirects(
         "data_root": str(tmp_path / "data"),
     }
     state = runtime._load_state(state_path)
+    if fail_source_once:
+        runtime._run_site(
+            site_id, "2026-10-25", config, state, "unused-hub", exact_url=requested_url
+        )
+        state = runtime._load_state(state_path)
+        processed_urls.clear()
     if interrupt_at:
         save_checkpoint = runtime._atomic_json
 
@@ -1334,7 +1347,7 @@ def test_exact_url_processes_only_approved_document_redirects(
             save_checkpoint(path, state)
             [replay] = state["sites"][site_id]["exact_replays"].values()
             if state["articles"] and (
-                interrupt_at == "capture" or replay.get("completed_frontier")
+                interrupt_at in {"capture", "retry"} or replay.get("completed_frontier")
             ):
                 raise KeyboardInterrupt
 

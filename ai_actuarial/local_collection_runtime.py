@@ -9495,13 +9495,16 @@ def _run_site(
         replay_states = site_state.setdefault("exact_replays", {})
         capture_state = replay_states.setdefault(replay_key, {"url": selected_url})
         process_url = selected_url
-        saved_item = (capture_state.get("queue") or [{}])[0]
-        saved_article = state["articles"].get(saved_item.get("catalog_result"))
-        if (
-            saved_item.get("url") == selected_url
-            and saved_article
-            and saved_article.get("stage") != "complete"
-        ):
+        saved_key = next(
+            (
+                item["catalog_result"]
+                for item in reversed(capture_state.get("queue") or [])
+                if item.get("url") == selected_url and item.get("catalog_result")
+            ),
+            None,
+        )
+        saved_article = state["articles"].get(saved_key)
+        if saved_article and saved_article.get("stage") != "complete":
             process_url = saved_article["url"]
             if saved_article.get("processing_due"):
                 # Resume the verified original before reopening its exact URL frontier.
