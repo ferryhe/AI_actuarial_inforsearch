@@ -105,6 +105,39 @@ html {
   --ring: 224 76% 48%;
 }
 
+.coverage-globe {
+  --globe-stage: radial-gradient(circle, #47798b38 .6px, transparent 1px) 0 0 / 16px 16px,
+    radial-gradient(ellipse at 48% 53%, #eff9f8, #e2f0f4 76%);
+  --globe-land-0: #e3eae1;
+  --globe-land-1: #a6d0b8;
+  --globe-land-10: #77bba1;
+  --globe-land-50: #509e88;
+  --globe-ocean-start: #e6f7fb;
+  --globe-ocean-middle: #beddeb;
+  --globe-ocean-end: #9ec6d9;
+  --globe-ocean-border: #4f8297;
+  --globe-orbit: #7cb9c1;
+  --globe-grid: #40798d;
+  --globe-land-border: #5e807e;
+  --globe-selected-border: #075345;
+}
+
+.dark .coverage-globe {
+  --globe-stage: #0e1d30;
+  --globe-land-0: #344a61;
+  --globe-land-1: #38917f;
+  --globe-land-10: #5ec6aa;
+  --globe-land-50: #b9f4cf;
+  --globe-ocean-start: #2c556c;
+  --globe-ocean-middle: color-mix(in srgb, var(--globe-ocean-start) 35%, var(--globe-ocean-end));
+  --globe-ocean-end: #162b44;
+  --globe-ocean-border: #5b7d98;
+  --globe-orbit: #355671;
+  --globe-grid: #6c97ad;
+  --globe-land-border: #203b50;
+  --globe-selected-border: #ffffff;
+}
+
 @layer base {
   * {
     @apply border-border;

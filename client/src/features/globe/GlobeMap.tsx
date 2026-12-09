@@ -16,7 +16,8 @@ type Camera = { lon: number; lat: number; zoom: number };
 
 const DEFAULT_CAMERA = { lon: -22, lat: 27, zoom: 1 };
 const GRID = geoGraticule10();
-const COLORS = ["#344a61", "#38917f", "#5ec6aa", "#b9f4cf"];
+const COLORS = ["var(--globe-land-0)", "var(--globe-land-1)", "var(--globe-land-10)", "var(--globe-land-50)"];
+const MAP_BUTTON = "border border-[#abc6d0] bg-[#f8fcfd] hover:bg-[#d9edf2] disabled:text-[#577985] dark:border-transparent dark:bg-[#233a52] dark:hover:bg-[#34516d] dark:disabled:text-white";
 const LOCATION_POINTS: Record<string, Point> = { HK: [114.17, 22.32] };
 const TURNS = new Map<string, Point>([
   ["ArrowLeft", [-12, 0]], ["ArrowRight", [12, 0]], ["ArrowUp", [0, 12]], ["ArrowDown", [0, -12]],
@@ -100,8 +101,8 @@ export default function GlobeMap({ counts, selection, name, onSelect }: {
   }
 
   return (
-    <>
-      <div className="relative isolate overflow-hidden rounded-t-xl bg-[#0e1d30]">
+    <div className="coverage-globe">
+      <div className="relative isolate overflow-hidden rounded-t-xl [background:var(--globe-stage)]">
         <svg
           className="mx-auto block aspect-[5/4] w-full max-w-[650px] cursor-grab touch-none active:cursor-grabbing sm:aspect-[600/456]"
           aria-label={t("globe.map")}
@@ -146,21 +147,22 @@ export default function GlobeMap({ counts, selection, name, onSelect }: {
         >
           <defs>
             <radialGradient id={gradient} cx="35%" cy="28%" r="74%">
-              <stop offset="0%" stopColor="#2c556c" />
-              <stop offset="100%" stopColor="#162b44" />
+              <stop offset="0%" stopColor="var(--globe-ocean-start)" />
+              <stop offset="65%" stopColor="var(--globe-ocean-middle)" />
+              <stop offset="100%" stopColor="var(--globe-ocean-end)" />
             </radialGradient>
           </defs>
-          <circle cx="300" cy="228" r={radius + 12} fill="none" stroke="#355671" opacity=".5" />
-          <circle cx="300" cy="228" r={radius} fill={`url(#${gradient})`} stroke="#5b7d98" />
-          <path d={geometry.grid || undefined} fill="none" stroke="#6c97ad" strokeOpacity=".34" strokeWidth=".65" />
+          <circle cx="300" cy="228" r={radius + 12} fill="none" stroke="var(--globe-orbit)" opacity=".5" />
+          <circle cx="300" cy="228" r={radius} fill={`url(#${gradient})`} stroke="var(--globe-ocean-border)" />
+          <path d={geometry.grid || undefined} fill="none" stroke="var(--globe-grid)" strokeOpacity=".34" strokeWidth=".65" />
           {countries.map((country, index) => {
             const count = counts.get(country.id) || 0;
             const active = selection === country.id;
             const fill = COLORS[count === 0 ? 0 : count < 10 ? 1 : count < 50 ? 2 : 3];
             return (
               <path key={country.id} d={geometry.paths[index] || undefined} fill={fill}
-                stroke={active ? "#ffffff" : "#203b50"} strokeWidth={active ? 1.8 : 0.75}
-                className={count ? "cursor-pointer hover:brightness-125" : undefined}
+                stroke={active ? "var(--globe-selected-border)" : "var(--globe-land-border)"} strokeWidth={active ? 1.8 : 0.75}
+                className={count ? "cursor-pointer hover:brightness-95 dark:hover:brightness-125" : undefined}
                 data-location={count ? country.id : undefined}>
                 {count > 0 && <title>{name(country.id)} · {count}</title>}
               </path>
@@ -174,10 +176,10 @@ export default function GlobeMap({ counts, selection, name, onSelect }: {
             </g>
           ))}
         </svg>
-        <div className="absolute right-3 top-3 flex flex-col gap-1 text-white">
-          <IconButton label={t("globe.zoom_in")} onClick={() => zoom(0.2)} className="bg-[#233a52] hover:bg-[#34516d]" disabled={camera.zoom >= 2.2}><Plus className="size-4" /></IconButton>
-          <IconButton label={t("globe.zoom_out")} onClick={() => zoom(-0.2)} className="bg-[#233a52] hover:bg-[#34516d]" disabled={camera.zoom <= 0.8}><Minus className="size-4" /></IconButton>
-          <IconButton label={t("globe.reset_view")} onClick={() => move(DEFAULT_CAMERA)} className="bg-[#233a52] hover:bg-[#34516d]"><RotateCcw className="size-4" /></IconButton>
+        <div className="absolute right-3 top-3 flex flex-col gap-1 text-[#245066] dark:text-white">
+          <IconButton label={t("globe.zoom_in")} onClick={() => zoom(0.2)} className={MAP_BUTTON} disabled={camera.zoom >= 2.2}><Plus className="size-4" /></IconButton>
+          <IconButton label={t("globe.zoom_out")} onClick={() => zoom(-0.2)} className={MAP_BUTTON} disabled={camera.zoom <= 0.8}><Minus className="size-4" /></IconButton>
+          <IconButton label={t("globe.reset_view")} onClick={() => move(DEFAULT_CAMERA)} className={MAP_BUTTON}><RotateCcw className="size-4" /></IconButton>
         </div>
       </div>
       <div className="space-y-2 px-4 py-3 text-xs text-muted-foreground">
@@ -192,6 +194,6 @@ export default function GlobeMap({ counts, selection, name, onSelect }: {
         <p id={help}>{t("globe.map_help")}</p>
         <a className="underline underline-offset-2" href="https://www.naturalearthdata.com/">Natural Earth</a>
       </div>
-    </>
+    </div>
   );
 }
