@@ -225,6 +225,67 @@ def test_verified_old_originals_finish_as_history_but_preserve_request_lane(publ
     }
 
 
+def test_every_download_gets_a_processing_attempt_after_restarting(publisher, monkeypatch):
+    origin, replies, _sent, work, new_state, capture, state_path, article = publisher
+    intro = REPORTS + "report/"
+    documents = [f"{REPORTS}report-{index}.pdf" for index in range(9)]
+    replies[intro] = [article(intro, documents[0])]
+    pdf = pdf_with_date("November 30, 2026")
+    for path in documents:
+        replies[path] = [(200, "application/pdf", pdf)]
+    state = new_state(
+        [work(intro, "changed", "page"), *[work(path, "changed") for path in documents]]
+    )
+    capture(state)
+    state = runtime._load_state(state_path)
+    downloaded = {origin + path for path in [intro, *documents]}
+    assert {row["url"] for row in state["articles"].values()} == downloaded
+    backlog = {origin + f"/old-{number}.pdf" for number in range(2)}
+    for url in sorted(backlog):
+        row = {"url": url, "raw_sha256": "0" * 64, "stage": "downloaded", "discovery_sites": [SITE]}
+        state["articles"][runtime._article_identity(row)] = row
+    attempts = []
+    failed_url = origin + documents[-1]
+
+    def prepare(row, *_args, **_kwargs):
+        attempts.append(row["url"])
+        if row["url"] == failed_url and attempts.count(failed_url) == 1:
+            raise TimeoutError("conversion timed out")
+        return (
+            {
+                "url": row["url"],
+                "raw_sha256": row["raw_sha256"],
+                "content_version_id": row["url"],
+                "markdown_text_variant_id": row["raw_sha256"],
+                "markdown_sha256": row["raw_sha256"],
+                "categories": [{"key": "other"}],
+                "ai_candidate": False,
+            },
+            True,
+            True,
+        )
+
+    monkeypatch.setattr(runtime, "content_hub_read_version", lambda *_args: None)
+    monkeypatch.setattr(runtime, "_prepare_hub_article", prepare)
+    result = runtime._process_articles(
+        SITE, state, {}, None, preview=False, article_limit=1, prioritize_catalog=True
+    )
+    assert set(attempts[: len(downloaded)]) == downloaded
+    assert len(attempts) == len(downloaded) + 1
+    assert result["pending_article_count"] == 1
+    assert result["article_errors"] == [f"{failed_url}: TimeoutError: conversion timed out"]
+    state = runtime._load_state(state_path)
+    assert all("processing_due" not in row for row in state["articles"].values())
+    assert {
+        row["url"] for row in state["articles"].values() if row["stage"] == "pending_retry"
+    } == {failed_url}
+    runtime._process_articles(
+        SITE, state, {}, None, preview=False, article_limit=2, prioritize_catalog=True
+    )
+    assert all(row["stage"] == "complete" for row in state["articles"].values())
+    assert attempts.count(failed_url) == 2
+
+
 def test_historical_conversion_retry_recovers_under_continuous_priority_pressure(
     tmp_path, monkeypatch
 ):

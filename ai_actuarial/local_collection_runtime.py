@@ -3311,14 +3311,16 @@ def _capture(
                     if site.site_id not in prior["discovery_sites"]:
                         prior["discovery_sites"].append(site.site_id)
                     retain_directory_period(prior, record)
-                    downloads.append(prior)
                 else:
                     state["articles"][key] = {
                         **record,
                         "stage": "downloaded",
                         "discovery_sites": [site.site_id],
                     }
-                    downloads.append(state["articles"][key])
+                article = state["articles"][key]
+                if article.get("stage") != "complete":
+                    article["processing_due"] = True
+                downloads.append(article)
                 completed_lane = record_priority(state["articles"][key], item, raw)
                 attachment_sources = metadata.get("catalog_attachment_sources") or []
                 if metadata.get("catalog_attachment_source"):
@@ -3893,14 +3895,16 @@ def _capture(
                                     "stage": "downloaded",
                                     "discovery_sites": [site.site_id],
                                 }
-                                downloads.append(state["articles"][key])
                             else:
                                 prior = state["articles"][key]
                                 prior.setdefault("discovery_sites", [])
                                 if site.site_id not in prior["discovery_sites"]:
                                     prior["discovery_sites"].append(site.site_id)
                                 retain_directory_period(prior, record)
-                                downloads.append(prior)
+                            article = state["articles"][key]
+                            if article.get("stage") != "complete":
+                                article["processing_due"] = True
+                            downloads.append(article)
                             item["catalog_result"] = key
                             completed_lane = record_priority(
                                 state["articles"][key], item, body, priority=page_priority
@@ -6561,6 +6565,8 @@ def _process_articles(
                 # Completed entries remain useful cursor anchors across runs.
                 site_articles = site_articles[prior_index + 1 :] + site_articles[: prior_index + 1]
         articles = [row for row in site_articles if row.get("stage") != "complete"]
+    downloaded_articles = [row for row in articles if row.get("processing_due")]
+    articles = [row for row in articles if not row.get("processing_due")]
     target_recovery = None
     if prioritize_catalog:
 
@@ -6601,13 +6607,15 @@ def _process_articles(
         articles, MAX_ARTICLE_SCAN_PER_SITE_RUN, recovery, target_recovery
     )
     if preview:
-        selected_articles = scanned_articles[:article_limit]
+        selected_articles = downloaded_articles + scanned_articles[:article_limit]
         reuse_articles: list[dict[str, Any]] = []
         enrichment_articles = selected_articles
     else:
         reuse_articles = []
         enrichment_articles = []
-        for article in scanned_articles:
+        downloaded_reuse = 0
+        downloaded_enrichment = 0
+        for article in downloaded_articles + scanned_articles:
             existing = None
             if article.get("stage") == "hub_verified" and isinstance(
                 article.get("enrichment"), dict
@@ -6625,15 +6633,22 @@ def _process_articles(
                     existing = None
             if _valid_existing_enrichment(existing):
                 reuse_articles.append(article)
+                downloaded_reuse += bool(article.get("processing_due"))
             else:
                 enrichment_articles.append(article)
-        # Existing Hub reuse and target-only retries have a separate finite cap.
-        # They cannot consume the model-generation allowance for new enrichment.
-        reuse_articles = _include_waiting_articles(
-            reuse_articles, MAX_CHEAP_ARTICLES_PER_SITE_RUN, recovery, target_recovery
+                downloaded_enrichment += bool(article.get("processing_due"))
+        # The two caps apply to backlog only. Captures checkpointed before a
+        # run was interrupted also get their processing attempt.
+        reuse_articles = reuse_articles[:downloaded_reuse] + _include_waiting_articles(
+            reuse_articles[downloaded_reuse:],
+            MAX_CHEAP_ARTICLES_PER_SITE_RUN,
+            recovery,
+            target_recovery,
         )
-        enrichment_articles = _include_waiting_articles(
-            enrichment_articles, article_limit, recovery
+        enrichment_articles = enrichment_articles[
+            :downloaded_enrichment
+        ] + _include_waiting_articles(
+            enrichment_articles[downloaded_enrichment:], article_limit, recovery
         )
         selected_articles = enrichment_articles + reuse_articles
     selected_identities = {_article_identity(article) for article in selected_articles}
@@ -7028,6 +7043,7 @@ def _process_articles(
                     summary["target"][target]["invalidated_ready_ids"].append(state_key)
         _atomic_json(_state_path_for_data(state), state)
     for article in selected_articles:
+        article.pop("processing_due", None)
         if article.get("ai_candidate"):
             flags = [
                 state["target_acks"].get(_target_ack_key(target, article), {}).get("status")
@@ -10842,7 +10858,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--article-limit",
         type=int,
         default=MAX_ENRICHMENTS_PER_SITE_RUN,
-        help="maximum pending articles to enrich/publish in this site run (1-8)",
+        help="maximum older pending articles to enrich in addition to current downloads (1-8)",
     )
     site.add_argument(
         "--request-limit",
