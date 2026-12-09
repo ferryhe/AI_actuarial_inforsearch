@@ -1305,10 +1305,12 @@ def test_exact_url_processes_only_approved_document_redirects(
             )
 
     processed_urls: list[str | None] = []
+    processed_identities: list[str | None] = []
     monkeypatch.setattr(runtime, "_new_crawler", lambda _root: RedirectCrawler())
 
     def process_articles(*_args, **kwargs):
         processed_urls.append(kwargs["include_url"])
+        processed_identities.append(kwargs["include_identity"])
         return {
             "candidate_count": 1,
             "new_versions": 1,
@@ -1340,6 +1342,7 @@ def test_exact_url_processes_only_approved_document_redirects(
         )
         state = runtime._load_state(state_path)
         processed_urls.clear()
+        processed_identities.clear()
     if interrupt_at:
         save_checkpoint = runtime._atomic_json
 
@@ -1369,6 +1372,9 @@ def test_exact_url_processes_only_approved_document_redirects(
     )
 
     assert processed_urls == [expected_url or requested_url]
+    assert processed_identities == [
+        runtime._file_key(expected_url, hashlib.sha256(raw).hexdigest()) if expected_url else None
+    ]
     assert [item["url"] for item in state["articles"].values()] == (
         [expected_url] if expected_url else []
     )
@@ -4416,6 +4422,25 @@ def test_exact_url_pending_count_stays_site_wide_in_daily_report(
     assert attempted == [exact_url, exact_url]
     assert state["article_cursors"][site_id] == cursor
     assert sum(row["stage"] != "complete" for row in state["articles"].values()) == 40
+    other_version = {
+        **articles[cursor],
+        "raw_sha256": hashlib.sha256(b"another version at this URL").hexdigest(),
+        "stage": "downloaded",
+        "processing_due": True,
+    }
+    articles[runtime._article_identity(other_version)] = other_version
+    bound = runtime._process_articles(
+        site_id,
+        state,
+        config,
+        "unused-hub",
+        preview=False,
+        include_url=exact_url,
+        include_identity=cursor,
+        article_limit=1,
+    )
+    assert bound["candidate_count"] == 1 and bound["pending_article_count"] == 40
+    assert other_version["stage"] == "downloaded" and other_version["processing_due"] is True
 
     flow = runtime._load_flow_module()
     receipt_root = tmp_path / "receipts"

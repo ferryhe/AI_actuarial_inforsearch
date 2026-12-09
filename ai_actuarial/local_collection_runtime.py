@@ -6538,6 +6538,7 @@ def _process_articles(
     preview: bool,
     article_limit: int = MAX_ENRICHMENTS_PER_SITE_RUN,
     include_url: str | None = None,
+    include_identity: str | None = None,
     prioritize_catalog: bool = False,
 ) -> dict[str, Any]:
     site_articles = [
@@ -6548,7 +6549,9 @@ def _process_articles(
         articles = [
             row
             for row in site_articles
-            if row.get("url") == include_url and row.get("stage") != "complete"
+            if row.get("url") == include_url
+            and row.get("stage") != "complete"
+            and (include_identity is None or _article_identity(row) == include_identity)
         ]
     else:
         cursor_key = state.setdefault("article_cursors", {}).get(site_id)
@@ -9473,6 +9476,7 @@ def _run_site(
     capture_state = site_state
     selected_url = None
     process_url = None
+    process_identity = None
     resuming_exact_capture = False
     initial_frontier = None
     catalog_observation = None
@@ -9506,6 +9510,7 @@ def _run_site(
         saved_article = state["articles"].get(saved_key)
         if saved_article and saved_article.get("stage") != "complete":
             process_url = saved_article["url"]
+            process_identity = saved_key
             if saved_article.get("processing_due"):
                 # Resume the verified original before reopening its exact URL frontier.
                 capture_state["completed_frontier"] = False
@@ -9706,7 +9711,9 @@ def _run_site(
             _atomic_json(_ACTIVE_STATE_PATH, state)
     if selected_url and captured["downloads"]:
         # A validated redirect can change the article identity used for exact replay.
-        process_url = _canonical_url(str(captured["downloads"][0]["url"]))
+        captured_article = captured["downloads"][0]
+        process_url = _canonical_url(str(captured_article["url"]))
+        process_identity = _article_identity(captured_article)
     if not preview:
         state["active_source_portal_daily_run"] = captured.get("daily_run_id")
         daily_run = (state.get("source_portal_daily_runs") or {}).get(
@@ -9770,6 +9777,7 @@ def _run_site(
         preview=preview,
         article_limit=article_limit,
         include_url=process_url,
+        include_identity=process_identity,
         **({"prioritize_catalog": True} if catalog_observation else {}),
     )
     state.pop("active_catalog_material_run", None)
