@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from urllib.parse import unquote
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from ..deps import AuthContext, public_permissions_for_request, require_permissions
+from ..services.globe import read_globe
 from ..services.read import (
     FileListValidationError,
     get_dashboard_stats,
@@ -134,6 +135,26 @@ def api_categories(
 ) -> dict[str, list[str]]:
     mode = str(request.query_params.get("mode", "") or "")
     return list_categories(db_path=_get_db_path(request), mode=mode)
+
+
+@router.get("/globe")
+def api_globe(
+    request: Request,
+    year: int | None = Query(None, ge=1, le=9999),
+    location: str = Query("", pattern=r"^(?:[A-Z]{2}|GLOBAL|UNKNOWN)?$"),
+    category: str = Query("", max_length=128),
+    q: str = Query("", max_length=200),
+    offset: int = Query(0, ge=0, le=1_000_000),
+    _auth: AuthContext = Depends(require_permissions("files.read")),
+) -> dict[str, object]:
+    return read_globe(
+        db_path=_get_db_path(request),
+        year=year,
+        location=location,
+        category=category,
+        query=q.strip(),
+        offset=offset,
+    )
 
 
 @router.get("/files")

@@ -369,6 +369,7 @@ from ai_actuarial.api.routers.read import (
     api_file_detail,
     api_file_markdown,
     api_files,
+    api_globe,
     api_source_portals,
     api_sources,
     api_stats,
@@ -378,6 +379,7 @@ api_stats  # reason: FastAPI registers this decorated route.
 api_sources  # reason: FastAPI registers this decorated route.
 api_categories  # reason: FastAPI registers this decorated route.
 api_files  # reason: FastAPI registers this decorated route.
+api_globe  # reason: FastAPI registers this decorated route.
 api_file_detail  # reason: FastAPI registers this decorated route.
 api_file_markdown  # reason: FastAPI registers this decorated route.
 api_source_portals  # reason: FastAPI registers this decorated route.

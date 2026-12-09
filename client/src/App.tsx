@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { Switch, Route, useLocation } from "wouter";
 import Layout from "@/components/Layout";
 import Categories from "@/pages/Categories";
@@ -19,6 +19,8 @@ import SourcePortals, { SourcePortalDetail } from "@/pages/SourcePortals";
 import Tasks from "@/pages/Tasks";
 import Users from "@/pages/Users";
 import Weekly from "@/pages/Weekly";
+
+const Globe = lazy(() => import("@/pages/Globe"));
 
 /** Redirects to /login when require_auth is enabled and the user is not signed in. */
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -77,6 +79,11 @@ function Router() {
             <Route path="/database" component={Database} />
             <Route path="/source-portals/:portalKey" component={SourcePortalDetail} />
             <Route path="/source-portals" component={SourcePortals} />
+            <Route path="/globe">
+              <RequirePermission permission="files.read">
+                <Suspense fallback={null}><Globe /></Suspense>
+              </RequirePermission>
+            </Route>
             <Route path="/weekly">
               <RequirePermission permission="files.read">
                 <Weekly />
