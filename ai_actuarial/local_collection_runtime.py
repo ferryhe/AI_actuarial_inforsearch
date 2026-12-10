@@ -3311,14 +3311,16 @@ def _capture(
                     if site.site_id not in prior["discovery_sites"]:
                         prior["discovery_sites"].append(site.site_id)
                     retain_directory_period(prior, record)
-                    downloads.append(prior)
                 else:
                     state["articles"][key] = {
                         **record,
                         "stage": "downloaded",
                         "discovery_sites": [site.site_id],
                     }
-                    downloads.append(state["articles"][key])
+                article = state["articles"][key]
+                if article.get("stage") == "downloaded":
+                    article["processing_due"] = True
+                downloads.append(article)
                 completed_lane = record_priority(state["articles"][key], item, raw)
                 attachment_sources = metadata.get("catalog_attachment_sources") or []
                 if metadata.get("catalog_attachment_source"):
@@ -3893,14 +3895,16 @@ def _capture(
                                     "stage": "downloaded",
                                     "discovery_sites": [site.site_id],
                                 }
-                                downloads.append(state["articles"][key])
                             else:
                                 prior = state["articles"][key]
                                 prior.setdefault("discovery_sites", [])
                                 if site.site_id not in prior["discovery_sites"]:
                                     prior["discovery_sites"].append(site.site_id)
                                 retain_directory_period(prior, record)
-                                downloads.append(prior)
+                            article = state["articles"][key]
+                            if article.get("stage") == "downloaded":
+                                article["processing_due"] = True
+                            downloads.append(article)
                             item["catalog_result"] = key
                             completed_lane = record_priority(
                                 state["articles"][key], item, body, priority=page_priority
@@ -6534,6 +6538,7 @@ def _process_articles(
     preview: bool,
     article_limit: int = MAX_ENRICHMENTS_PER_SITE_RUN,
     include_url: str | None = None,
+    include_identity: str | None = None,
     prioritize_catalog: bool = False,
 ) -> dict[str, Any]:
     site_articles = [
@@ -6544,7 +6549,9 @@ def _process_articles(
         articles = [
             row
             for row in site_articles
-            if row.get("url") == include_url and row.get("stage") != "complete"
+            if row.get("url") == include_url
+            and row.get("stage") != "complete"
+            and (include_identity is None or _article_identity(row) == include_identity)
         ]
     else:
         cursor_key = state.setdefault("article_cursors", {}).get(site_id)
@@ -6561,6 +6568,8 @@ def _process_articles(
                 # Completed entries remain useful cursor anchors across runs.
                 site_articles = site_articles[prior_index + 1 :] + site_articles[: prior_index + 1]
         articles = [row for row in site_articles if row.get("stage") != "complete"]
+    downloaded_articles = [row for row in articles if row.get("processing_due")]
+    articles = [row for row in articles if not row.get("processing_due")]
     target_recovery = None
     if prioritize_catalog:
 
@@ -6601,13 +6610,15 @@ def _process_articles(
         articles, MAX_ARTICLE_SCAN_PER_SITE_RUN, recovery, target_recovery
     )
     if preview:
-        selected_articles = scanned_articles[:article_limit]
+        selected_articles = downloaded_articles + scanned_articles[:article_limit]
         reuse_articles: list[dict[str, Any]] = []
         enrichment_articles = selected_articles
     else:
         reuse_articles = []
         enrichment_articles = []
-        for article in scanned_articles:
+        downloaded_reuse = 0
+        downloaded_enrichment = 0
+        for article in downloaded_articles + scanned_articles:
             existing = None
             if article.get("stage") == "hub_verified" and isinstance(
                 article.get("enrichment"), dict
@@ -6625,15 +6636,22 @@ def _process_articles(
                     existing = None
             if _valid_existing_enrichment(existing):
                 reuse_articles.append(article)
+                downloaded_reuse += bool(article.get("processing_due"))
             else:
                 enrichment_articles.append(article)
-        # Existing Hub reuse and target-only retries have a separate finite cap.
-        # They cannot consume the model-generation allowance for new enrichment.
-        reuse_articles = _include_waiting_articles(
-            reuse_articles, MAX_CHEAP_ARTICLES_PER_SITE_RUN, recovery, target_recovery
+                downloaded_enrichment += bool(article.get("processing_due"))
+        # The two caps apply to backlog only. Captures checkpointed before a
+        # run was interrupted also get their processing attempt.
+        reuse_articles = reuse_articles[:downloaded_reuse] + _include_waiting_articles(
+            reuse_articles[downloaded_reuse:],
+            MAX_CHEAP_ARTICLES_PER_SITE_RUN,
+            recovery,
+            target_recovery,
         )
-        enrichment_articles = _include_waiting_articles(
-            enrichment_articles, article_limit, recovery
+        enrichment_articles = enrichment_articles[
+            :downloaded_enrichment
+        ] + _include_waiting_articles(
+            enrichment_articles[downloaded_enrichment:], article_limit, recovery
         )
         selected_articles = enrichment_articles + reuse_articles
     selected_identities = {_article_identity(article) for article in selected_articles}
@@ -6835,11 +6853,13 @@ def _process_articles(
                     reason,
                 )
                 article["stage"] = "complete"
+            article.pop("processing_due", None)
             _atomic_json(_state_path_for_data(state), state)
         except Exception as exc:
             summary["article_errors"].append(f"{article.get('url')}: {type(exc).__name__}: {exc}")
             article["last_error"] = str(exc)[:500]
             article["stage"] = "pending_retry"
+            article.pop("processing_due", None)
             _atomic_json(_state_path_for_data(state), state)
     if preview:
         return summary
@@ -9455,6 +9475,9 @@ def _run_site(
     site_state = state["sites"].setdefault(site_id, {})
     capture_state = site_state
     selected_url = None
+    process_url = None
+    process_identity = None
+    resuming_exact_capture = False
     initial_frontier = None
     catalog_observation = None
     inventory: dict[str, Any] = {}
@@ -9475,6 +9498,23 @@ def _run_site(
         replay_key = hashlib.sha256(selected_url.encode("utf-8")).hexdigest()
         replay_states = site_state.setdefault("exact_replays", {})
         capture_state = replay_states.setdefault(replay_key, {"url": selected_url})
+        process_url = selected_url
+        saved_key = next(
+            (
+                item["catalog_result"]
+                for item in reversed(capture_state.get("queue") or [])
+                if item.get("url") == selected_url and item.get("catalog_result")
+            ),
+            None,
+        )
+        saved_article = state["articles"].get(saved_key)
+        if saved_article and saved_article.get("stage") != "complete":
+            process_url = saved_article["url"]
+            process_identity = saved_key
+            if saved_article.get("processing_due"):
+                # Resume the verified original before reopening its exact URL frontier.
+                capture_state["completed_frontier"] = False
+                resuming_exact_capture = True
         exact_site = Site(
             site.site_id, site.action, (selected_url,), site.hosts, site.delay, 0, site.page_hints
         )
@@ -9669,10 +9709,11 @@ def _run_site(
         _save_catalog_progress(inventory, capture_state)
         if _ACTIVE_STATE_PATH is not None:
             _atomic_json(_ACTIVE_STATE_PATH, state)
-    process_url = selected_url
     if selected_url and captured["downloads"]:
         # A validated redirect can change the article identity used for exact replay.
-        process_url = _canonical_url(str(captured["downloads"][0]["url"]))
+        captured_article = captured["downloads"][0]
+        process_url = _canonical_url(str(captured_article["url"]))
+        process_identity = _article_identity(captured_article)
     if not preview:
         state["active_source_portal_daily_run"] = captured.get("daily_run_id")
         daily_run = (state.get("source_portal_daily_runs") or {}).get(
@@ -9736,6 +9777,7 @@ def _run_site(
         preview=preview,
         article_limit=article_limit,
         include_url=process_url,
+        include_identity=process_identity,
         **({"prioritize_catalog": True} if catalog_observation else {}),
     )
     state.pop("active_catalog_material_run", None)
@@ -9806,7 +9848,11 @@ def _run_site(
     elif captured["budget_exhausted"]:
         source_error = "site reached its bounded HTTP request budget; discovery cursor was retained"
         source_status = "partial"
-    elif not catalog_observation and captured["request_count"] == 0:
+    elif (
+        not catalog_observation
+        and captured["request_count"] == 0
+        and not (resuming_exact_capture and processed["candidate_count"])
+    ):
         source_error = "source made no verified HTTP requests"
         source_status = "failed"
     elif (
@@ -9826,6 +9872,8 @@ def _run_site(
         evidence.append(
             f"HTTP requests={captured['request_count']}/{budget_pause['cap']}; frontier_remaining={captured['frontier_remaining']}; downloaded={len(downloaded)}"
         )
+    elif resuming_exact_capture and processed["candidate_count"]:
+        evidence.append("Resumed a verified exact download without another HTTP request.")
     stages = {
         "downloaded": _receipt_stage(
             source_status,
@@ -10842,7 +10890,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--article-limit",
         type=int,
         default=MAX_ENRICHMENTS_PER_SITE_RUN,
-        help="maximum pending articles to enrich/publish in this site run (1-8)",
+        help="maximum older pending articles to enrich in addition to current downloads (1-8)",
     )
     site.add_argument(
         "--request-limit",

@@ -1213,15 +1213,19 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
 
 
 @pytest.mark.parametrize(
-    ("site_id", "requested_url", "final_url", "raw", "expected_url"),
+    ("site_id", "requested_url", "final_url", "raw", "expected_url", "interrupt_at"),
     [
-        (
-            "iaa",
-            "https://actuaries.org/app/uploads/2026/10/Requested_AI_Paper_Final_Approved.pdf",
-            "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
-            b"%PDF-1.7\nverified same-host redirect payload",
-            "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
-        ),
+        *[
+            (
+                "iaa",
+                "https://actuaries.org/app/uploads/2026/10/Requested_AI_Paper_Final_Approved.pdf",
+                "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
+                b"%PDF-1.7\nverified same-host redirect payload",
+                "https://actuaries.org/app/uploads/2026/10/Canonical_AI_Paper.pdf",
+                checkpoint,
+            )
+            for checkpoint in (None, "capture", "frontier", "retry", "retry-frontier")
+        ],
         (
             "conac-mexico",
             "https://www.conacmexico.org.mx/s/RT-de-Fianzas.pdf",
@@ -1229,6 +1233,7 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "69b2c07f9d515c1d9c5ff6e0/1773322401221/RT+de+Fianzas.pdf",
             b"%PDF-1.7\nverified official CONAC mirror payload",
             "https://www.conacmexico.org.mx/s/RT-de-Fianzas.pdf",
+            None,
         ),
         (
             "conac-mexico",
@@ -1236,6 +1241,7 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "https://static1.squarespace.com/static/594987771d60827a9dbf41de/t/"
             "69b2c07f9d515c1d9c5ff6e0/1773322401221/RT+de+Fianzas.pdf",
             b"%PDF-1.7\nother Squarespace account",
+            None,
             None,
         ),
         (
@@ -1245,9 +1251,19 @@ def test_monitor_only_writes_a_reportable_receipt_after_retry(
             "69b2c07f9d515c1d9c5ff6e0/1773322401221/RT+de+Fianzas.pdf",
             b"<html>Attachment unavailable</html>",
             None,
+            None,
         ),
     ],
-    ids=["same-host", "conac-pdf-mirror", "other-tenant", "non-pdf"],
+    ids=[
+        "same-host",
+        "restart-after-redirect",
+        "restart-after-frontier",
+        "restart-after-retry",
+        "restart-after-retry-frontier",
+        "conac-pdf-mirror",
+        "other-tenant",
+        "non-pdf",
+    ],
 )
 def test_exact_url_processes_only_approved_document_redirects(
     tmp_path: Path,
@@ -1257,9 +1273,12 @@ def test_exact_url_processes_only_approved_document_redirects(
     final_url: str,
     raw: bytes,
     expected_url: str | None,
+    interrupt_at: str | None,
 ) -> None:
     monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
-    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime-state.json")
+    state_path = tmp_path / "runtime-state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    fail_source_once = interrupt_at in {"retry", "retry-frontier"}
 
     class RedirectCrawler:
         site_attempts = 0
@@ -1269,7 +1288,11 @@ def test_exact_url_processes_only_approved_document_redirects(
             self.site_attempts = 0
 
         def _download_file(self, _url: str, staging_dir: Path, **_kwargs):
+            nonlocal fail_source_once
             self.site_attempts += 1
+            if fail_source_once:
+                fail_source_once = False
+                raise RuntimeError("HTTP 503")
             staging_dir.mkdir(parents=True, exist_ok=True)
             staging_path = staging_dir / "redirected.pdf"
             staging_path.write_bytes(raw)
@@ -1282,10 +1305,12 @@ def test_exact_url_processes_only_approved_document_redirects(
             )
 
     processed_urls: list[str | None] = []
+    processed_identities: list[str | None] = []
     monkeypatch.setattr(runtime, "_new_crawler", lambda _root: RedirectCrawler())
 
     def process_articles(*_args, **kwargs):
         processed_urls.append(kwargs["include_url"])
+        processed_identities.append(kwargs["include_identity"])
         return {
             "candidate_count": 1,
             "new_versions": 1,
@@ -1310,7 +1335,32 @@ def test_exact_url_processes_only_approved_document_redirects(
         "receipts_root": str(tmp_path / "receipts"),
         "data_root": str(tmp_path / "data"),
     }
-    state = {"sites": {}, "articles": {}, "target_acks": {}}
+    state = runtime._load_state(state_path)
+    if fail_source_once:
+        runtime._run_site(
+            site_id, "2026-10-25", config, state, "unused-hub", exact_url=requested_url
+        )
+        state = runtime._load_state(state_path)
+        processed_urls.clear()
+        processed_identities.clear()
+    if interrupt_at:
+        save_checkpoint = runtime._atomic_json
+
+        def interrupt(path, state):
+            save_checkpoint(path, state)
+            [replay] = state["sites"][site_id]["exact_replays"].values()
+            if state["articles"] and (
+                interrupt_at in {"capture", "retry"} or replay.get("completed_frontier")
+            ):
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            patch.setattr(runtime, "_atomic_json", interrupt)
+            runtime._run_site(
+                site_id, "2026-10-25", config, state, "unused-hub", exact_url=requested_url
+            )
+        state = runtime._load_state(state_path)
+        assert next(iter(state["articles"].values()))["processing_due"] is True
 
     result = runtime._run_site(
         site_id,
@@ -1322,10 +1372,20 @@ def test_exact_url_processes_only_approved_document_redirects(
     )
 
     assert processed_urls == [expected_url or requested_url]
+    assert processed_identities == [
+        runtime._file_key(expected_url, hashlib.sha256(raw).hexdigest()) if expected_url else None
+    ]
     assert [item["url"] for item in state["articles"].values()] == (
         [expected_url] if expected_url else []
     )
-    assert result["stages"]["downloaded"]["count"] == int(expected_url is not None)
+    assert result["stages"]["downloaded"]["count"] == int(
+        expected_url is not None and interrupt_at is None
+    )
+    if interrupt_at:
+        assert result["stages"]["downloaded"]["status"] == "succeeded"
+        assert (
+            "Resumed a verified exact download without another HTTP request." in result["evidence"]
+        )
     if site_id == "conac-mexico":
         assert not runtime._allowed_host(final_url, runtime.SITES[site_id])
 
@@ -1409,8 +1469,13 @@ def test_exact_url_capture_does_not_repair_normal_site_frontier(
     monkeypatch.setattr(runtime, "_new_crawler", lambda _root: crawler)
     processed_urls: list[str | None] = []
 
-    def process_articles(*_args, **kwargs):
+    def process_articles(_site_id, state, *_args, **kwargs):
         processed_urls.append(kwargs["include_url"])
+        [article] = [
+            row for row in state["articles"].values() if row["url"] == kwargs["include_url"]
+        ]
+        article["stage"] = "complete"
+        article.pop("processing_due", None)
         return {
             "candidate_count": 1,
             "new_versions": 1,
@@ -4357,6 +4422,25 @@ def test_exact_url_pending_count_stays_site_wide_in_daily_report(
     assert attempted == [exact_url, exact_url]
     assert state["article_cursors"][site_id] == cursor
     assert sum(row["stage"] != "complete" for row in state["articles"].values()) == 40
+    other_version = {
+        **articles[cursor],
+        "raw_sha256": hashlib.sha256(b"another version at this URL").hexdigest(),
+        "stage": "downloaded",
+        "processing_due": True,
+    }
+    articles[runtime._article_identity(other_version)] = other_version
+    bound = runtime._process_articles(
+        site_id,
+        state,
+        config,
+        "unused-hub",
+        preview=False,
+        include_url=exact_url,
+        include_identity=cursor,
+        article_limit=1,
+    )
+    assert bound["candidate_count"] == 1 and bound["pending_article_count"] == 40
+    assert other_version["stage"] == "downloaded" and other_version["processing_due"] is True
 
     flow = runtime._load_flow_module()
     receipt_root = tmp_path / "receipts"

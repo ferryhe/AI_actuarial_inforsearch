@@ -25,7 +25,7 @@
 | 13 | `ifoa-uk` / Institute and Faculty of Actuaries | collect | 配置入口换成无 `www` canonical；保留旧 `www` PDF URL 作别名；每批上限 30 页并合并分页结果。 |
 | 14 | `france` / Institut des Actuaires | collect | 使用当前 `/se-documenter/memoires/memoires-d-actuariat-4651` 和 `/se-documenter/supports-des-presentations-39`，继续发现真实文章页；`global/gene/link.php` 的 `doc_id > 1`、`fg=1` 只作文件候选，仍须核对实际响应。2026-11-01 的 17073、17104、17109 三个 ID 均返回会员登录 HTML，应标为受限并停止文件重试，不尝试登录；保存的旧前沿只移除已观察到的失效 memoir 路径。 |
 | 15 | `dav` / German Association of Actuaries | collect | 用 sitemap `lastmod` 驱动 `--since`；AI 路径正则只是召回预筛，最终按摘要/正文分类。 |
-| 16 | `swiss-association-of-actuaries` / Swiss Association of Actuaries | collect | 保持来源过滤和 0.6 秒请求间隔；默认 HTTP cap 30，单站 CLI 可明确使用 `--request-limit 60`。小批次最多复用/重试 24 篇并独立富信息处理最多 8 篇；预算暂停保留 frontier。 |
+| 16 | `swiss-association-of-actuaries` / Swiss Association of Actuaries | collect | 保持来源过滤和 0.6 秒请求间隔；默认 HTTP cap 30，单站 CLI 可明确使用 `--request-limit 60`。本轮下载当轮处理，历史积压最多复用或重试 24 篇，并独立富信息处理最多 8 篇；预算暂停保留 frontier。 |
 | 17 | `italy` / Ordine Nazionale degli Attuari | collect | 接通或移除当前未生效的 `--depth`；补 `/documenti/sezioni-statiche` 种子，低频轮询。 |
 | 18 | `istituto-italiano-degli-attuari` / Istituto Italiano degli Attuari | collect | 独立观察历史入口。演示页和入口错误保留停点与原件，资料基线待建立。 |
 | 19 | `spain` / Instituto de Actuarios Españoles | collect | 修 canonical host；`/document-category/` 于 2026-10-28 再次返回 404，应只清理这个已核实的旧入口，继续复用当前 REST/sitemap 枚举并保存时间和分页游标。 |
