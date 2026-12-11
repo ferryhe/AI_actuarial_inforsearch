@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
       "source_portals.open_source": "Open source directory",
       "source_portals.updates": state.lang === "zh" ? "来源动态" : "Source Updates",
       "source_portals.ai_details": "Verified AI materials ({count})",
+      "source_portals.full_summary": "Read the full summary",
       "source_portals.no_updates": "No public updates yet.",
       "source_portals.search_label": "Search source portals",
       "source_portals.search_placeholder": "Search by name, institution, or overview…",
@@ -114,13 +115,40 @@ it("collapses verified AI titles while keeping all original links available", as
   const disclosure = await screen.findByTestId("source-portal-ai-details");
   const summary = disclosure.querySelector("summary")!;
   expect(summary).toHaveTextContent("9");
-  expect(summary).toHaveTextContent("Verified study 1");
+  expect(summary).not.toHaveTextContent("Verified study 1");
   expect(summary).not.toHaveTextContent("Verified study 9");
   expect(disclosure).not.toHaveAttribute("open");
   await userEvent.click(summary);
   expect(disclosure).toHaveAttribute("open");
   expect(within(disclosure).getAllByRole("link")).toHaveLength(9);
   expect(within(disclosure).getByRole("link", { name: "Verified study 9" })).toHaveAttribute("href", materials[8].url);
+});
+
+it.each(["legacy", "verified"])("keeps a long %s public summary short until expanded", async (kind) => {
+  const firstLine = "The directory added several research topics.";
+  const detail = "The longer published directory summary is still available in the disclosure.";
+  const discovery = kind === "verified"
+    ? { materials: [{ url: "https://www.soa.org/verified.pdf", title: "A verified report" }], partial: false }
+    : undefined;
+  state.apiGet.mockResolvedValue({ portals: [{
+    ...portal,
+    updates: [{
+      ...portal.updates[0],
+      description_en: [discovery && "Found 1 new AI material: A verified report.", firstLine, detail].filter(Boolean).join("\n"),
+      ai_discovery: discovery,
+    }],
+  }] });
+  renderPortalApp(`/source-portals/${portal.portal_key}`);
+
+  expect(await screen.findByText(firstLine, { exact: true })).toBeVisible();
+  const disclosure = screen.getByTestId(discovery ? "source-portal-ai-details" : "source-portal-summary-details");
+  expect(disclosure).not.toHaveAttribute("open");
+  expect(within(disclosure).getByText(new RegExp(detail))).not.toBeVisible();
+  await userEvent.click(disclosure.querySelector("summary")!);
+  expect(within(disclosure).getByText(new RegExp(detail))).toBeVisible();
+  if (discovery) {
+    expect(within(disclosure).getByRole("link", { name: "A verified report" })).toBeVisible();
+  }
 });
 
 it("uses only public summaries for the list date and the daily timeline", async () => {

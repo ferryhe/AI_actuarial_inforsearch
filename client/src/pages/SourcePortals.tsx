@@ -36,9 +36,9 @@ function useSourcePortals() {
     let cancelled = false;
     setLoading(true);
     setError("");
-    apiGet<{ portals: SourcePortal[] }>("/api/source-portals")
+    apiGet<{ portals?: SourcePortal[] }>("/api/source-portals")
       .then((result) => {
-        if (!cancelled) setPortals(result.portals);
+        if (!cancelled) setPortals(result.portals ?? []);
       })
       .catch((reason) => {
         if (!cancelled) setError(formatApiErrorDetail(reason) || t("source_portals.load_error"));
@@ -83,33 +83,35 @@ function PortalObservation({ update }: { update: PortalUpdate }) {
   const { lang, t } = useTranslation();
   const description = observationDescription(update, lang);
   const discovery = update.ai_discovery;
-  if (!discovery) {
-    return <p className="mt-1 break-words text-sm leading-relaxed">{description}</p>;
-  }
-  const { materials, partial } = discovery;
-  const directory = description.split("\n").slice(1).join("\n");
+  const materials = discovery?.materials ?? [];
+  const publicText = (discovery ? description.split("\n").slice(1).join("\n") : description).trim();
+  const firstLine = publicText.split("\n", 1)[0];
+  const preview = firstLine.length > 160 ? `${firstLine.slice(0, 160).trimEnd()}…` : firstLine;
+  const hasFullSummary = preview !== publicText;
   return (
     <div className="mt-1 break-words text-sm leading-relaxed">
-      {materials.length === 0 && <p>{t("source_portals.ai_none")}</p>}
-      {materials.length > 0 && (
-        <details className="group" data-testid="source-portal-ai-details">
+      {discovery && materials.length === 0 && <p>{t("source_portals.ai_none")}</p>}
+      {preview && <p>{preview}</p>}
+      {discovery?.partial && <p className="text-muted-foreground">{t("source_portals.ai_partial")}</p>}
+      {(materials.length > 0 || hasFullSummary) && (
+        <details data-testid={materials.length > 0 ? "source-portal-ai-details" : "source-portal-summary-details"}>
           <summary className="min-h-[44px] cursor-pointer rounded-sm py-2 font-medium text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-            {t("source_portals.ai_details", { count: materials.length })}
-            <span className="ml-4 line-clamp-1 font-normal text-muted-foreground group-open:hidden">
-              {materials.slice(0, 3).map((material) => material.title).join(" · ")}
-            </span>
+            {materials.length > 0
+              ? t("source_portals.ai_details", { count: materials.length })
+              : t("source_portals.full_summary")}
           </summary>
-          <ul className="ml-4 list-disc space-y-1 pb-1 pl-4">
-            {materials.map((material) => (
-              <li key={material.url} className="[overflow-wrap:anywhere]">
-                <a href={material.url} className="text-primary underline underline-offset-2">{material.title}</a>
-              </li>
-            ))}
-          </ul>
+          {materials.length > 0 && (
+            <ul className="ml-4 list-disc space-y-1 pb-1 pl-4">
+              {materials.map((material) => (
+                <li key={material.url} className="[overflow-wrap:anywhere]">
+                  <a href={material.url} className="text-primary underline underline-offset-2">{material.title}</a>
+                </li>
+              ))}
+            </ul>
+          )}
+          {hasFullSummary && <p className="whitespace-pre-line">{publicText}</p>}
         </details>
       )}
-      {partial && <p className="text-muted-foreground">{t("source_portals.ai_partial")}</p>}
-      {directory && <p className="whitespace-pre-line">{directory}</p>}
     </div>
   );
 }
