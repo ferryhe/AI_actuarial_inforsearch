@@ -33,10 +33,19 @@ portals[0].entry_links = [
   { url: "https://www.soa.org/research/topics/artificial-intelligence-res-report-list/", title_zh: "SOA 人工智能研究报告目录", title_en: "SOA AI Research Reports" },
   { url: "https://www.soa.org/resources/research-reports/2025/research-ai-bulletin/", title_zh: "SOA 人工智能公报", title_en: "SOA AI Bulletin" },
 ];
-portals[0].updates.push({
+portals[0].updates.unshift({
   acquired_on: "2026-11-02",
   description_zh: "未发现新的 AI 资料。",
   description_en: "No new AI materials were found.",
+});
+portals[0].updates.unshift({
+  acquired_on: "2026-11-03",
+  description_zh: "新发现1份AI资料：「New AI Study」。",
+  description_en: "Found 1 new AI material: “New AI Study”.",
+  ai_discovery: {
+    materials: [{ url: "https://example.org/research/new-material.pdf", title: "New AI Study" }],
+    partial: true,
+  },
 });
 portals[0].intake_updates = [{
   acquired_on: "2026-11-01",
@@ -110,51 +119,24 @@ try {
         assert.equal(await entryLinks.nth(index).getAttribute("href"), entry.url);
         assert.equal((await entryLinks.nth(index).innerText()).trim(), language === "zh" ? entry.title_zh : entry.title_en);
       }
-      assert.equal(await page.getByText(language === "zh" ? portals[0].updates[0].description_zh : portals[0].updates[0].description_en).count(), 1);
+      assert.equal(await page.getByText(language === "zh" ? portals[0].updates[2].description_zh : portals[0].updates[2].description_en).count(), 1);
+      await page.getByRole("heading", { name: language === "zh" ? "来源动态" : "Source Updates" }).waitFor();
       const activity = page.getByTestId("source-portal-activity-day");
-      assert.deepEqual(await activity.locator("time").evaluateAll((nodes) => nodes.map((node) => node.dateTime)), ["2026-12-02", "2026-11-02", "2026-11-01"]);
+      assert.deepEqual(await activity.locator("time").evaluateAll((nodes) => nodes.map((node) => node.dateTime)), ["2026-11-03", "2026-11-02", "2026-11-01"]);
       assert.equal(await activity.nth(1).locator("details").count(), 0);
-      assert.ok((await activity.nth(1).innerText()).includes(language === "zh" ? "当天入库 0 条" : "0 collected records"));
-      const intake = activity.nth(2).getByTestId("source-portal-intake-details");
-      const file = intake.getByText("New AI Study", { exact: true });
+      assert.equal(await page.getByTestId("source-portal-intake-details").count(), 0);
+      assert.equal(await page.getByTestId("source-portal-catalog-run").count(), 0);
+      const disclosure = activity.first().getByTestId("source-portal-ai-details");
+      const file = disclosure.getByRole("link", { name: "New AI Study", includeHidden: true });
+      await file.waitFor({ state: "attached" });
       assert.equal(await file.isVisible(), false);
-      await intake.locator("summary").focus();
+      await disclosure.locator("summary").focus();
       await page.keyboard.press("Enter");
       await file.waitFor({ state: "visible" });
-      await intake.locator("summary").click();
+      assert.equal(await file.getAttribute("href"), "https://example.org/research/new-material.pdf");
+      await disclosure.locator("summary").click();
       await file.waitFor({ state: "hidden" });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
-      const zh = language === "zh";
-      const sharedLabel = zh ? "SOA 轮转共用" : "Shared across the SOA rotation";
-      const history = zh ? "历史队列剩余 1" : "Historical queue remaining: 1";
-      const progress = zh ? "增量完成 0 项、历史完成 1 项" : "Completed work: 0 incremental and 1 historical";
-      const cursor = zh ? "历史续采位置" : "Historical cursor";
-      const discoveries = zh ? "新链接 0 个网页、0 份文件" : "New links: 0 pages and 0 files";
-      for (const [key, baseline, originalCount] of [
-        ["soa-artificial-intelligence", zh ? "首次基线" : "First baseline", 0],
-        ["soa-research-topics", zh ? "未记录" : "Not recorded", 1],
-        ["source-3", zh ? "首次基线" : "First baseline", 0],
-      ]) {
-        await page.goto(`${base}/source-portals/${key}`);
-        const run = page.getByTestId("source-portal-catalog-run");
-        await run.locator("summary").click();
-        assert.ok((await run.locator("summary").innerText()).includes(baseline));
-        const shared = run.getByRole("group", { name: sharedLabel });
-        if (key === "source-3") {
-          assert.equal(await shared.count(), 0);
-          const summary = await run.innerText();
-          for (const expected of [history, progress, cursor, otherCursor]) assert.ok(summary.includes(expected));
-        } else {
-          assert.equal(await shared.count(), 1, `${key} ${language} ${viewport.width} shared rotation scope`);
-          const summary = await shared.innerText();
-          for (const expected of [sharedLabel, history, progress, cursor, original]) assert.ok(summary.includes(expected));
-          assert.ok(!summary.includes(discoveries));
-          assert.equal(await shared.locator("a").count(), 0);
-        }
-        assert.ok((await run.innerText()).includes(discoveries));
-        assert.equal(await run.locator(`a[href="${original}"]`).count(), originalCount);
-        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
-      }
       await page.goto(`${base}/source-portals`);
       await page.getByTestId("source-portals-list").waitFor();
       if (viewport.width === 375) {
