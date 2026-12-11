@@ -38,8 +38,10 @@ MATERIAL_SORT_TIME = f"""
 VERSION_INTAKE_TIME = f"""
     COALESCE((
         SELECT e.legacy_first_seen FROM original_date_events e
-        WHERE (e.url, e.sha256, e.version_id) = (f.url, f.sha256, rv.version_id)
-          AND e.legacy_first_seen IS NOT NULL AND NOT rv.url_time_conflicted
+        WHERE (e.url, e.sha256) = (f.url, f.sha256)
+          AND e.version_id = COALESCE(rv.version_id, rb.version_id, e.version_id)
+          AND e.legacy_first_seen IS NOT NULL
+          AND rv.url_time_conflicted IS DISTINCT FROM TRUE AND rb.status IS DISTINCT FROM 'conflict'
           AND (rv.first_seen IS NULL OR ai_julianday(e.legacy_first_seen) < ai_julianday(rv.first_seen))
         ORDER BY ai_julianday(e.legacy_first_seen), e.revision
         LIMIT 1

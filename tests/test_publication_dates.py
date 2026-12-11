@@ -2712,6 +2712,16 @@ def test_verified_legacy_arrival_survives_metadata_only_and_later_rearrival(
     _write_original(storage, URL, *original, V1_SEEN, bind=False)
     if not metadata_first:
         assert sync()["date_revision"] == 1
+        sha = original[1]["raw_sha256"]
+        other_sha = hashlib.sha256(b"unbound recrawl").hexdigest()
+        with storage.transaction():
+            for previous, current in ((sha, other_sha), (other_sha, sha)):
+                storage._conn.execute(
+                    "INSERT INTO report_material_url_changes (url, previous_sha256, replacement_sha256) "
+                    "VALUES (?, ?, ?)",
+                    (URL, previous, current),
+                )
+        assert intake_on("2026-11-25", "2026-11-26") == {URL: V1_SEEN}
     storage.record_hub_file_version(
         URL,
         original[1]["content_version_id"],
