@@ -387,6 +387,7 @@ def source_portal_daily_intake(*, db_path: str, day: date) -> dict[str, Any]:
             first_seen_from=acquired_on,
             first_seen_before=end.astimezone(timezone.utc).isoformat(),
             limit=None,
+            exclude_urls=SOURCE_PORTAL_URLS,
             include_publication_date=True,
             version_first_seen=True,
         )

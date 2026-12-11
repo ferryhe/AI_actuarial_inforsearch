@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from ai_actuarial.api.app import create_app
 from ai_actuarial.api.services.weekly_updates import generate_weekly_update_summary
+from ai_actuarial.source_portals import SOURCE_PORTALS_BY_KEY
 from ai_actuarial.source_registry import install_registry
 from ai_actuarial.storage import Storage
 from tests.postgres_helpers import postgres_url_for_path
@@ -302,6 +303,7 @@ def test_weekly_files_api_projects_a_title_edit_without_rebuilding_snapshot(
 def test_source_daily_intake_requires_a_public_update_and_uses_eastern_days(tmp_path, monkeypatch):
     client, db_path, _operator_token = _build_client(tmp_path, monkeypatch)
     portal = "cas-publications-research"
+    directory = SOURCE_PORTALS_BY_KEY[portal].url
     day = "2026-03-12"
     assert client.get(f"/api/source-portals/daily?day={day}").json() == {"intake": {}}
 
@@ -324,6 +326,20 @@ def test_source_daily_intake_requires_a_public_update_and_uses_eastern_days(tmp_
                 "INSERT INTO source_portal_catalog_runs (portal_key, run_id, observed_on, projected_at, "
                 "detail_json) VALUES (?, 'private-run', '2026-01-01', now(), '{\"baseline\": \"first\"}')",
                 (portal,),
+            )
+            storage.insert_file(
+                url=directory,
+                sha256="directory",
+                title="Source directory",
+                source_site="cas",
+                source_page_url=directory,
+                original_filename="directory.html",
+                local_path=str(tmp_path / "directory.html"),
+                bytes=100,
+                content_type="text/html",
+            )
+            conn.execute(
+                "UPDATE files SET first_seen = '2026-03-12T18:00:00Z' WHERE url = ?", (directory,)
             )
             conn.execute(
                 "UPDATE files SET first_seen = CASE WHEN url LIKE '%/lower.pdf' "

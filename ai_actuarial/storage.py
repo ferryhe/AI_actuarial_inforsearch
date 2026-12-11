@@ -3347,9 +3347,9 @@ class Storage:
                 params.extend([category, f"{category};%", f"%; {category}", f"%; {category};%"])
 
         if version_first_seen and not (snapshot_id or material_view or self._schema_only):
-            from ai_actuarial.report_material_site import MATERIAL_SORT_TIME, MEMBER_BINDINGS
+            from ai_actuarial.report_material_site import MEMBER_BINDINGS, VERSION_INTAKE_TIME
 
-            snapshot_first_seen = MATERIAL_SORT_TIME
+            snapshot_first_seen = VERSION_INTAKE_TIME
             join_clause = catalog_join_clause + MEMBER_BINDINGS
             if order_by == "first_seen":
                 order_column = snapshot_first_seen

@@ -209,6 +209,7 @@ function SourceDailyCollection({ portals }: { portals: SourcePortal[] }) {
           {days.map((value) => <option key={value} value={value}>{formatDate(value, lang)}</option>)}
         </select>
       </div>
+      <p className="text-xs text-muted-foreground">{t("source_portals.recent_rule")}</p>
       {result?.day !== day ? (
         <p className="text-sm text-muted-foreground" role="status">{t("source_portals.loading_intake")}</p>
       ) : !intake ? (
