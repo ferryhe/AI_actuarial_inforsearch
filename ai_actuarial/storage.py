@@ -3346,10 +3346,16 @@ class Storage:
                 )
                 params.extend([category, f"{category};%", f"%; {category}", f"%; {category};%"])
 
+        intake_metadata = "c.bilingual_metadata_json"
         if version_first_seen and not (snapshot_id or material_view or self._schema_only):
-            from ai_actuarial.report_material_site import MEMBER_BINDINGS, VERSION_INTAKE_TIME
+            from ai_actuarial.report_material_site import (
+                MEMBER_BINDINGS,
+                VERSION_INTAKE_METADATA,
+                VERSION_INTAKE_TIME,
+            )
 
             snapshot_first_seen = VERSION_INTAKE_TIME
+            intake_metadata = VERSION_INTAKE_METADATA
             join_clause = catalog_join_clause + MEMBER_BINDINGS
             if order_by == "first_seen":
                 order_column = snapshot_first_seen
@@ -3430,7 +3436,7 @@ class Storage:
                    END AS has_markdown,
                    c.markdown_source, c.markdown_updated_at,
                    c.rag_chunk_count, c.rag_indexed_at,
-                   c.bilingual_metadata_json
+                   {intake_metadata}
         """
         if material_view:
             group_order = f"r.sort_value {direction} NULLS LAST, r.material_key"

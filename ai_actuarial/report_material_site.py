@@ -47,6 +47,15 @@ VERSION_INTAKE_TIME = f"""
         LIMIT 1
     ), {MATERIAL_SORT_TIME})
 """
+VERSION_INTAKE_METADATA = f"""
+    CASE WHEN c.sha256 = f.sha256 AND rb.status IS DISTINCT FROM 'conflict' AND (
+        NULLIF(c.bilingual_metadata_json, '')::jsonb #> '{{hub_enrichment,content_version_id}}'
+            = to_jsonb(rv.version_id)
+        OR (NOT {_URL_REPLACED} AND rb.multiple_versions IS DISTINCT FROM TRUE
+            AND NOT EXISTS (SELECT 1 FROM report_material_versions other
+                            WHERE other.url = f.url AND other.sha256 <> f.sha256))
+    ) THEN c.bilingual_metadata_json END
+"""
 BOUND_MATERIAL_VERSION_HISTORY = """
     FROM report_material_versions v
     JOIN report_material_members m ON m.version_id = v.version_id

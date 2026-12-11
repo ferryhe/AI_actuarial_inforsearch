@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from itertools import islice
 from typing import Any, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
@@ -273,7 +272,12 @@ def _weekly_member_date(storage, row, expected=None, *, snapshot=None, frozen_da
 
 
 def weekly_intake(
-    storage: Storage, snapshot: Mapping[str, Any], *, use_versioned_dates=True
+    storage: Storage,
+    snapshot: Mapping[str, Any],
+    *,
+    use_versioned_dates=True,
+    offset: int = 0,
+    limit: int | None = None,
 ) -> Iterator[tuple[dict[str, Any], str, str | None]]:
     metadata = snapshot.get("metadata") or {}
     frozen = metadata.get(_FROZEN_MEMBER_DATES) if use_versioned_dates else None
@@ -285,11 +289,13 @@ def weekly_intake(
         read_legacy_dates = getattr(storage, "get_legacy_weekly_dates", None)
         if read_legacy_dates is not None:
             prior = read_legacy_dates(snapshot["id"])
-    offset = 0
-    while offset < snapshot["file_count"]:
+    end = snapshot["file_count"]
+    if limit is not None:
+        end = min(end, offset + limit)
+    while offset < end:
         rows, _ = storage.list_weekly_snapshot_files(
             snapshot_id=snapshot["id"],
-            limit=500,
+            limit=min(500, end - offset),
             offset=offset,
             include_publication=True,
         )
@@ -611,7 +617,6 @@ def get_weekly_update_summary_files(
             if snapshot is None:
                 raise WeeklySnapshotNotFoundError(snapshot_id)
             total = snapshot["file_count"]
-            start = query["offset"]
             files = [
                 {
                     **row,
@@ -619,9 +624,7 @@ def get_weekly_update_summary_files(
                     "intake_timing": timing,
                     "file_available": row["file_available"],
                 }
-                for row, timing, published_time in islice(
-                    weekly_intake(storage, snapshot), start, start + query["limit"]
-                )
+                for row, timing, published_time in weekly_intake(storage, snapshot, **query)
             ]
         else:
             try:

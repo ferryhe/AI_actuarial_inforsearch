@@ -233,6 +233,20 @@ def test_weekly_files_api_projects_a_title_edit_without_rebuilding_snapshot(
     assert classified.json()["files"][0]["intake_timing"] == "other"
     assert classified.json()["files"][0]["file_available"] is True
     assert classified.json()["truncated"] is True
+    read_members = Storage.list_weekly_snapshot_files
+    windows = []
+
+    def track_member_reads(storage, **options):
+        windows.append((options["offset"], options["limit"]))
+        return read_members(storage, **options)
+
+    with monkeypatch.context() as check:
+        check.setattr(Storage, "list_weekly_snapshot_files", track_member_reads)
+        next_classified = client.get(
+            f"/api/weekly-updates/{snapshot['id']}/files?classified=true&limit=1&offset=1"
+        ).json()
+    assert windows == [(1, 1)]
+    assert next_classified["files"][0]["url"] == first.json()["files"][1]["url"]
     assert (
         next(item for item in first.json()["files"] if item["url"] == target_url)["title"]
         == "Weekly lower"
@@ -390,6 +404,10 @@ def test_source_daily_intake_requires_a_public_update_and_uses_eastern_days(tmp_
                 (current_sha, url),
             )
             storage._conn.execute(
+                "UPDATE catalog_items SET sha256 = ? WHERE file_url = ?",
+                (current_sha, url),
+            )
+            storage._conn.execute(
                 "INSERT INTO report_material_versions (url, sha256, version_id, first_seen) "
                 "VALUES (?, ?, 1, '2026-03-13T18:30:00Z')",
                 (url, current_sha),
@@ -404,7 +422,8 @@ def test_source_daily_intake_requires_a_public_update_and_uses_eastern_days(tmp_
     history = client.get(f"/api/source-portals/daily?day={day}").json()["intake"][portal]
     assert [row["url"] for row in history] == ["https://www.casact.org/middle.pdf"]
     following = client.get("/api/source-portals/daily?day=2026-03-13").json()["intake"][portal]
-    assert (
-        next(item for item in following if item["url"].endswith("/lower.pdf"))["title"]
-        == "Replacement"
-    )
+    replacement = next(item for item in following if item["url"].endswith("/lower.pdf"))
+    assert replacement["title"] == "Replacement"
+    assert replacement["timing"] == "other"
+    assert replacement["published_on"] is None
+    assert not replacement["since_baseline"]
