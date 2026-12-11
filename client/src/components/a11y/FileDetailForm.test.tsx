@@ -15,6 +15,53 @@ vi.mock("@/hooks/use-theme", () => ({ useTheme: () => ({ theme: "light", toggleT
 beforeEach(() => { window.scrollTo = vi.fn(); window.history.pushState({}, "", "/file-detail?url=file-smoke"); apiGet.mockImplementation((url) => Promise.resolve(url.includes("/detail") ? { file: { url: "file-smoke", title: "Smoke file", original_filename: "smoke.pdf", source_site: "smoke", content_type: "text/plain", bytes: 12, local_path: "/tmp/smoke.txt", category: "General", summary: "Summary", keywords: ["actuarial"] } } : url.includes("/markdown") ? { markdown: { markdown_content: "text", markdown_source: "manual" } } : url.includes("chunk-sets") ? { chunk_sets: [] } : url.includes("categories") ? { categories: { General: [] } } : url.includes("chunk/profiles") ? { profiles: [{ profile_id: "p", name: "Default" }] } : { tasks: [] })); });
 afterEach(() => { cleanup(); localStorage.removeItem("lang"); });
 it.each([
+  { scenario: "mixed links", hasReportFiles: true },
+  { scenario: "references only", hasReportFiles: false },
+])("shows only readable report originals and attachments ($scenario)", async ({ hasReportFiles }) => {
+  localStorage.setItem("lang", "en");
+  const from = "/database?page=2&view=files";
+  window.history.pushState({}, "", `/file-detail?url=file-smoke&from=${encodeURIComponent(from)}`);
+  const reportFiles = [
+    { role: "primary", status: "confirmed", url: "https://example.test/report.pdf", label: "Report PDF" },
+    { role: "introduction", status: "confirmed", url: "https://example.test/report", label: "Report page" },
+    { role: "attachment", status: "confirmed", url: "https://example.test/appendix.pdf", label: "Appendix" },
+  ];
+  const otherLinks = [
+    { role: "related", status: "missing", url: null, label: "External citation" },
+    { role: "related", status: "confirmed", url: "https://example.test/citation.pdf", label: "Catalogued citation" },
+    { role: "attachment", status: "pending", url: null, label: "Unverified appendix" },
+    { role: "primary", status: "unavailable", url: null, label: "Unavailable report PDF" },
+  ];
+  const getFixture = apiGet.getMockImplementation()!;
+  apiGet.mockImplementation(async (url) => {
+    const response = await getFixture(url);
+    if (!url.includes("/files/detail?")) return response;
+    return {
+      file: {
+        ...response.file,
+        material_links: [...(hasReportFiles ? reportFiles : []), ...otherLinks],
+      },
+    };
+  });
+  render(<Layout><FileDetail /></Layout>);
+  await screen.findByTestId("text-original-publication-date");
+  if (!hasReportFiles) {
+    expect(screen.queryByTestId("report-material-links")).not.toBeInTheDocument();
+    return;
+  }
+  const links = within(screen.getByTestId("report-material-links")).getAllByRole("link");
+  expect(links.map((link) => link.textContent)).toEqual([
+    "Read the report", "View official introduction", "Appendix",
+  ]);
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(
+    reportFiles.map(({ url }) => `/file-detail?url=${encodeURIComponent(url)}&from=${encodeURIComponent(from)}`),
+  );
+  expect(screen.getByTestId("report-material-links")).not.toHaveTextContent(
+    /External citation|Catalogued citation|Unverified appendix|unavailable on this site/,
+  );
+});
+
+it.each([
   { lang: "en", date: "2024-02", label: "Original publication date", shown: "Feb 2024" },
   { lang: "zh", date: "2025-01-01", label: "原始发布日期", shown: "2025年1月1日" },
   { lang: "en", date: "2023", label: "Original publication date", shown: "2023" },

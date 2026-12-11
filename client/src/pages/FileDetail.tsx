@@ -882,6 +882,9 @@ export default function FileDetail() {
   const effectiveMarkdownSource = markdown?.markdown_source || file.markdown_source || "";
   const effectiveMarkdownUpdatedAt = markdown?.markdown_updated_at || file.markdown_updated_at || "";
   const markdownContent = markdown?.markdown_content || "";
+  const reportLinks = (file.material_links ?? []).flatMap(({ role, url, label }) =>
+    url && ["primary", "introduction", "attachment"].includes(role) ? [{ role, url, label }] : [],
+  );
   const candidateInterpretation = !isDeleted && interpretation?.identity === interpretationIdentity
     ? interpretation.item : null;
   const currentInterpretation = candidateInterpretation && (
@@ -1021,23 +1024,19 @@ export default function FileDetail() {
       </motion.div>
       {mutationError?.action === "edit" && <p id="error-file-detail-mutation" role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{mutationError.message}</p>}
 
-      {!!file.material_links?.length && (
+      {reportLinks.length > 0 && (
         <section aria-label={t("fv.report_links")} className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-border bg-card px-4 py-2" data-testid="report-material-links">
-          {file.material_links.map((relation, index) => {
+          {reportLinks.map((relation, index) => {
             const label = relation.role === "primary"
               ? t("fv.report_body")
               : relation.role === "introduction"
                 ? t("fv.report_intro")
                 : relation.label || t("fv.report_attachment");
-            const key = `${relation.role}-${relation.url || relation.label}-${index}`;
-            return relation.url ? (
+            const key = `${relation.role}-${relation.url}-${index}`;
+            return (
               <Link key={key} href={buildFileDetailPath(relation.url, fromParam)} className="inline-flex min-h-[44px] items-center text-sm font-medium text-primary underline">
                 {label}
               </Link>
-            ) : (
-              <span key={key} className="text-sm text-muted-foreground">
-                {label} · {t(relation.status === "pending" ? "fv.report_pending" : "fv.report_unavailable")}
-              </span>
             );
           })}
         </section>
