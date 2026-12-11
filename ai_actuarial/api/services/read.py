@@ -3,11 +3,13 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterator, Mapping
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from ai_actuarial.api.services.weekly_updates import (
+    _verified_publication_timing,
     current_utc_iso_week_period,
     eastern_intake_day,
     publication_timing,
@@ -292,7 +294,10 @@ def _source_intake(storage: Storage) -> Iterator[tuple[dict[str, Any], str, str 
 
 
 def _source_intake_updates(
-    storage: Storage, portal_keys: set[str]
+    storage: Storage,
+    portal_keys: set[str],
+    *,
+    rows: Iterator[tuple[dict[str, Any], str, str | None]] | None = None,
 ) -> dict[str | None, list[dict[str, Any]]]:
     by_host: dict[str, set[str]] = {}
     for portal in SOURCE_PORTALS:
@@ -300,7 +305,7 @@ def _source_intake_updates(
         by_host.setdefault(host, set()).add(portal.site_ids[0])
     by_key: dict[str | None, dict[str, dict[str, Any]]] = {}
     seen: set[tuple[str, str]] = set()
-    for row, timing, published_on in _source_intake(storage):
+    for row, timing, published_on in _source_intake(storage) if rows is None else rows:
         url = row["url"]
         first_seen = row["first_seen"]
         day = eastern_intake_day(first_seen)
@@ -332,6 +337,15 @@ def _source_intake_updates(
             },
         )
         update[f"{timing}_count"] += 1
+        titles = {}
+        if rows is not None:
+            metadata = row.get("bilingual_metadata") or {}
+            titles = {
+                f"title_{lang}": metadata[lang]["title"]
+                for lang in ("zh", "en")
+                if isinstance(metadata.get(lang), dict)
+                and isinstance(metadata[lang].get("title"), str)
+            }
         update["files"].append(
             {
                 "url": url,
@@ -340,6 +354,7 @@ def _source_intake_updates(
                 "timing": timing,
                 "published_on": published_on,
                 "available": row.get("file_available", True),
+                **titles,
             }
         )
     for days in by_key.values():
@@ -351,6 +366,67 @@ def _source_intake_updates(
         key: sorted(days.values(), key=lambda update: update["acquired_on"], reverse=True)
         for key, days in by_key.items()
     }
+
+
+def source_portal_daily_intake(*, db_path: str, day: date) -> dict[str, Any]:
+    """Show only visible catalog records for a day with published source summaries."""
+    acquired_on = day.isoformat()
+    storage = Storage(db_path)
+    try:
+        keys = {
+            key
+            for (key,) in storage._conn.execute(
+                "SELECT portal_key FROM source_portal_updates WHERE acquired_on = ?",
+                (acquired_on,),
+            ).fetchall()
+        }
+        if not keys:
+            return {"intake": {}}
+        end = datetime.combine(day + timedelta(days=1), time.min, ZoneInfo("America/New_York"))
+        files, _ = storage.query_files_with_catalog(
+            first_seen_from=acquired_on,
+            first_seen_before=end.astimezone(timezone.utc).isoformat(),
+            limit=None,
+            include_publication_date=True,
+            version_first_seen=True,
+        )
+
+        def daily_rows():
+            for row in files:
+                if eastern_intake_day(row["first_seen"]) != day:
+                    continue
+                timing, published_on = (
+                    _verified_publication_timing(row, row["publication_date"])
+                    if row.get("date_evidence")
+                    else publication_timing(row)
+                )
+                if published_on and published_on > acquired_on[: len(published_on)]:
+                    timing, published_on = "other", None
+                yield row, timing, published_on
+
+        groups = _source_intake_updates(storage, keys, rows=daily_rows())
+        baselines = dict(
+            storage._conn.execute(
+                "SELECT portal_key, min(observed_on) FROM source_portal_catalog_runs "
+                "WHERE portal_key = ANY(?) AND detail_json->>'baseline' = 'first' "
+                "GROUP BY portal_key",
+                (sorted(keys),),
+            ).fetchall()
+        )
+    finally:
+        storage.close()
+    intake = {}
+    for key in keys:
+        summary = next(iter(groups.get(key, [])), None)
+        entries = summary["files"] if summary else []
+        baseline = str(baselines.get(key) or "")
+        for entry in entries:
+            published = entry["published_on"]
+            entry["since_baseline"] = bool(
+                baseline and published and published > baseline[: len(published)]
+            )
+        intake[key] = entries
+    return {"intake": intake}
 
 
 def list_source_portals(

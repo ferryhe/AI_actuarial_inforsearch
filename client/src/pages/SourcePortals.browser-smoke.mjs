@@ -92,7 +92,13 @@ try {
         calls.push({ method: route.request().method(), pathname });
         const body = pathname === "/api/auth/me"
           ? { data: { require_auth: false, authenticated: true, user: { id: 1, role: "admin", is_active: true }, permissions: ["files.read", "stats.read"] } }
-          : pathname === "/api/source-portals" ? { portals: portalRows } : {};
+          : pathname === "/api/source-portals" ? { portals: portalRows }
+          : pathname === "/api/source-portals/daily" ? { intake: {
+            "soa-artificial-intelligence": [{
+              url: "https://example.org/archive.pdf", title: "Archived report", title_zh: "历史报告",
+              timing: "backfill", published_on: "2026-01-01", since_baseline: true,
+            }],
+          } } : {};
         return route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
       });
 
@@ -102,8 +108,19 @@ try {
       await sourceEntry.click();
       await page.waitForURL(/\/source-portals$/);
 
-      await page.goto(`${base}/source-portals`);
       await page.getByTestId("source-portals-title").waitFor();
+      const daily = page.getByTestId("source-portals-daily");
+      await daily.waitFor();
+      assert.equal(await daily.getByRole("combobox").inputValue(), "2026-11-03");
+      const intake = daily.getByTestId("source-daily-intake");
+      await intake.waitFor();
+      assert.equal(await intake.getAttribute("open"), null);
+      await intake.locator("summary").press("Enter");
+      const record = intake.getByRole("link", { name: language === "zh" ? "历史报告" : "Archived report" });
+      assert.equal(new URL(await record.getAttribute("href"), base).searchParams.get("url"), "https://example.org/archive.pdf");
+      await daily.getByRole("combobox").selectOption("2026-11-02");
+      await page.waitForURL(/day=2026-11-02/);
+      await page.getByRole("link", { name: language === "zh" ? "按来源浏览" : "Browse sources" }).click();
       await page.getByTestId("source-portals-list").waitFor();
       assert.equal(await page.getByTestId("source-portal-row").count(), 20);
       if (viewport.width >= 640) {
@@ -137,7 +154,7 @@ try {
       await disclosure.locator("summary").click();
       await file.waitFor({ state: "hidden" });
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
-      await page.goto(`${base}/source-portals`);
+      await page.goto(`${base}/source-portals?view=sources`);
       await page.getByTestId("source-portals-list").waitFor();
       if (viewport.width === 375) {
         const row = page.getByTestId("source-portal-row").nth(19);
@@ -188,7 +205,7 @@ try {
       await page.goto(`${base}/source-portals/unknown-entry`);
       await page.getByTestId("source-portal-not-found").waitFor();
       await page.getByTestId("source-portal-back").click();
-      await page.waitForURL(`${base}/source-portals`);
+      await page.waitForURL(`${base}/source-portals?view=sources`);
       assert.ok(calls.every(({ method, pathname }) => method === "GET" && !/generate|retry/.test(pathname)));
       await page.close();
       console.log(`Source portal scope passed for ${replay ? `target ${index + 1}` : "fixture"}, ${language}, ${viewport.width}px.`);

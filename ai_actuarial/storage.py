@@ -3189,6 +3189,7 @@ class Storage:
         material_view: bool = False,
         allow_material_markdown: bool = True,
         include_publication_date: bool = False,
+        version_first_seen: bool = False,
     ) -> tuple[list[dict], int]:
         """Query files with catalog information, filtering and pagination.
 
@@ -3209,6 +3210,7 @@ class Storage:
             published_time_from: Inclusive UTC-date boundary for verified day-precision publication
             published_time_before: Exclusive UTC-date boundary for verified day-precision publication
             snapshot_id: Restrict rows to immutable weekly snapshot membership
+            version_first_seen: Use the current exact version's intake timestamp for original rows
 
         Returns:
             Tuple of (list of file dicts, total count)
@@ -3343,6 +3345,14 @@ class Storage:
                     "(c.category = ? OR c.category LIKE ? OR c.category LIKE ? OR c.category LIKE ?)"
                 )
                 params.extend([category, f"{category};%", f"%; {category}", f"%; {category};%"])
+
+        if version_first_seen and not (snapshot_id or material_view or self._schema_only):
+            from ai_actuarial.report_material_site import MATERIAL_SORT_TIME, MEMBER_BINDINGS
+
+            snapshot_first_seen = MATERIAL_SORT_TIME
+            join_clause = catalog_join_clause + MEMBER_BINDINGS
+            if order_by == "first_seen":
+                order_column = snapshot_first_seen
 
         window_filters, window_params = _timestamp_filters(
             snapshot_first_seen, first_seen_from, first_seen_before

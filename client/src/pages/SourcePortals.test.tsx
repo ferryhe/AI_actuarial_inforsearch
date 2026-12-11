@@ -11,6 +11,12 @@ const state = vi.hoisted(() => ({
   translate: (key: string, values?: Record<string, string | number>) => {
     const message = ({
       "source_portals.title": state.lang === "zh" ? "来源动态" : "Source Updates",
+      "source_portals.daily": "Daily collection",
+      "source_portals.browse": "Browse sources",
+      "source_portals.collection_day": "Collection date",
+      "source_portals.no_intake": "No intake records.",
+      "source_portals.after_baseline": "Published after the baseline",
+      "source_portals.back_to_daily": "Back to daily collection",
       "source_portals.subtitle": "Browse directories.",
       "source_portals.load_error": "Could not load source portals",
       "source_portals.empty": "No source portals are available yet.",
@@ -73,7 +79,7 @@ const portal = {
   ],
 };
 
-function renderPortalApp(path = "/source-portals") {
+function renderPortalApp(path = "/source-portals?view=sources") {
   const location = memoryLocation({ path, record: true });
   const result = render(
     <Router hook={location.hook}>
@@ -102,6 +108,34 @@ beforeEach(() => {
   state.lang = "en";
 });
 afterEach(() => cleanup());
+
+it("defaults to the latest public day, links verified intake and supports browsing an older day", async () => {
+  const url = "https://www.soa.org/archive.pdf";
+  state.apiGet.mockImplementation(async (path: string) => {
+    if (path === "/api/source-portals") return { portals: [portal, { ...portal, portal_key: "older", updates: [portal.updates[1]] }] };
+    if (path.endsWith("2026-11-01")) {
+      return { intake: { [portal.portal_key]: [
+        { url, title: "Archived report", timing: "backfill", published_on: "2024-06-01", since_baseline: true },
+      ] } };
+    }
+    return { intake: {} };
+  });
+  const user = userEvent.setup();
+  renderPortalApp("/source-portals");
+  expect(await screen.findByRole("combobox", { name: "Collection date" })).toHaveValue("2026-11-01");
+  expect(await screen.findAllByTestId("source-daily-row")).toHaveLength(1);
+  const details = await screen.findByTestId("source-daily-intake");
+  expect(details).not.toHaveAttribute("open");
+  await user.click(details.querySelector("summary")!);
+  const file = within(details).getByRole("link", { name: "Archived report" });
+  expect(new URL(file.getAttribute("href")!, "http://localhost").searchParams.get("url")).toBe(url);
+  expect(details).toHaveTextContent("Published after the baseline");
+  await user.selectOptions(screen.getByRole("combobox"), "2026-10-31");
+  expect(await screen.findAllByText("No intake records.")).toHaveLength(2);
+  expect(screen.queryByText("Archived report")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("link", { name: "Browse sources" }));
+  expect(await screen.findAllByTestId("source-portal-row")).toHaveLength(2);
+});
 
 it("collapses verified AI titles while keeping all original links available", async () => {
   const materials = Array.from({ length: 9 }, (_, index) => ({
@@ -186,7 +220,7 @@ it("uses only public summaries for the list date and the daily timeline", async 
   expect(updates[1]).toHaveTextContent(portal.updates[0].description_zh);
   expect(screen.queryByText("Internal intake")).not.toBeInTheDocument();
   expect(screen.queryByTestId("source-portal-catalog-run")).not.toBeInTheDocument();
-  expect(screen.getByRole("link", { name: "返回来源动态" })).toHaveAttribute("href", "/source-portals");
+  expect(screen.getByRole("link", { name: "返回来源动态" })).toHaveAttribute("href", "/source-portals?view=sources");
 });
 
 it.each(["en", "zh"])("shows three SOA AI entry links in %s and keeps other cards' single link", async (language) => {
@@ -230,7 +264,7 @@ it("shows compact rows without exposing update prose", async () => {
   expect(screen.getByText("No updates yet")).toBeInTheDocument();
   expect(screen.queryByText("The directory now includes “New research”.")).not.toBeInTheDocument();
   expect(screen.queryByText("SOA's directory of materials organized by research topic. You can find “AI research” here.")).not.toBeInTheDocument();
-  expect(screen.getAllByRole("link", { name: "Research Topics" })[0]).toHaveAttribute("href", "/source-portals/soa-research-topics");
+  expect(screen.getAllByRole("link", { name: "Research Topics" })[0]).toHaveAttribute("href", "/source-portals/soa-research-topics?view=sources");
 });
 
 it("searches names, institutions, and overviews and keeps the query in the URL", async () => {
@@ -294,7 +328,7 @@ it("supports direct detail routes, empty history, and a returnable not-found sta
   state.apiGet.mockResolvedValue({ portals: [portal] });
   const notFoundApp = renderPortalApp("/source-portals/not-a-portal");
   expect(await screen.findByTestId("source-portal-not-found")).toHaveTextContent("Source portal not found");
-  expect(screen.getByRole("link", { name: "Back to Source Updates" })).toHaveAttribute("href", "/source-portals");
+  expect(screen.getByRole("link", { name: "Back to Source Updates" })).toHaveAttribute("href", "/source-portals?view=sources");
   expect(notFoundApp.location.history[0]).toBe("/source-portals/not-a-portal");
 });
 

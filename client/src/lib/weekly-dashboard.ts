@@ -22,12 +22,24 @@ interface WeeklyMaterialIntake {
   timing: { new: number; backfill: number; other: number };
   unmatched_file_count: number;
   recommended_material_ids: string[];
-  materials: { material_id: string; member_urls: string[] }[];
+  member_material_ids?: Record<string, string>;
+  materials: { material_id: string; member_urls: string[]; url: string; timing: IntakeTiming }[];
   target_differences: { material_id: string; china?: string; overseas?: string }[];
 }
 
 export function weeklyMaterialIntake(snapshot: WeeklySnapshot) {
   return snapshot.metadata?.collection_material_intake_v1 as WeeklyMaterialIntake | undefined;
+}
+
+export function weeklyMaterialByUrl(snapshot: WeeklySnapshot) {
+  const intake = weeklyMaterialIntake(snapshot);
+  const memberships = new Map(
+    (intake?.materials ?? []).flatMap((material) => material.member_urls.map((url) => [url, material.material_id] as const)),
+  );
+  for (const [url, material] of Object.entries(intake?.member_material_ids ?? {})) {
+    memberships.set(url, material);
+  }
+  return memberships;
 }
 
 interface WeeklySnapshotDetail extends WeeklySnapshot {
@@ -44,7 +56,11 @@ export interface WeeklySnapshotFile {
   keywords?: unknown;
   summary?: string | null;
   bilingual_metadata?: unknown;
+  intake_timing?: IntakeTiming;
+  file_available?: boolean;
 }
+
+export type IntakeTiming = "new" | "backfill" | "other";
 
 interface WeeklyExplanation {
   snapshot_id: string;
@@ -61,6 +77,7 @@ export interface WeeklyDashboardData {
   files: WeeklySnapshotFile[];
   filesPreviewLimit?: number;
   publicationCount?: number;
+  publicationMaterialCount?: number;
   backfillCount?: number;
   filesUnavailable: boolean;
   explanation: WeeklyExplanation | null;
@@ -81,6 +98,7 @@ interface WeeklySnapshotFilesResponse {
   truncated?: boolean;
   published_only?: boolean;
   backfill_count?: number;
+  material_publication_count?: number;
 }
 
 interface WeeklyExplanationResponse {
@@ -155,6 +173,9 @@ export async function loadLatestWeeklyDashboard(
     publicationCount: filesResult.status === "fulfilled" && filesResult.value.published_only
       ? filesResult.value.total
       : undefined,
+    publicationMaterialCount: filesResult.status === "fulfilled"
+      ? filesResult.value.material_publication_count
+      : undefined,
     backfillCount: filesResult.status === "fulfilled" ? filesResult.value.backfill_count : undefined,
     files: filesResult.status === "fulfilled"
       ? (filesResult.value.files || []).slice(0, WEEKLY_HOME_PREVIEW_LIMIT)
@@ -190,11 +211,12 @@ export async function loadLatestWeeklyDashboard(
 async function loadAllWeeklySnapshotFiles(
   snapshotId: string,
   get: GetJson,
-): Promise<{ files: WeeklySnapshotFile[]; publicationCount?: number; backfillCount?: number }> {
+): Promise<{ files: WeeklySnapshotFile[]; publicationCount?: number; publicationMaterialCount?: number; backfillCount?: number }> {
   const files: WeeklySnapshotFile[] = [];
   let offset = 0;
   let total: number | null = null;
   let publicationCount: number | undefined;
+  let publicationMaterialCount: number | undefined;
   let backfillCount: number | undefined;
 
   while (total === null || offset < total) {
@@ -210,20 +232,28 @@ async function loadAllWeeklySnapshotFiles(
       : offset + pageFiles.length;
     if (page.published_only) {
       publicationCount = total;
+      publicationMaterialCount = page.material_publication_count;
       backfillCount = page.backfill_count;
     }
     if (pageFiles.length === 0) break;
     offset += pageFiles.length;
   }
 
-  return { files, publicationCount, backfillCount };
+  return { files, publicationCount, publicationMaterialCount, backfillCount };
 }
 
 export async function loadWeeklyIntake(id: string, get: GetJson = apiGet): Promise<WeeklySnapshotFile[]> {
-  const result = await get<WeeklySnapshotFilesResponse>(
-    `/api/weekly-updates/${encodeURIComponent(id)}/files?limit=50`,
-  );
-  return result.files;
+  const files: WeeklySnapshotFile[] = [];
+  let total = 0;
+  do {
+    const result = await get<WeeklySnapshotFilesResponse>(
+      `/api/weekly-updates/${encodeURIComponent(id)}/files?limit=${WEEKLY_FILES_PAGE_LIMIT}&offset=${files.length}&classified=true`,
+    );
+    if (!result.files.length) break;
+    files.push(...result.files);
+    total = result.total;
+  } while (files.length < total);
+  return files;
 }
 
 export async function loadWeeklyUpdateList(
@@ -260,6 +290,7 @@ export async function loadWeeklyUpdateDetail(
       ? filesResult.value.files
       : [],
     publicationCount: filesResult.status === "fulfilled" ? filesResult.value.publicationCount : undefined,
+    publicationMaterialCount: filesResult.status === "fulfilled" ? filesResult.value.publicationMaterialCount : undefined,
     backfillCount: filesResult.status === "fulfilled" ? filesResult.value.backfillCount : undefined,
     filesUnavailable: filesResult.status === "rejected",
     explanation: explanationResult.status === "fulfilled"
@@ -401,6 +432,7 @@ export interface WeeklyDashboardView {
   recommendedCount: number;
   guideRecommendationCount?: number;
   backfillCount?: number;
+  originalPublicationCount?: number;
   publicationOnly: boolean;
 }
 
@@ -416,6 +448,16 @@ function weeklyRecommendationUrls(data: WeeklyDashboardData, limit = 3): string[
   const guide = explanation.explanation_en || explanation.explanation_zh;
   return [...new Set([...guide.matchAll(/^- \[(?:\\.|[^\]\\])*\]\((https?:\/\/\S+)\)\s*$/gm)]
     .map((match) => match[1]))].slice(0, limit);
+}
+
+function deduplicateWeeklyGuide(text: string, materialKey: (url: string) => string) {
+  const seen = new Set<string>();
+  return text.replace(/^- \[(?:\\.|[^\]\\])*\]\((https?:\/\/\S+)\)(?:\r?\n[ \t]+[^\n]*)*/gm, (block, url: string) => {
+    const key = materialKey(url);
+    if (seen.has(key)) return "";
+    seen.add(key);
+    return block;
+  }).trim();
 }
 
 function frozenWeeklyRecommendationFiles(data: WeeklyDashboardData): WeeklySnapshotFile[] | null {
@@ -496,16 +538,30 @@ export function buildWeeklyDashboardView(
   const explanation = data.explanation?.snapshot_id === data.snapshot?.id ? data.explanation : null;
   const selected = lang === "zh" ? explanation?.explanation_zh : explanation?.explanation_en;
   const publicationOnly = data.publicationCount !== undefined;
-  const fileCount = data.publicationCount ?? data.snapshot?.file_count ?? 0;
+  const fileCount = data.publicationMaterialCount ?? data.publicationCount ?? data.snapshot?.file_count ?? 0;
   const recommendationUrls = weeklyRecommendationUrls(data);
+  const recommendedUrls = new Set(recommendationUrls);
   const frozenFiles = frozenWeeklyRecommendationFiles(data);
   const frozenByUrl = new Map(frozenFiles?.map((file) => [file.url, file]));
   const orderedFiles = publicationOnly
     ? data.files.map((file) => frozenByUrl.get(file.url) ?? file)
     : orderWeeklyFiles(frozenFiles || data.files, recommendationUrls);
+  const materialByUrl = new Map(
+    [...(data.snapshot ? weeklyMaterialByUrl(data.snapshot) : [])].map(([url, id]) => [weeklyGuideUrl(url), id]),
+  );
+  const materialKey = (url: string) => materialByUrl.get(weeklyGuideUrl(url)) ?? weeklyGuideUrl(url);
+  const representatives = new Map<string, WeeklySnapshotFile>();
+  for (const file of orderedFiles) {
+    const key = materialKey(file.url);
+    const current = representatives.get(key);
+    if (!current || (!recommendedUrls.has(weeklyGuideUrl(current.url)) && recommendedUrls.has(weeklyGuideUrl(file.url)))) {
+      representatives.set(key, file);
+    }
+  }
+  const uniqueFiles = [...representatives.values()];
   const files = data.filesPreviewLimit
-    ? orderedFiles.slice(0, data.filesPreviewLimit)
-    : orderedFiles;
+    ? uniqueFiles.slice(0, data.filesPreviewLimit)
+    : uniqueFiles;
   let explanationState: WeeklyExplanationState;
   let explanationText: string;
 
@@ -532,6 +588,7 @@ export function buildWeeklyDashboardView(
     explanationState = "complete";
     explanationText = String(selected).trim();
   }
+  if (publicationOnly && materialByUrl.size) explanationText = deduplicateWeeklyGuide(explanationText, materialKey);
 
   const loadedRecommendationUrls = new Set(data.files.map((file) => weeklyGuideUrl(file.url)));
   const hasSavedRecommendationUrls = recommendationUrls.length > 0;
@@ -541,10 +598,8 @@ export function buildWeeklyDashboardView(
     || (!data.filesUnavailable && (hasSavedRecommendationUrls
       ? savedRecommendationsAvailable
       : data.files.length > 0));
-  const recommendationFiles = publicationOnly
-    ? files.filter((file) => recommendationUrls.includes(weeklyGuideUrl(file.url)))
-    : hasSavedRecommendationUrls
-    ? files.slice(0, recommendationUrls.length)
+  const recommendationFiles = publicationOnly || hasSavedRecommendationUrls
+    ? files.filter((file) => recommendedUrls.has(weeklyGuideUrl(file.url)))
     : files.slice(0, 3);
   const recommendations = fileCount && canBuildRecommendations
     && ["complete", "failed"].includes(explanationState)
@@ -578,9 +633,10 @@ export function buildWeeklyDashboardView(
     explanationText,
     recommendedCount: recommendations.length,
     guideRecommendationCount: publicationOnly && (fileCount === 0 || ["complete", "failed"].includes(explanationState))
-      ? weeklyRecommendationUrls(data, fileCount).length
+      ? new Set(weeklyRecommendationUrls(data, data.publicationCount ?? fileCount).map(materialKey)).size
       : undefined,
     backfillCount: data.backfillCount,
+    originalPublicationCount: data.publicationCount,
     publicationOnly,
   };
 }

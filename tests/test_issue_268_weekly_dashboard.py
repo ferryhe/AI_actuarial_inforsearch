@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -226,10 +227,39 @@ def test_weekly_files_api_projects_a_title_edit_without_rebuilding_snapshot(
     target_url = "https://www.casact.org/lower.pdf"
     first = client.get(f"/api/weekly-updates/{snapshot['id']}/files?limit=8")
     assert first.status_code == 200
+    classified = client.get(f"/api/weekly-updates/{snapshot['id']}/files?classified=true&limit=1")
+    assert classified.status_code == 200
+    assert classified.json()["files"][0]["intake_timing"] == "other"
+    assert classified.json()["files"][0]["file_available"] is True
+    assert classified.json()["truncated"] is True
     assert (
         next(item for item in first.json()["files"] if item["url"] == target_url)["title"]
         == "Weekly lower"
     )
+    originals = first.json()["files"][:2]
+    metadata = {
+        "collection_material_intake_v1": {
+            "member_material_ids": {item["url"]: "42" for item in originals},
+            "materials": [],
+        },
+        "weekly_original_dates_v1": {
+            item["url"]: {
+                "snapshot_first_seen": item["first_seen"],
+                "timing": "new",
+                "published_time": "2026-03-01",
+            }
+            for item in originals
+        },
+    }
+    with closing(Storage(postgres_url_for_path(db_path))) as storage:
+        storage._conn.execute(
+            "UPDATE weekly_snapshots SET metadata_json = ? WHERE id = ?",
+            (json.dumps(metadata), snapshot["id"]),
+        )
+        storage._conn.commit()
+    published = client.get(f"/api/weekly-updates/{snapshot['id']}/files?published_only=true").json()
+    assert published["total"] == 2
+    assert published["material_publication_count"] == 1
 
     storage = Storage(postgres_url_for_path(db_path))
     try:
@@ -266,4 +296,99 @@ def test_weekly_files_api_projects_a_title_edit_without_rebuilding_snapshot(
     assert (
         next(item for item in url_fallback.json()["files"] if item["url"] == target_url)["title"]
         == ""
+    )
+
+
+def test_source_daily_intake_requires_a_public_update_and_uses_eastern_days(tmp_path, monkeypatch):
+    client, db_path, _operator_token = _build_client(tmp_path, monkeypatch)
+    portal = "cas-publications-research"
+    day = "2026-03-12"
+    assert client.get(f"/api/source-portals/daily?day={day}").json() == {"intake": {}}
+
+    storage = Storage(postgres_url_for_path(db_path))
+    try:
+        with storage.transaction():
+            conn = storage._conn
+            conn.execute(
+                "INSERT INTO source_portal_cards (portal_key, official_url, title_zh, title_en, "
+                "institution_zh, institution_en, overview_zh, overview_en, sort_order) "
+                "VALUES (?, 'https://www.casact.org', 'CAS', 'CAS', 'CAS', 'CAS', '', '', 0)",
+                (portal,),
+            )
+            conn.execute(
+                "INSERT INTO source_portal_updates (portal_key, acquired_on, capture_id, captured_at, "
+                "description_zh, description_en) VALUES (?, ?, 1, '2026-03-12T19:00:00Z', 'CAS', 'CAS')",
+                (portal, day),
+            )
+            conn.execute(
+                "INSERT INTO source_portal_catalog_runs (portal_key, run_id, observed_on, projected_at, "
+                "detail_json) VALUES (?, 'private-run', '2026-01-01', now(), '{\"baseline\": \"first\"}')",
+                (portal,),
+            )
+            conn.execute(
+                "UPDATE files SET first_seen = CASE WHEN url LIKE '%/lower.pdf' "
+                "THEN '2026-03-13T03:59:30Z' ELSE '2026-03-13T04:00:00Z' END "
+                "WHERE url LIKE '%/lower.pdf' OR url LIKE '%/upper.pdf'"
+            )
+            for filename, published in (("middle.pdf", "2026-02-09"), ("lower.pdf", "2026-03-10")):
+                url = f"https://www.casact.org/{filename}"
+                fact = {
+                    "semantic": "publication",
+                    "precision": "day",
+                    "value": published,
+                    "evidence": published,
+                }
+                metadata = {"hub_enrichment": {"date_facts": {"publication_date": fact}}}
+                conn.execute("UPDATE files SET published_time = ? WHERE url = ?", (published, url))
+                conn.execute(
+                    "UPDATE catalog_items SET bilingual_metadata_json = ? WHERE file_url = ?",
+                    (json.dumps(metadata), url),
+                )
+    finally:
+        storage.close()
+
+    response = client.get(f"/api/source-portals/daily?day={day}")
+    assert response.status_code == 200
+    assert "private-run" not in response.text
+    assert "hub_enrichment" not in response.text
+    rows = response.json()["intake"][portal]
+    assert [
+        (row["url"].rsplit("/", 1)[-1], row["timing"], row["since_baseline"]) for row in rows
+    ] == [
+        ("lower.pdf", "new", True),
+        ("middle.pdf", "backfill", True),
+    ]
+
+    storage = Storage(postgres_url_for_path(db_path))
+    try:
+        with storage.transaction():
+            url = "https://www.casact.org/lower.pdf"
+            current_sha = "a" * 64
+            storage._conn.execute(
+                "INSERT INTO report_material_url_changes (url, previous_sha256, replacement_sha256) "
+                "VALUES (?, 'old-content', ?)",
+                (url, current_sha),
+            )
+            storage._conn.execute(
+                "UPDATE files SET title = 'Replacement', sha256 = ? WHERE url = ?",
+                (current_sha, url),
+            )
+            storage._conn.execute(
+                "INSERT INTO report_material_versions (url, sha256, version_id, first_seen) "
+                "VALUES (?, ?, 1, '2026-03-13T18:30:00Z')",
+                (url, current_sha),
+            )
+            storage._conn.execute(
+                "INSERT INTO source_portal_updates (portal_key, acquired_on, capture_id, captured_at, "
+                "description_zh, description_en) VALUES (?, '2026-03-13', 2, '2026-03-13T19:00:00Z', 'CAS', 'CAS')",
+                (portal,),
+            )
+    finally:
+        storage.close()
+    history = client.get(f"/api/source-portals/daily?day={day}").json()["intake"][portal]
+    assert [row["url"] for row in history] == ["https://www.casact.org/middle.pdf"]
+    following = client.get("/api/source-portals/daily?day=2026-03-13").json()["intake"][portal]
+    assert (
+        next(item for item in following if item["url"].endswith("/lower.pdf"))["title"]
+        == "Replacement"
     )

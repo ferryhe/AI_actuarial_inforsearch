@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from itertools import islice
 from typing import Any, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
@@ -177,10 +178,12 @@ def eastern_intake_day(first_seen: str | None) -> date | None:
 def publication_timing(row: Mapping[str, Any], reviewed: Any = None) -> tuple[str, str | None]:
     """Compare the verified publication date with the Eastern intake day."""
     value = reviewed_catalog_publication_date(row, reviewed)
-    return _verified_publication_timing(row, value) if value else ("other", None)
+    return _verified_publication_timing(row, value)
 
 
 def _verified_publication_timing(row, value):
+    if not value:
+        return "other", None
     acquired_on = eastern_intake_day(row.get("first_seen"))
     if acquired_on is None:
         return "other", None
@@ -578,6 +581,7 @@ def get_weekly_update_summary_files(
     limit: int = 100,
     offset: int = 0,
     published_only: bool = False,
+    classified: bool = False,
 ) -> dict[str, Any]:
     query = parse_weekly_update_files_query({"limit": str(limit), "offset": str(offset)})
     storage = Storage(db_path)
@@ -590,7 +594,35 @@ def get_weekly_update_summary_files(
             published, backfill_count = weekly_publications(storage, snapshot)
             total = len(published)
             files = published[query["offset"] : query["offset"] + query["limit"]]
-            counts = {"published_only": True, "backfill_count": backfill_count}
+            material = (snapshot.get("metadata") or {}).get("collection_material_intake_v1") or {}
+            bindings = dict(material.get("member_material_ids") or {})
+            for entry in material.get("materials") or []:
+                for url in entry["member_urls"]:
+                    bindings.setdefault(url, entry["material_id"])
+            counts = {
+                "published_only": True,
+                "backfill_count": backfill_count,
+                "material_publication_count": len(
+                    {bindings.get(row["url"], row["url"]) for row in published}
+                ),
+            }
+        elif classified:
+            snapshot = storage.get_weekly_snapshot(snapshot_id=snapshot_id)
+            if snapshot is None:
+                raise WeeklySnapshotNotFoundError(snapshot_id)
+            total = snapshot["file_count"]
+            start = query["offset"]
+            files = [
+                {
+                    **row,
+                    "published_time": published_time,
+                    "intake_timing": timing,
+                    "file_available": row["file_available"],
+                }
+                for row, timing, published_time in islice(
+                    weekly_intake(storage, snapshot), start, start + query["limit"]
+                )
+            ]
         else:
             try:
                 files, total = storage.list_weekly_snapshot_files(

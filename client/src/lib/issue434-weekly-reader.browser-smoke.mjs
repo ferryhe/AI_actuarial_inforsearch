@@ -26,6 +26,7 @@ try {
     const count = mode === "empty" ? 0 : 7;
     const snapshot = { id: "weekly-fixture", period_start: "2026-10-19T00:00:00Z", period_end: "2026-10-26T00:00:00Z", generated_at: "2026-10-26T00:00:00Z", status: "published", file_count: count, metadata: {} };
     const earlier = { ...snapshot, id: "weekly-earlier", period_start: "2026-10-12T00:00:00Z", period_end: "2026-10-19T00:00:00Z", file_count: 1 };
+    const monthOnly = { ...earlier, id: "weekly-month-only", period_start: "2026-09-21T00:00:00Z", period_end: "2026-09-28T00:00:00Z" };
     if (mode === "ai") snapshot.metadata = { collection_catalog_week_v1: { rounds: [{
       site_id: "soa", date_local: "2026-10-20", run_id: "fixture-catalog-current", status: "complete",
       changes: 2, history_remaining: 1200, changed_remaining: 1, retry_remaining: 2,
@@ -34,14 +35,15 @@ try {
     if (mode === "ai") snapshot.metadata.collection_material_intake_v1 = {
       file_count: count, material_count: 1, timing: { new: 1, backfill: 0, other: 0 },
       unmatched_file_count: 5, recommended_material_ids: ["42"],
-      materials: [{ material_id: "42", member_urls: ["https://example.org/study-6", "https://example.org/study-1"] }],
+      member_material_ids: { "https://example.org/study-6": "42", "https://example.org/study-1": "42" },
+      materials: [],
       target_differences: [{ material_id: "42", china: "2026-10-20T00:00:00Z", overseas: "2026-10-22T00:00:00Z" }],
       rounds: [...snapshot.metadata.collection_catalog_week_v1.rounds, {
         run_id: "iaba-failed-download", site_id: "iaba", date_local: "2026-10-21", status: "complete",
         changes: 0, collection_stops: [failedDownload], scope_details: stoppedPages,
       }],
     };
-    const earlierFile = { url: "https://example.org/earlier-archive", title: "Earlier archive record", first_seen: earlier.period_start };
+    const earlierFile = { url: "https://example.org/earlier-archive", title: "Earlier archive record", first_seen: earlier.period_start, intake_timing: "backfill" };
     const files = Array.from({ length: count }, (_, i) => ({ url: `https://example.org/study-${i}`, title: `Study ${i}`, summary: mode === "legacy_long" && i === 0 ? longSummary : `Source case study ${i}.`, first_seen: "2026-10-20T00:00:00Z", category: i % 2 ? "Risk" : "Insurance", bilingual_metadata: {
       en: { title: `Study ${i}`, summary: mode === "legacy_long" && i === 0 ? longSummary : `Source case study ${i}.`, category: i % 2 ? "Risk" : "Insurance", keywords: ["Insurance AI"] },
       zh: { title: `研究 ${i}`, summary: `中文研究摘要 ${i}。`, category: i % 2 ? "Risk" : "Insurance", keywords: ["保险AI"] },
@@ -83,7 +85,13 @@ try {
           }))] }],
       }] };
       else if (url.pathname === "/api/weekly-updates/latest") payload = { summary: snapshot };
-      else if (url.pathname === "/api/weekly-updates") payload = { summaries: [snapshot, earlier], total: 2, limit: 100, offset: 0 };
+      else if (url.pathname === "/api/weekly-updates") payload = { summaries: [snapshot, earlier, monthOnly], total: 3, limit: 100, offset: 0 };
+      else if (url.pathname === `/api/weekly-updates/${monthOnly.id}`) payload = { summary: monthOnly };
+      else if (url.pathname === `/api/weekly-updates/${monthOnly.id}/files`) {
+        payload = url.searchParams.has("published_only")
+          ? { files: [], total: 0, published_only: true, backfill_count: 0 }
+          : { files: [{ ...earlierFile, intake_timing: "other", published_time: "2026-09" }], total: 1 };
+      }
       else if (url.pathname === `/api/weekly-updates/${earlier.id}`) payload = { summary: earlier };
       else if (url.pathname === `/api/weekly-updates/${earlier.id}/explanation`) {
         payload = { explanation: { snapshot_id: earlier.id, status: "complete", generation_mode: "empty", explanation_en: "", explanation_zh: "" } };
@@ -95,7 +103,11 @@ try {
       else if (url.pathname.endsWith("/files")) {
         const limit = Number(url.searchParams.get("limit"));
         const offset = Number(url.searchParams.get("offset"));
-        payload = { snapshot_id: snapshot.id, files: files.slice(offset, offset + limit), total: count, limit, offset };
+        const members = url.searchParams.has("classified") && mode === "ai"
+          ? files.map((file, index) => ({ ...file, intake_timing: [1, 4, 6].includes(index) ? "new" : index === 0 ? "backfill" : "other",
+            published_time: [1, 4, 6].includes(index) ? "2026-10-17" : index === 0 ? "2026-02-01" : null }))
+          : files;
+        payload = { snapshot_id: snapshot.id, files: members.slice(offset, offset + limit), total: count, limit, offset };
       }
       else if (url.pathname.endsWith("/explanation")) payload = { explanation: { snapshot_id: snapshot.id, status: ["fallback", "legacy_long"].includes(mode) ? "failed" : "complete", generation_mode: mode === "legacy_long" ? undefined : mode, explanation_zh: mode === "ai" ? savedGuide("zh") : "", explanation_en: mode === "ai" ? savedGuide("en") : "", generated_at: snapshot.generated_at } };
       else if (url.pathname === `/api/weekly-updates/${snapshot.id}`) payload = { summary: snapshot };
@@ -111,10 +123,10 @@ try {
     if (mode === "empty") assert.equal(text, lang === "zh" ? "本周暂无新资料。" : "No new material this week.");
     else {
       assert.ok(text.includes(lang === "zh" ? "本周发现 7 篇文章" : "discovered 7 articles"));
-      assert.equal(await guide.locator("ol li").count(), 3);
+      assert.equal(await guide.locator("ol li").count(), mode === "ai" ? 2 : 3);
       const rows = page.locator('[data-testid^="weekly-file-row-"]');
-      assert.equal(await rows.count(), path === "/" ? 6 : 7);
-      const expected = mode === "ai" ? [6, 1, 4] : [0, 1, 2];
+      assert.equal(await rows.count(), path === "/" ? mode === "ai" ? 5 : 6 : mode === "ai" ? 6 : 7);
+      const expected = mode === "ai" ? [6, 4] : [0, 1, 2];
       for (const [index, id] of expected.entries()) {
         assert.ok((await rows.nth(index).innerText()).includes(lang === "zh" ? `研究 ${id}` : `Study ${id}`));
       }
@@ -125,40 +137,32 @@ try {
       const earlierTab = page.getByTestId(`weekly-item-${earlier.id}`);
       const latestTab = page.getByTestId(`weekly-item-${snapshot.id}`);
       const detail = page.getByTestId("weekly-detail");
-      const intake = detail.getByTestId("weekly-intake-toggle");
-      const rows = detail.getByTestId("weekly-intake-row");
-      assert.ok((await detail.getByTestId("weekly-first-material-count").innerText()).includes(lang === "zh" ? "1 篇" : "First material intake: 1"));
-      await detail.getByTestId("weekly-catalog-toggle").click();
-      const catalog = await detail.getByTestId("weekly-catalog-round").first().innerText();
-      const failedRound = detail.getByTestId("weekly-catalog-round").filter({ hasText: "iaba-failed-download" });
-      assert.ok((await failedRound.innerText()).includes(lang === "zh" ? "下载失败 (HTTP 404)" : "Download failed (HTTP 404)"));
-      assert.equal(await failedRound.locator(`a[href="${failedDownload.url}"]`).count(), 1);
-      assert.ok((await failedRound.innerText()).includes(lang === "zh" ? "栏目检查失败 (HTTP 503)" : "Catalog check failed (HTTP 503)"));
-      assert.ok((await failedRound.innerText()).includes(lang === "zh" ? "达到请求上限后暂停" : "Paused at request limit"));
-      for (const scope of stoppedPages) assert.equal(await failedRound.locator(`a[href="${scope.resume_url}"]`).count(), 1);
-      const weeklyDates = await detail.getByTestId("weekly-catalog-receipts").innerText();
-      assert.ok(weeklyDates.includes(lang === "zh" ? "原件入库 2026年10月21日" : "Original intake Oct 21, 2026"));
-      assert.ok(weeklyDates.includes(lang === "zh" ? "资料本站首见 2026-10-17" : "Material first seen 2026-10-17"));
-      assert.ok(weeklyDates.includes(lang === "zh" ? "原件入库日期未记录" : "Original intake date not recorded"));
-      assert.ok(weeklyDates.includes("2026-10-22T02:06:00Z"));
-      assert.ok(catalog.includes(lang === "zh" ? "增量完成 2 项（待办 1 项）" : "Priority items finished: 2 (1 pending)"));
-      assert.ok(catalog.includes(lang === "zh" ? "待重试 2 项" : "Retries pending: 2"));
-      await intake.click();
-      await rows.first().waitFor();
-      assert.equal(await rows.filter({ hasText: "#42" }).count(), 2);
-      for (const tab of [earlierTab, latestTab]) {
-        const label = await tab.locator("div").first().textContent();
-        await tab.click();
-        await detail.getByRole("heading", { name: label, exact: true }).waitFor();
-        assert.equal(await detail.getByTestId("weekly-new-count").count(), 1);
-        assert.equal(await intake.count(), 1);
-        assert.equal(await rows.count(), 0);
-        if (tab === earlierTab) {
-          assert.equal(await detail.getByTestId("weekly-catalog-toggle").count(), 0);
-          await intake.click();
-          assert.equal(await rows.innerText(), earlierFile.title);
-        }
-      }
+      const history = detail.getByTestId("weekly-intake-backfill");
+      const latest = detail.getByTestId("weekly-intake-new");
+      await latest.waitFor();
+      assert.ok((await latest.innerText()).includes("(2)") || (await latest.innerText()).includes("（2 条）"));
+      assert.equal(await detail.getByTestId("weekly-catalog-toggle").count(), 0);
+      await history.waitFor();
+      const report = detail.getByRole("link", { name: lang === "zh" ? "研究 0" : "Study 0", exact: true });
+      assert.equal(await report.count(), 0);
+      await history.press("Enter");
+      await report.waitFor();
+      assert.match(await report.getAttribute("href"), /file-detail/);
+      const label = await earlierTab.locator("div").first().textContent();
+      await earlierTab.click();
+      await detail.getByRole("heading", { name: label, exact: true }).waitFor();
+      await detail.getByTestId("weekly-no-monthly-publications").waitFor();
+      await history.waitFor();
+      assert.equal(await history.locator("..").getAttribute("open"), null);
+      await history.click();
+      await detail.getByRole("link", { name: earlierFile.title, exact: true }).waitFor();
+      await page.getByTestId(`weekly-item-${monthOnly.id}`).click();
+      await detail.getByTestId("weekly-intake-other").waitFor();
+      assert.equal(await detail.getByTestId("weekly-no-monthly-publications").count(), 0);
+      await latestTab.click();
+      await latest.waitFor();
+      await history.waitFor();
+      assert.equal(await history.locator("..").getAttribute("open"), null);
     }
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     assert.ok(calls.every(call => call.method === "GET" && !/generate|retry/.test(call.path)));

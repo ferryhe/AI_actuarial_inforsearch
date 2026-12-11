@@ -53,6 +53,8 @@ class WeeklySnapshotFileModel(BaseModel):
     summary: str | None
     bilingual_metadata: dict[str, Any] | None = None
     published_time: str | None = None
+    intake_timing: Literal["new", "backfill", "other"] | None = None
+    file_available: bool | None = None
 
 
 class WeeklySnapshotListModel(BaseModel):
@@ -80,6 +82,7 @@ class WeeklySnapshotFilesModel(BaseModel):
     truncated: bool
     published_only: bool = False
     backfill_count: int | None = None
+    material_publication_count: int | None = None
 
 
 class WeeklyExplanationModel(BaseModel):
@@ -249,6 +252,7 @@ def api_weekly_update_files(
     snapshot_id: str,
     request: Request,
     published_only: bool = False,
+    classified: bool = False,
     _auth: AuthContext = Depends(require_permissions("files.read")),
 ):
     query = parse_weekly_update_files_query(request.query_params)
@@ -257,6 +261,7 @@ def api_weekly_update_files(
             db_path=_get_db_path(request),
             snapshot_id=snapshot_id,
             published_only=published_only,
+            classified=classified,
             **query,
         )
     except WeeklySnapshotNotFoundError:
