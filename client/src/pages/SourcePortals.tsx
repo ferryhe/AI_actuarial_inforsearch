@@ -11,6 +11,7 @@ interface PortalUpdate {
   acquired_on: string;
   description_zh: string;
   description_en: string;
+  ai_discovery?: { materials: { url: string; title: string }[]; partial: boolean };
 }
 
 interface PortalIntakeUpdate {
@@ -144,6 +145,42 @@ function intakeCounts(update: PortalIntakeUpdate, t: ReturnType<typeof useTransl
   ].join(" · ");
 }
 
+function PortalObservation({ update }: { update: PortalUpdate }) {
+  const { lang, t } = useTranslation();
+  const description = observationDescription(update, lang);
+  const discovery = update.ai_discovery;
+  const label = <span className="mr-2 font-medium">{t("source_portals.observation_label")}</span>;
+  if (!discovery) {
+    return <p className="mt-1 break-words text-sm leading-relaxed">{label}{" "}{description}</p>;
+  }
+  const { materials, partial } = discovery;
+  const directory = description.split("\n").slice(1).join("\n");
+  return (
+    <div className="mt-1 break-words text-sm leading-relaxed">
+      <p>{label}{materials.length === 0 && t("source_portals.ai_none")}</p>
+      {materials.length > 0 && (
+        <details className="group" data-testid="source-portal-ai-details">
+          <summary className="min-h-[44px] cursor-pointer rounded-sm py-2 font-medium text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            {t("source_portals.ai_details", { count: materials.length })}
+            <span className="ml-4 line-clamp-1 font-normal text-muted-foreground group-open:hidden">
+              {materials.slice(0, 3).map((material) => material.title).join(" · ")}
+            </span>
+          </summary>
+          <ul className="ml-4 list-disc space-y-1 pb-1 pl-4">
+            {materials.map((material) => (
+              <li key={material.url} className="[overflow-wrap:anywhere]">
+                <a href={material.url} className="text-primary underline underline-offset-2">{material.title}</a>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {partial && <p className="text-muted-foreground">{t("source_portals.ai_partial")}</p>}
+      {directory && <p className="whitespace-pre-line">{directory}</p>}
+    </div>
+  );
+}
+
 function PortalTimeline({ portal, returnPath }: { portal: SourcePortal; returnPath: string }) {
   const { lang, t } = useTranslation();
   const observations = new Map(portal.updates.map((update) => [update.acquired_on, update]));
@@ -175,12 +212,7 @@ function PortalTimeline({ portal, returnPath }: { portal: SourcePortal; returnPa
           return (
             <li key={day} className="min-w-0 py-3" data-testid="source-portal-activity-day">
               <time dateTime={day} className="text-sm font-semibold">{formatDate(day, lang)}</time>
-              {observation ? (
-                <p className="mt-1 break-words text-sm leading-relaxed">
-                  <span className="mr-2 font-medium">{t("source_portals.observation_label")}</span>{" "}
-                  <span>{observationDescription(observation, lang)}</span>
-                </p>
-              ) : null}
+              {observation && <PortalObservation update={observation} />}
               <p className="mt-1 text-xs text-muted-foreground">
                 {t("source_portals.intake_total", { count })}
                 {intake ? " · " + intakeCounts(intake, t) : null}

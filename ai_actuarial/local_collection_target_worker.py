@@ -2198,6 +2198,9 @@ def apply_source_portals(
 
     normalized_updates = []
     seen_updates: set[tuple[str, str]] = set()
+    from ai_actuarial.source_portal_daily import validate_ai_discovery, validate_catalog_projection
+    from ai_actuarial.storage import Storage
+
     for update in updates:
         if not isinstance(update, dict):
             raise ValueError("source portal update must be an object")
@@ -2237,6 +2240,9 @@ def apply_source_portals(
             for value in (description_zh, description_en)
         ):
             raise ValueError("source portal update prose is malformed")
+        discovery = update.get("ai_discovery")
+        if discovery is not None:
+            validate_ai_discovery(discovery)
         normalized_updates.append(
             {
                 "portal_key": key,
@@ -2245,11 +2251,9 @@ def apply_source_portals(
                 "captured_at": captured_datetime.isoformat(),
                 "description_zh": description_zh.strip(),
                 "description_en": description_en.strip(),
+                "ai_discovery": discovery,
             }
         )
-
-    from ai_actuarial.source_portal_daily import validate_catalog_projection
-    from ai_actuarial.storage import Storage
 
     catalog_runs = payload.get("catalog_runs", [])
     if not isinstance(catalog_runs, list) or len(catalog_runs) > 16:
@@ -2311,10 +2315,11 @@ def apply_source_portals(
             for update in normalized_updates:
                 storage._conn.execute(
                     "INSERT INTO source_portal_updates "
-                    "(portal_key, acquired_on, capture_id, captured_at, description_zh, description_en) "
-                    "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(portal_key, acquired_on) DO UPDATE SET "
+                    "(portal_key, acquired_on, capture_id, captured_at, description_zh, description_en, ai_discovery_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb) ON CONFLICT(portal_key, acquired_on) DO UPDATE SET "
                     "capture_id = excluded.capture_id, description_zh = excluded.description_zh, "
                     "description_en = excluded.description_en, captured_at = excluded.captured_at, "
+                    "ai_discovery_json = excluded.ai_discovery_json, "
                     "created_at = CURRENT_TIMESTAMP "
                     "WHERE excluded.captured_at > source_portal_updates.captured_at "
                     "OR (excluded.captured_at = source_portal_updates.captured_at "
@@ -2326,10 +2331,15 @@ def apply_source_portals(
                         update["captured_at"],
                         update["description_zh"],
                         update["description_en"],
+                        (
+                            json.dumps(update["ai_discovery"], ensure_ascii=False)
+                            if update["ai_discovery"] is not None
+                            else None
+                        ),
                     ),
                 )
                 actual = storage._conn.execute(
-                    "SELECT capture_id, captured_at, description_zh, description_en "
+                    "SELECT capture_id, captured_at, description_zh, description_en, ai_discovery_json "
                     "FROM source_portal_updates WHERE portal_key = ? AND acquired_on = ?",
                     (update["portal_key"], update["acquired_on"]),
                 ).fetchone()
@@ -2339,6 +2349,7 @@ def apply_source_portals(
                     != datetime.fromisoformat(update["captured_at"])
                     or (actual[2], actual[3])
                     != (update["description_zh"], update["description_en"])
+                    or actual[4] != update["ai_discovery"]
                 ):
                     skipped_updates.append(
                         {
@@ -2350,6 +2361,7 @@ def apply_source_portals(
                             .isoformat(),
                             "description_zh": actual[2],
                             "description_en": actual[3],
+                            **({"ai_discovery": actual[4]} if actual[4] is not None else {}),
                         }
                     )
             for run in catalog_runs:

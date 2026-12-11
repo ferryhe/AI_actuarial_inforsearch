@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
       "source_portals.open_source": "Open source directory",
       "source_portals.updates": "Periodic updates",
       "source_portals.observation_label": state.lang === "zh" ? "采集观察" : "Collection observations",
+      "source_portals.ai_details": "New AI materials ({count})",
       "source_portals.intake_total": "{count} collected records",
       "source_portals.intake_details": "Intake details ({count})",
       "source_portals.new_count": "{count} new materials",
@@ -107,6 +108,27 @@ beforeEach(() => {
   state.lang = "en";
 });
 afterEach(() => cleanup());
+
+it("collapses verified AI titles while keeping all original links available", async () => {
+  const materials = Array.from({ length: 9 }, (_, index) => ({
+    url: `https://www.soa.org/study-${index + 1}.pdf`, title: `Verified study ${index + 1}`,
+  }));
+  state.apiGet.mockResolvedValue({ portals: [{
+    ...portal,
+    updates: [{ ...portal.updates[0], ai_discovery: { materials, partial: false } }],
+  }] });
+  renderPortalApp(`/source-portals/${portal.portal_key}`);
+  const disclosure = await screen.findByTestId("source-portal-ai-details");
+  const summary = disclosure.querySelector("summary")!;
+  expect(summary).toHaveTextContent("9");
+  expect(summary).toHaveTextContent("Verified study 1");
+  expect(summary).not.toHaveTextContent("Verified study 9");
+  expect(disclosure).not.toHaveAttribute("open");
+  await userEvent.click(summary);
+  expect(disclosure).toHaveAttribute("open");
+  expect(within(disclosure).getAllByRole("link")).toHaveLength(9);
+  expect(within(disclosure).getByRole("link", { name: "Verified study 9" })).toHaveAttribute("href", materials[8].url);
+});
 
 it("shows each activity date once and opens the IAA intake on demand", async () => {
   const first = "https://actuaries.org/prompting.pdf";

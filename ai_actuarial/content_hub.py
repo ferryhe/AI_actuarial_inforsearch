@@ -23,7 +23,14 @@ from psycopg2 import sql
 from psycopg2.extras import Json
 
 from .postgres import DatabaseConfig
-from .source_portal_daily import daily_description, validate_daily_evidence
+from .source_portal_daily import (
+    daily_summary,
+    pack_daily_evidence,
+    read_daily_evidence,
+    validate_ai_discovery,
+    validate_daily_evidence,
+    validate_daily_run,
+)
 from .source_registry import (
     PENDING_KEY,
     normalize_aict_institution_payload,
@@ -43,7 +50,7 @@ from .sqlite_schema import (
 
 MANIFEST_FORMAT = "ai_actuarial.content_hub.artifact_manifest"
 HUB_SCHEMA = "content_hub"
-HUB_SCHEMA_VERSION = 9
+HUB_SCHEMA_VERSION = 10
 _MIGRATION_DIR = Path(__file__).with_name("content_hub_migrations")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _SOURCE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -599,7 +606,7 @@ def content_hub_project_source_portal_update(
             _set_search_path(cursor, schema)
             cursor.execute(
                 "SELECT capture_kind, capture_id, captured_at, "
-                "description_zh, description_en FROM source_portal_captures "
+                "description_zh, description_en, ai_discovery_json FROM source_portal_captures "
                 "WHERE portal_key = %s AND acquired_on = %s "
                 "AND (capture_kind IN ('daily_collection', 'daily_projection') "
                 "OR (capture_kind = 'directory' AND (%s <> 'soa-artificial-intelligence' "
@@ -632,6 +639,7 @@ def content_hub_project_source_portal_update(
                 "capture_kind": latest[0],
                 "description_zh": latest[3],
                 "description_en": latest[4],
+                **({"ai_discovery": latest[5]} if latest[5] is not None else {}),
             }
         projection_rows = [row for row in rows if row[0] == "daily_projection"]
         daily_rows = projection_rows or (
@@ -687,6 +695,7 @@ def content_hub_project_source_portal_update(
             "capture_kind": daily[0] if daily else "directory",
             "description_zh": description_zh,
             "description_en": description_en,
+            **({"ai_discovery": daily[5]} if daily and daily[5] is not None else {}),
         }
     except psycopg2.Error as exc:
         raise ContentHubError("Content hub source portal projection failed") from exc
@@ -719,7 +728,7 @@ def content_hub_record_source_portal_daily(
     """Append immutable run evidence; project the union of that card's observed day."""
     schema = _validate_schema(schema)
     try:
-        captured_at, acquired_on, evidence_sha = validate_daily_evidence(evidence)
+        captured_at, acquired_on = validate_daily_run(evidence)
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         raise ContentHubError(f"Source portal daily evidence is invalid: {exc}") from exc
     portal_key = evidence["portal_key"]
@@ -739,20 +748,26 @@ def content_hub_record_source_portal_daily(
             )
             projection_present = bool(cursor.fetchone()[0])
             cursor.execute(
-                "SELECT capture_id, evidence_sha256 FROM source_portal_captures "
+                "SELECT capture_id, evidence_sha256, evidence_json FROM source_portal_captures "
                 "WHERE portal_key = %s AND capture_kind = 'daily_collection' "
                 "AND evidence_json->>'run_id' = %s",
                 (portal_key, evidence["run_id"]),
             )
             existing = cursor.fetchone()
-            if existing and str(existing[1]).strip() != evidence_sha:
-                raise ContentHubError(
-                    "Source portal retry conflicts with its immutable daily evidence"
-                )
             if existing:
+                previous_evidence, _, _, previous_sha = read_daily_evidence(existing[2])
+                if previous_sha != str(existing[1]).strip():
+                    raise ContentHubError(
+                        "Stored source portal daily evidence failed SHA verification"
+                    )
+                if previous_evidence != evidence:
+                    raise ContentHubError(
+                        "Source portal retry conflicts with its immutable daily evidence"
+                    )
                 # A replay must publish the newest aggregate, even after another site/attempt.
                 cursor.execute(
-                    "SELECT capture_id, captured_at, description_zh, description_en, evidence_json, evidence_sha256 FROM source_portal_captures "
+                    "SELECT capture_id, captured_at, description_zh, description_en, "
+                    "evidence_json, evidence_sha256, ai_discovery_json FROM source_portal_captures "
                     "WHERE portal_key = %s AND acquired_on = %s AND capture_kind = 'daily_collection' "
                     "ORDER BY capture_id DESC LIMIT 1",
                     (portal_key, acquired_on),
@@ -764,12 +779,20 @@ def content_hub_record_source_portal_daily(
                     description_en,
                     newest_evidence,
                     newest_sha,
+                    discovery,
                 ) = cursor.fetchone()
                 if validate_daily_evidence(newest_evidence)[2] != str(newest_sha).strip():
                     raise ContentHubError(
                         "Stored source portal daily evidence failed SHA verification"
                     )
             else:
+                try:
+                    stored_evidence = pack_daily_evidence(evidence)
+                    _, _, evidence_sha = validate_daily_evidence(stored_evidence)
+                except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                    raise ContentHubError(
+                        f"Source portal daily evidence is invalid: {exc}"
+                    ) from exc
                 cursor.execute(
                     "SELECT acquired_on, evidence_json, evidence_sha256 FROM source_portal_captures "
                     "WHERE portal_key = %s AND acquired_on <= %s AND capture_kind = 'daily_collection' "
@@ -777,8 +800,13 @@ def content_hub_record_source_portal_daily(
                     (portal_key, acquired_on),
                 )
                 current, previous = [evidence], []
-                for prior_date, prior_evidence, prior_sha in cursor.fetchall():
-                    if validate_daily_evidence(prior_evidence)[2] != str(prior_sha).strip():
+                for prior_date, stored, prior_sha in cursor.fetchall():
+                    prior_evidence, _, evidence_date, digest = read_daily_evidence(stored)
+                    if (
+                        digest != str(prior_sha).strip()
+                        or evidence_date != prior_date
+                        or prior_evidence["portal_key"] != portal_key
+                    ):
                         raise ContentHubError(
                             "Stored source portal daily evidence failed SHA verification"
                         )
@@ -820,9 +848,10 @@ def content_hub_record_source_portal_daily(
                                 "AI URL identity hash does not match the exact stored URL"
                             )
                         ai_materials.add((url, str(raw_sha).strip()))
-                description_zh, description_en = daily_description(
+                description_zh, description_en, discovery = daily_summary(
                     current, previous, ai_materials=ai_materials
                 )
+                validate_ai_discovery(discovery)
                 cursor.execute(
                     "SELECT max(captured_at) FROM source_portal_captures "
                     "WHERE portal_key = %s AND acquired_on = %s",
@@ -833,8 +862,9 @@ def content_hub_record_source_portal_daily(
                 projected_at = max(captured_at, previous_at) if previous_at else captured_at
                 cursor.execute(
                     "INSERT INTO source_portal_captures (portal_key, scope_key, captured_at, acquired_on, "
-                    "complete, description_zh, description_en, capture_kind, evidence_json, evidence_sha256) "
-                    "VALUES (%s, %s, %s, %s, FALSE, %s, %s, 'daily_collection', %s, %s) RETURNING capture_id",
+                    "complete, description_zh, description_en, capture_kind, evidence_json, "
+                    "evidence_sha256, ai_discovery_json) "
+                    "VALUES (%s, %s, %s, %s, FALSE, %s, %s, 'daily_collection', %s, %s, %s) RETURNING capture_id",
                     (
                         portal_key,
                         f"daily:{evidence['run_id']}",
@@ -842,8 +872,9 @@ def content_hub_record_source_portal_daily(
                         acquired_on,
                         description_zh,
                         description_en,
-                        Json(evidence),
+                        Json(stored_evidence),
                         evidence_sha,
+                        Json(discovery),
                     ),
                 )
                 capture_id = int(cursor.fetchone()[0])
@@ -856,6 +887,7 @@ def content_hub_record_source_portal_daily(
             "capture_kind": "daily_collection",
             "description_zh": description_zh,
             "description_en": description_en,
+            **({"ai_discovery": discovery} if discovery is not None else {}),
             "duplicate": bool(existing),
             "projection_present": projection_present,
         }
@@ -906,8 +938,8 @@ def content_hub_project_source_portal_daily(
             if len(rows) > 2000:
                 raise ContentHubError("Source portal projection exceeds its capture limit")
             current, previous, capture_ids = [], [], []
-            for capture_id, row_date, evidence, stored_sha in rows:
-                captured_at, evidence_date, digest = validate_daily_evidence(evidence)
+            for capture_id, row_date, stored, stored_sha in rows:
+                evidence, captured_at, evidence_date, digest = read_daily_evidence(stored)
                 if (
                     evidence["portal_key"] != portal_key
                     or evidence_date != row_date
@@ -1048,11 +1080,12 @@ def content_hub_project_source_portal_daily(
                 }
                 for run in previous
             ]
-            description_zh, description_en = daily_description(
+            description_zh, description_en, discovery = daily_summary(
                 projected_current, projected_previous, ai_materials=ai_materials
             )
+            validate_ai_discovery(discovery)
             cursor.execute(
-                "SELECT capture_id, captured_at, description_zh, description_en, capture_kind "
+                "SELECT capture_id, captured_at, description_zh, description_en, capture_kind, ai_discovery_json "
                 "FROM source_portal_captures WHERE portal_key = %s AND acquired_on = %s "
                 "AND capture_kind IN ('daily_collection', 'daily_projection') "
                 "ORDER BY (capture_kind = 'daily_projection') DESC, "
@@ -1068,7 +1101,11 @@ def content_hub_project_source_portal_daily(
                     "未发现新的AI资料。",
                     "No new AI materials were found.",
                 )
-            if latest and (latest[2], latest[3]) == (description_zh, description_en):
+            if latest and (latest[2], latest[3], latest[5]) == (
+                description_zh,
+                description_en,
+                discovery,
+            ):
                 connection.commit()
                 return {
                     "capture_id": int(latest[0]),
@@ -1077,6 +1114,7 @@ def content_hub_project_source_portal_daily(
                     "capture_kind": latest[4],
                     "description_zh": description_zh,
                     "description_en": description_en,
+                    "ai_discovery": discovery,
                     "duplicate": True,
                 }
             cursor.execute(
@@ -1102,13 +1140,14 @@ def content_hub_project_source_portal_daily(
                 ],
                 "versions": versions,
                 "content_sha256": content_sha,
+                "ai_discovery": discovery,
             }
             trace_sha = hashlib.sha256(_canonical_json(trace).encode("utf-8")).hexdigest()
             cursor.execute(
                 "INSERT INTO source_portal_captures "
                 "(portal_key, scope_key, captured_at, acquired_on, complete, description_zh, "
-                "description_en, capture_kind, evidence_json, evidence_sha256, generated_at) "
-                "VALUES (%s, %s, %s, %s, FALSE, %s, %s, 'daily_projection', %s, %s, clock_timestamp()) "
+                "description_en, capture_kind, evidence_json, evidence_sha256, generated_at, ai_discovery_json) "
+                "VALUES (%s, %s, %s, %s, FALSE, %s, %s, 'daily_projection', %s, %s, clock_timestamp(), %s) "
                 "RETURNING capture_id, generated_at",
                 (
                     portal_key,
@@ -1119,6 +1158,7 @@ def content_hub_project_source_portal_daily(
                     description_en,
                     Json(trace),
                     trace_sha,
+                    Json(discovery),
                 ),
             )
             capture_id, generated_at = cursor.fetchone()
@@ -1130,6 +1170,7 @@ def content_hub_project_source_portal_daily(
             "capture_kind": "daily_projection",
             "description_zh": description_zh,
             "description_en": description_en,
+            "ai_discovery": discovery,
             "content_sha256": content_sha,
             "generated_at": generated_at.isoformat(),
             "duplicate": False,
@@ -1181,7 +1222,10 @@ def content_hub_source_portal_dates_for_versions(
                 "FROM content_versions v JOIN source_portal_captures c "
                 "ON c.capture_kind = 'daily_collection' "
                 "WHERE v.content_version_id = ANY(%s) "
-                "AND EXISTS (SELECT 1 FROM jsonb_array_elements(c.evidence_json->'observations') observed(item) "
+                "AND EXISTS (SELECT 1 FROM ("
+                "SELECT jsonb_array_elements(c.evidence_json->'observations') AS item "
+                "UNION ALL SELECT jsonb_array_elements(batch->'observations') "
+                "FROM jsonb_array_elements(c.evidence_json->'batches') batch) observed "
                 "WHERE observed.item->>'url' = v.url_value_json::jsonb #>> '{}' "
                 "AND (observed.item->>'kind' = 'file' OR observed.item->>'is_article' = 'true')) "
                 + ("AND (c.acquired_on, c.portal_key) > (%s, %s) " if after is not None else "")
@@ -1279,7 +1323,7 @@ def content_hub_read_source_portal_capture(
             _set_search_path(cursor, schema)
             cursor.execute(
                 "SELECT captured_at, acquired_on, complete, description_zh, description_en, "
-                "capture_kind, evidence_json, evidence_sha256, generated_at "
+                "capture_kind, evidence_json, evidence_sha256, generated_at, ai_discovery_json "
                 "FROM source_portal_captures "
                 "WHERE portal_key = %s AND capture_id = %s",
                 (portal_key, capture_id),
@@ -1298,8 +1342,11 @@ def content_hub_read_source_portal_capture(
                 != str(row[7]).strip()
                 or row[6].get("content_sha256")
                 != hashlib.sha256((row[3] + "\0" + row[4]).encode("utf-8")).hexdigest()
+                or row[6].get("ai_discovery") != row[9]
             ):
                 raise ContentHubError("Stored daily projection failed SHA verification")
+            if row[9] is not None:
+                validate_ai_discovery(row[9])
             return {
                 "capture_id": capture_id,
                 "captured_at": row[0].isoformat(),
@@ -1310,6 +1357,7 @@ def content_hub_read_source_portal_capture(
                 "capture_kind": row[5],
                 "evidence_sha256": str(row[7]).strip() if row[7] else None,
                 "generated_at": row[8].isoformat() if row[8] else None,
+                **({"ai_discovery": row[9]} if row[9] is not None else {}),
             }
     except psycopg2.Error as exc:
         raise ContentHubError("Content hub source portal capture read failed") from exc

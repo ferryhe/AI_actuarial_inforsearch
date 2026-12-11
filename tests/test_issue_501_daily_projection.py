@@ -118,6 +118,27 @@ def test_delayed_first_category_revises_original_day_and_two_targets(tmp_path: P
     body = b"synthetic original for delayed classification"
     sha = hashlib.sha256(body).hexdigest()
     first_evidence = _capture(raw_sha=sha)
+    for index in range(32):
+        first_evidence["observations"].insert(
+            0,
+            {
+                "url": f"https://www.cia-ica.ca/publications/section-{index}",
+                "raw_sha256": f"{index:064x}",
+                "source_page_url": SOURCE_PORTALS_BY_KEY["cia-publications"].url,
+                "title": f"Directory {index}",
+                "kind": "page",
+            },
+        )
+    first_evidence["hub_results"] = [
+        {
+            "url": f"https://www.cia-ica.ca/publications/historical-{index}.pdf",
+            "raw_sha256": f"{index:064x}",
+            "source_page_url": SOURCE_PORTALS_BY_KEY["cia-publications"].url,
+            "content_version_id": str(index + 1),
+            "status": "existing",
+        }
+        for index in range(35)
+    ]
     first = hub.content_hub_record_source_portal_daily(
         first_evidence, database_url=url, schema=schema
     )
@@ -141,6 +162,10 @@ def test_delayed_first_category_revises_original_day_and_two_targets(tmp_path: P
     assert revision["capture_kind"] == "daily_projection"
     assert revision["acquired_on"] == "2026-11-06"
     assert "Synthetic AI study" in revision["description_en"]
+    assert revision["ai_discovery"] == {
+        "materials": [{"url": article_url, "title": "Synthetic AI study"}],
+        "partial": True,
+    }
     assert "successful reads" in revision["description_en"]
     assert revision["captured_at"] == first["captured_at"]
     assert project()["capture_id"] == revision["capture_id"]
@@ -151,7 +176,10 @@ def test_delayed_first_category_revises_original_day_and_two_targets(tmp_path: P
         schema=schema,
     )
     assert old["description_en"] == first["description_en"]
-    assert old["evidence_sha256"] == hub.validate_daily_evidence(first_evidence)[2]
+    assert (
+        old["evidence_sha256"]
+        == hub.validate_daily_evidence(hub.pack_daily_evidence(first_evidence))[2]
+    )
     saved_revision = hub.content_hub_read_source_portal_capture(
         portal_key="cia-publications",
         capture_id=revision["capture_id"],
@@ -246,11 +274,13 @@ def test_delayed_first_category_revises_original_day_and_two_targets(tmp_path: P
         )
         assert len(card["updates"]) == 1
         assert "Synthetic AI study" in card["updates"][0]["description_en"]
+        assert card["updates"][0]["ai_discovery"] == revision["ai_discovery"]
 
     _annotate(url, schema, version["content_version_id"], "Other")
     removed = project()
     assert removed["capture_id"] > revision["capture_id"]
     assert removed["description_en"].startswith("No new AI materials")
+    assert removed["ai_discovery"]["materials"] == []
     assert project()["capture_id"] == removed["capture_id"]
     key = "cia-publications|2026-11-06"
     runtime._queue_source_portal_update(

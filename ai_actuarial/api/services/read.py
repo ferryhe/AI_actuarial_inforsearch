@@ -361,7 +361,7 @@ def list_source_portals(*, db_path: str) -> dict[str, list[dict[str, Any]]]:
             "overview_zh, overview_en, sort_order FROM source_portal_cards ORDER BY sort_order, portal_key"
         ).fetchall()
         update_rows = storage._conn.execute(
-            "SELECT portal_key, acquired_on, description_zh, description_en "
+            "SELECT portal_key, acquired_on, description_zh, description_en, ai_discovery_json "
             "FROM source_portal_updates ORDER BY portal_key, acquired_on DESC"
         ).fetchall()
         catalog_rows = storage._conn.execute(
@@ -406,6 +406,7 @@ def list_source_portals(*, db_path: str) -> dict[str, list[dict[str, Any]]]:
                 "acquired_on": acquired_on,
                 "description_zh": str(row[2]),
                 "description_en": str(row[3]),
+                **({"ai_discovery": row[4]} if row[4] is not None else {}),
             }
         )
     for portal_key, run in catalog_rows:

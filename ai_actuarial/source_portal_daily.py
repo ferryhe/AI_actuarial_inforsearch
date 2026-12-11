@@ -16,6 +16,8 @@ _GENERIC_MATERIAL_LABEL = re.compile(
     r"(?:download(?:\s+(?:(?:the|this|full|complete|entire|free|latest|current)\s+)*(?:paper|report|file|document|pdf|publication))?|click here|read more|view|下载(?:附件|文件)?|点击下载)",
     re.IGNORECASE,
 )
+_DAILY_BATCH_ITEMS = 32
+_DAILY_EVIDENCE_BYTES = 512_000
 
 
 def is_generic_material_label(title: str) -> bool:
@@ -23,7 +25,131 @@ def is_generic_material_label(title: str) -> bool:
     return bool(_GENERIC_MATERIAL_LABEL.fullmatch(" ".join(str(title).split()).strip()))
 
 
+def _valid_public_url(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) > 2048 or value != value.strip():
+        return False
+    parsed = urlsplit(value)
+    return bool(
+        parsed.scheme in {"http", "https"}
+        and parsed.hostname
+        and not parsed.username
+        and not parsed.password
+    )
+
+
+def validate_ai_discovery(discovery: dict[str, Any]) -> None:
+    if (
+        not isinstance(discovery, dict)
+        or set(discovery) != {"materials", "partial"}
+        or type(discovery["partial"]) is not bool
+        or not isinstance(discovery["materials"], list)
+    ):
+        raise ValueError("source portal AI discovery has an invalid shape")
+    urls = set()
+    for material in discovery["materials"]:
+        if (
+            not isinstance(material, dict)
+            or set(material) != {"url", "title"}
+            or not _valid_public_url(material["url"])
+            or not isinstance(material["title"], str)
+            or not 1 <= len(material["title"]) <= 500
+            or material["title"] != material["title"].strip()
+            or material["url"] in urls
+        ):
+            raise ValueError("source portal AI material is invalid")
+        urls.add(material["url"])
+    _daily_evidence_bytes(discovery)
+
+
 def validate_daily_evidence(evidence: dict[str, Any]) -> tuple[dt.datetime, dt.date, str]:
+    return read_daily_evidence(evidence)[1:]
+
+
+def validate_daily_run(evidence: dict[str, Any]) -> tuple[dt.datetime, dt.date]:
+    """Validate a complete incoming run independently of its stored format."""
+    _daily_evidence_bytes(evidence)
+    return _validate_daily_run(evidence, batched=True)
+
+
+def _daily_evidence_bytes(evidence: dict[str, Any]) -> bytes:
+    encoded = json.dumps(
+        evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    if len(encoded) > _DAILY_EVIDENCE_BYTES:
+        raise ValueError("daily evidence exceeds its byte limit")
+    return encoded
+
+
+def pack_daily_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
+    """Keep small runs in v1 and store longer runs as one ordered, atomic record."""
+    observations, results = evidence["observations"], evidence["hub_results"]
+    if (
+        type(evidence.get("schema_version")) is not int
+        or evidence["schema_version"] != 1
+        or not isinstance(observations, list)
+        or not isinstance(results, list)
+    ):
+        raise ValueError("daily evidence has an invalid shape")
+    item_count = max(len(observations), len(results))
+    if item_count <= _DAILY_BATCH_ITEMS:
+        return evidence
+    return {
+        **{
+            key: value
+            for key, value in evidence.items()
+            if key not in {"observations", "hub_results"}
+        },
+        "schema_version": 2,
+        "observation_count": len(observations),
+        "hub_result_count": len(results),
+        "batches": [
+            {
+                "observations": observations[index : index + _DAILY_BATCH_ITEMS],
+                "hub_results": results[index : index + _DAILY_BATCH_ITEMS],
+            }
+            for index in range(0, item_count, _DAILY_BATCH_ITEMS)
+        ],
+    }
+
+
+def read_daily_evidence(
+    stored: dict[str, Any],
+) -> tuple[dict[str, Any], dt.datetime, dt.date, str]:
+    """Verify stored bytes and restore the logical run before using either list."""
+    encoded = _daily_evidence_bytes(stored)
+    if not isinstance(stored, dict):
+        raise ValueError("daily evidence has an invalid shape")
+    evidence = stored
+    batched = type(stored.get("schema_version")) is int and stored["schema_version"] == 2
+    if batched:
+        batches = stored.get("batches")
+        if (
+            not isinstance(batches, list)
+            or len(batches) < 2
+            or type(stored.get("observation_count")) is not int
+            or type(stored.get("hub_result_count")) is not int
+        ):
+            raise ValueError("daily evidence has invalid batches")
+        evidence = {
+            key: value
+            for key, value in stored.items()
+            if key not in {"batches", "observation_count", "hub_result_count"}
+        }
+        evidence.update(schema_version=1, observations=[], hub_results=[])
+        for batch in batches:
+            if not isinstance(batch, dict) or set(batch) != {"observations", "hub_results"}:
+                raise ValueError("daily evidence batch has an invalid shape")
+            for key, items in batch.items():
+                if not isinstance(items, list) or len(items) > _DAILY_BATCH_ITEMS:
+                    raise ValueError("daily evidence batch exceeds its item limit")
+                evidence[key].extend(items)
+        if pack_daily_evidence(evidence) != stored:
+            raise ValueError("daily evidence batches do not match the complete ordered run")
+    captured_at, acquired_on = _validate_daily_run(evidence, batched=batched)
+    return evidence, captured_at, acquired_on, hashlib.sha256(encoded).hexdigest()
+
+
+def _validate_daily_run(evidence: dict[str, Any], *, batched: bool) -> tuple[dt.datetime, dt.date]:
     if not isinstance(evidence, dict) or set(evidence) != {
         "schema_version",
         "portal_key",
@@ -54,9 +180,9 @@ def validate_daily_evidence(evidence: dict[str, Any]) -> tuple[dt.datetime, dt.d
     ):
         raise ValueError("daily evidence date does not match its acquisition")
 
-    def validate_items(name: str, maximum: int) -> None:
+    def validate_items(name: str, maximum: int | None) -> None:
         items = evidence[name]
-        if not isinstance(items, list) or len(items) > maximum:
+        if not isinstance(items, list) or (maximum is not None and len(items) > maximum):
             raise ValueError("daily evidence exceeds its item limit")
         seen = set()
         for item in items:
@@ -86,16 +212,7 @@ def validate_daily_evidence(evidence: dict[str, Any]) -> tuple[dt.datetime, dt.d
                 value = item[field]
                 if field == "source_page_url" and value == "":
                     continue
-                parsed = urlsplit(value) if isinstance(value, str) else None
-                if (
-                    parsed is None
-                    or len(value) > 2048
-                    or value != value.strip()
-                    or parsed.scheme not in {"http", "https"}
-                    or not parsed.hostname
-                    or parsed.username
-                    or parsed.password
-                ):
+                if not _valid_public_url(value):
                     raise ValueError("daily evidence URL is invalid")
             if not isinstance(item["raw_sha256"], str) or not re.fullmatch(
                 r"[0-9a-f]{64}", item["raw_sha256"]
@@ -136,7 +253,7 @@ def validate_daily_evidence(evidence: dict[str, Any]) -> tuple[dt.datetime, dt.d
             seen.add(identity)
 
     validate_items("observations", 60)
-    validate_items("hub_results", 32)
+    validate_items("hub_results", None if batched else _DAILY_BATCH_ITEMS)
     if not evidence["observations"]:
         raise ValueError("daily digest requires a successful source observation")
     limits = evidence["limits"]
@@ -168,12 +285,7 @@ def validate_daily_evidence(evidence: dict[str, Any]) -> tuple[dt.datetime, dt.d
         or any(type(limits[name]) is not bool for name in ("budget_exhausted", "finished"))
     ):
         raise ValueError("daily evidence request limits are invalid")
-    encoded = json.dumps(
-        evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    if len(encoded) > 512_000:
-        raise ValueError("daily evidence exceeds its byte limit")
-    return captured_at.astimezone(dt.timezone.utc), acquired_on, hashlib.sha256(encoded).hexdigest()
+    return captured_at.astimezone(dt.timezone.utc), acquired_on
 
 
 def _public_http_status(error: str) -> int | None:
@@ -308,6 +420,16 @@ def daily_description(
     *,
     ai_materials: set[tuple[str, str]],
 ) -> tuple[str | None, str | None]:
+    zh, en, _ = daily_summary(evidence, previous, ai_materials=ai_materials)
+    return zh, en
+
+
+def daily_summary(
+    evidence: list[dict[str, Any]],
+    previous: list[dict[str, Any]],
+    *,
+    ai_materials: set[tuple[str, str]],
+) -> tuple[str | None, str | None, dict[str, Any]]:
     previous_urls: set[str] = set()
 
     def run_sort_key(run: dict[str, Any]) -> tuple[dt.datetime, str]:
@@ -347,9 +469,10 @@ def daily_description(
                 )
                 known_urls.add(item["url"])
         known_urls.update(item["url"] for item in run["hub_results"])
-    new_files = {
-        item["url"]: (
-            (
+    materials = [
+        {
+            "url": item["url"],
+            "title": (
                 (
                     ""
                     if is_generic_material_label(item["title"])
@@ -357,24 +480,29 @@ def daily_description(
                 )
                 or urlsplit(item["url"]).path.rstrip("/").rsplit("/", 1)[-1]
                 or "untitled material"
-            )[:120]
-        )
+            )[:500].rstrip(),
+        }
         for item, status, previously_known in first_files.values()
         if (item["url"], item["raw_sha256"]) in ai_materials
         and not previously_known
         and status != "existing"
-    }
-    titles = sorted(new_files.values())
-    if not new_files and evidence[0]["portal_key"] == "soa-artificial-intelligence":
-        return None, None
-    if new_files:
-        zh = f"新发现{len(new_files)}份AI资料"
-        material_word = "material" if len(new_files) == 1 else "materials"
-        en = f"Found {len(new_files)} new AI {material_word}"
+    ]
+    materials.sort(key=lambda item: item["title"])
+    partial = any(
+        run["limits"]["source_error_count"] or not run["limits"]["finished"] for run in evidence
+    )
+    discovery = {"materials": materials, "partial": partial}
+    if not materials and evidence[0]["portal_key"] == "soa-artificial-intelligence":
+        return None, None, discovery
+    if materials:
+        zh = f"新发现{len(materials)}份AI资料"
+        material_word = "material" if len(materials) == 1 else "materials"
+        en = f"Found {len(materials)} new AI {material_word}"
+        titles = [item["title"][:120] for item in materials]
         shown_titles = titles[:8]
         listing_zh = "、".join(f"「{title}」" for title in shown_titles)
         listing_en = "; ".join(f"“{title}”" for title in shown_titles)
-        remaining = len(new_files) - len(shown_titles)
+        remaining = len(materials) - len(shown_titles)
         if remaining:
             listing_zh += f"，另有{remaining}份AI资料"
             listing_en += f" and {remaining} more"
@@ -383,9 +511,7 @@ def daily_description(
     else:
         zh = "未发现新的AI资料。"
         en = "No new AI materials were found."
-    if any(
-        run["limits"]["source_error_count"] or not run["limits"]["finished"] for run in evidence
-    ):
+    if partial:
         zh += " 部分内容暂时无法查看；本次汇报只包含已成功查看的内容。"
         en += " Some content could not be checked; this report covers only successful reads."
-    return zh, en
+    return zh, en, discovery
