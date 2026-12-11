@@ -5827,6 +5827,10 @@ def _upgrade_legacy_source_portal_updates(
                 or capture.get("description_zh") != update.get("description_zh")
                 or capture.get("description_en") != update.get("description_en")
                 or (
+                    "ai_discovery" in update
+                    and capture.get("ai_discovery") != update["ai_discovery"]
+                )
+                or (
                     portal_key == "soa-artificial-intelligence"
                     and update.get("capture_kind") == "daily_collection"
                     and capture.get("capture_id") != capture_id
@@ -5920,6 +5924,8 @@ def _queue_source_portal_update(
         }
         if record.get("capture_kind") in {"daily_collection", "daily_projection"}:
             pending_updates[identity]["capture_kind"] = record["capture_kind"]
+        if "ai_discovery" in record:
+            pending_updates[identity]["ai_discovery"] = record["ai_discovery"]
 
 
 def _queue_source_portal_annotation_changes(
@@ -6250,6 +6256,7 @@ def _sync_source_portals(
                     )
                 },
                 "capture_kind": latest["capture_kind"],
+                **({"ai_discovery": latest["ai_discovery"]} if "ai_discovery" in latest else {}),
             }
         except Exception as exc:
             blocked_update_keys.add(identity)
@@ -6346,6 +6353,7 @@ def _sync_source_portals(
                             "acquired_on",
                             "description_zh",
                             "description_en",
+                            "ai_discovery",
                         )
                     ):
                         raise RuntimeErrorSafe(

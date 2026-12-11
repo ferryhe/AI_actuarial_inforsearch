@@ -14,7 +14,7 @@ import pytest
 import ai_actuarial.content_hub as hub
 import ai_actuarial.local_collection_runtime as runtime
 from ai_actuarial.source_portal_daily import daily_description as _daily_description
-from ai_actuarial.source_portal_daily import validate_daily_evidence
+from ai_actuarial.source_portal_daily import pack_daily_evidence, validate_daily_evidence
 from ai_actuarial.source_portals import SOURCE_PORTALS_BY_KEY, source_portal_for_observation
 from tests.postgres_helpers import uninitialized_postgres_url_for_path
 
@@ -64,6 +64,212 @@ def _database(tmp_path, name):
             schema = cursor.fetchone()[0]
     hub.apply_content_hub_schema(url, schema=schema)
     return url, schema
+
+
+def _large_evidence(count):
+    evidence = _evidence()
+    original = evidence["observations"][0]
+    evidence["hub_results"] = [
+        {
+            "url": f"https://www.cia-ica.ca/publications/report-{index}.pdf",
+            "raw_sha256": f"{index:064x}",
+            "source_page_url": original["source_page_url"],
+            "content_version_id": str(index + 1),
+            "status": "new",
+        }
+        for index in range(count)
+    ]
+    evidence["hub_results"][-1].update(
+        url=original["url"], raw_sha256=original["raw_sha256"], status="existing"
+    )
+    return evidence
+
+
+def _swiss_daily_evidence(count):
+    portal = SOURCE_PORTALS_BY_KEY["swiss-downloads"]
+    evidence = _evidence(site=portal.site_ids[0])
+    evidence.update(
+        portal_key=portal.portal_key,
+        observations=[
+            {
+                "url": f"{portal.url}/study-{index}.pdf",
+                "raw_sha256": f"{index:064x}",
+                "source_page_url": portal.url,
+                "title": f"Swiss study {index}",
+                "kind": "file",
+            }
+            for index in range(count)
+        ],
+    )
+    evidence["limits"].update(request_limit=60, request_count=count)
+    return evidence
+
+
+@pytest.mark.parametrize("count", [32, 33])
+def test_hub_batches_large_observations_without_hub_results(tmp_path, count):
+    url, schema = _database(tmp_path, "swiss-daily-observations")
+    evidence = _swiss_daily_evidence(count)
+    record = hub.content_hub_record_source_portal_daily(evidence, database_url=url, schema=schema)
+    replay = hub.content_hub_record_source_portal_daily(evidence, database_url=url, schema=schema)
+    assert replay["duplicate"] and replay["capture_id"] == record["capture_id"]
+    with psycopg2.connect(url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT capture_id, evidence_json, evidence_sha256 FROM source_portal_captures"
+        )
+        [(capture_id, saved, stored_sha)] = cursor.fetchall()
+    assert capture_id == record["capture_id"]
+    assert validate_daily_evidence(saved)[2] == stored_sha.strip()
+    if count == 32:
+        assert saved == evidence
+    else:
+        assert saved["schema_version"] == 2
+        assert [len(batch["observations"]) for batch in saved["batches"]] == [32, 1]
+        assert all(not batch["hub_results"] for batch in saved["batches"])
+        assert [item for batch in saved["batches"] for item in batch["observations"]] == evidence[
+            "observations"
+        ]
+        saved["batches"][-1]["observations"].clear()
+        with psycopg2.connect(url) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE source_portal_captures SET evidence_json = %s::jsonb WHERE capture_id = %s",
+                (json.dumps(saved), capture_id),
+            )
+        with pytest.raises(ValueError, match="complete ordered run"):
+            hub.content_hub_latest_source_portal_update(
+                portal_key=evidence["portal_key"],
+                acquired_on=evidence["acquired_on"],
+                database_url=url,
+                schema=schema,
+            )
+
+
+@pytest.mark.parametrize("count", [33, 60])
+def test_hub_replays_legacy_v1_observations_without_rewriting_evidence(tmp_path, count):
+    url, schema = _database(tmp_path, "swiss-daily-v1")
+    evidence = _swiss_daily_evidence(count)
+    legacy_sha = validate_daily_evidence(evidence)[2]
+    with psycopg2.connect(url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO source_portal_captures (portal_key, scope_key, captured_at, acquired_on, "
+            "complete, capture_kind, evidence_json, evidence_sha256) "
+            "VALUES (%s, %s, %s, %s, FALSE, 'daily_collection', %s::jsonb, %s) RETURNING capture_id",
+            (
+                evidence["portal_key"],
+                f"daily:{evidence['run_id']}",
+                evidence["captured_at"],
+                evidence["acquired_on"],
+                json.dumps(evidence),
+                legacy_sha,
+            ),
+        )
+        capture_id = cursor.fetchone()[0]
+
+    # These equivalent observations now use v2 when written for the first time.
+    assert pack_daily_evidence(evidence)["schema_version"] == 2
+    replay = hub.content_hub_record_source_portal_daily(evidence, database_url=url, schema=schema)
+    assert replay["duplicate"] and replay["capture_id"] == capture_id
+    changed = copy.deepcopy(evidence)
+    changed["observations"].reverse()
+    with pytest.raises(hub.ContentHubError, match="immutable daily evidence"):
+        hub.content_hub_record_source_portal_daily(changed, database_url=url, schema=schema)
+    with psycopg2.connect(url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT capture_id, evidence_json, evidence_sha256 FROM source_portal_captures"
+        )
+        assert cursor.fetchall() == [(capture_id, evidence, legacy_sha)]
+        cursor.execute("UPDATE source_portal_captures SET evidence_sha256 = %s", ("f" * 64,))
+    with pytest.raises(hub.ContentHubError, match="SHA verification"):
+        hub.content_hub_record_source_portal_daily(evidence, database_url=url, schema=schema)
+
+
+@pytest.mark.parametrize("count", [32, 33, 35, 49])
+def test_hub_saves_complete_ordered_daily_batches_and_replays(tmp_path, count):
+    url, schema = _database(tmp_path, "daily-batches")
+    evidence = _large_evidence(count)
+    if count > 32:
+        evidence["observations"].extend(
+            {
+                **evidence["observations"][0],
+                "url": f"https://www.cia-ica.ca/publications/observation-{index}.pdf",
+            }
+            for index in range(32)
+        )
+    record = hub.content_hub_record_source_portal_daily(evidence, database_url=url, schema=schema)
+    again = hub.content_hub_record_source_portal_daily(evidence, database_url=url, schema=schema)
+    assert again["capture_id"] == record["capture_id"] and again["duplicate"]
+    with psycopg2.connect(url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT evidence_json, evidence_sha256 FROM source_portal_captures")
+        [(saved, sha)] = cursor.fetchall()
+    if count == 32:
+        assert saved == evidence
+    else:
+        assert [len(batch["hub_results"]) for batch in saved["batches"]] == [32, count - 32]
+        assert [len(batch["observations"]) for batch in saved["batches"]] == [32, 1]
+        assert [item for batch in saved["batches"] for item in batch["observations"]] == evidence[
+            "observations"
+        ]
+        assert [item for batch in saved["batches"] for item in batch["hub_results"]] == evidence[
+            "hub_results"
+        ]
+    assert (
+        sha.strip()
+        == hashlib.sha256(
+            json.dumps(saved, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+    )
+    changed = copy.deepcopy(evidence)
+    changed["hub_results"][-1]["status"] = "new"
+    with pytest.raises(hub.ContentHubError, match="immutable daily evidence"):
+        hub.content_hub_record_source_portal_daily(changed, database_url=url, schema=schema)
+
+
+def test_daily_batches_reject_missing_excess_and_duplicate_evidence(tmp_path):
+    evidence = _large_evidence(35)
+    encoded = pack_daily_evidence(evidence)
+    truncated = copy.deepcopy(encoded)
+    truncated["batches"][-1]["hub_results"].pop()
+    with pytest.raises(ValueError, match="complete ordered run"):
+        validate_daily_evidence(truncated)
+    overfull = copy.deepcopy(encoded)
+    overfull["batches"][0]["hub_results"].append(overfull["batches"][1]["hub_results"].pop())
+    with pytest.raises(ValueError, match="batch exceeds its item limit"):
+        validate_daily_evidence(overfull)
+    duplicate = copy.deepcopy(evidence)
+    duplicate["hub_results"][-1] = duplicate["hub_results"][0]
+    with pytest.raises(ValueError, match="duplicate items"):
+        validate_daily_evidence(pack_daily_evidence(duplicate))
+    oversized = _large_evidence(180)
+    for item in oversized["hub_results"]:
+        for field in ("url", "source_page_url"):
+            item[field] += "a" * 1600
+    with pytest.raises(ValueError, match="byte limit"):
+        validate_daily_evidence(pack_daily_evidence(oversized))
+
+    url, schema = _database(tmp_path, "daily-incomplete")
+    with pytest.raises(hub.ContentHubError, match="duplicate items"):
+        hub.content_hub_record_source_portal_daily(duplicate, database_url=url, schema=schema)
+    assert (
+        hub.content_hub_latest_source_portal_update(
+            portal_key=evidence["portal_key"],
+            acquired_on=evidence["acquired_on"],
+            database_url=url,
+            schema=schema,
+        )
+        is None
+    )
+    saved = hub.content_hub_record_source_portal_daily(evidence, database_url=url, schema=schema)
+    with psycopg2.connect(url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE source_portal_captures SET evidence_json = %s::jsonb WHERE capture_id = %s",
+            (json.dumps(truncated), saved["capture_id"]),
+        )
+    with pytest.raises((hub.ContentHubError, ValueError), match="complete ordered run"):
+        hub.content_hub_latest_source_portal_update(
+            portal_key=evidence["portal_key"],
+            acquired_on=evidence["acquired_on"],
+            database_url=url,
+            schema=schema,
+        )
 
 
 def test_collect_sites_have_cards_and_soa_topic_provenance_is_exact():
@@ -576,6 +782,13 @@ def test_hub_daily_description_only_lists_exact_ai_first_enrichment(tmp_path):
         primary="AI",
         categories=[{"key": "AI", "evidence": ["AI governance evidence"]}],
     )
+    existing_ai = version(
+        "already-known",
+        "Existing AI study",
+        "Previously imported AI evidence.",
+        primary="AI",
+        categories=[{"key": "AI", "evidence": ["Previously imported AI evidence"]}],
+    )
     secondary = version(
         "pricing",
         "Pricing with AI",
@@ -634,16 +847,27 @@ def test_hub_daily_description_only_lists_exact_ai_first_enrichment(tmp_path):
         }
         for item, raw_sha, title in (
             (ai, None, "Governance study"),
+            (existing_ai, None, "Existing AI study"),
             (secondary, None, "Pricing with AI"),
             (unclassified, None, "Unclassified AI survey"),
             (mismatch, "f" * 64, "Version changed AI overview"),
             (excluded, None, "Excluded AI survey"),
         )
     ]
+    evidence["hub_results"] = _large_evidence(35)["hub_results"]
+    evidence["hub_results"][-1].update(
+        url=existing_ai["url"],
+        raw_sha256=existing_ai["raw_sha256"],
+        content_version_id=str(existing_ai["content_version_id"]),
+    )
 
     daily = hub.content_hub_record_source_portal_daily(evidence, database_url=url, schema=schema)
     assert daily["description_zh"] == "新发现1份AI资料：「Governance study」。"
     assert daily["description_en"] == "Found 1 new AI material: “Governance study”."
+    assert daily["ai_discovery"] == {
+        "materials": [{"url": ai["url"], "title": "Governance study"}],
+        "partial": False,
+    }
     assert "Unrelated finance item" not in daily["description_en"]
     assert "Pricing with AI" not in daily["description_en"]
     assert "Unclassified AI survey" not in daily["description_en"]
@@ -1623,10 +1847,15 @@ def test_daily_original_sha_mismatch_keeps_evidence_pending_without_a_digest(tmp
     assert state["source_portal_daily_runs"] and not state.get("pending_source_portal_publications")
 
 
-def test_daily_checkpoint_replays_after_hub_commit_before_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize("evidence", [_large_evidence(49), _swiss_daily_evidence(33)])
+def test_daily_checkpoint_replays_after_hub_commit_before_publication(
+    tmp_path, monkeypatch, evidence
+):
+    from ai_actuarial.local_collection_target_worker import apply_source_portals
+    from ai_actuarial.storage import Storage
+
     url, schema = _database(tmp_path, "daily-crash")
     _patch_hub(monkeypatch, url, schema)
-    evidence = _evidence()
     run = {
         key: value for key, value in evidence.items() if key not in {"portal_key", "schema_version"}
     }
@@ -1635,6 +1864,18 @@ def test_daily_checkpoint_replays_after_hub_commit_before_publication(tmp_path, 
     monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", None)
     record = runtime.content_hub_record_source_portal_daily
 
+    with psycopg2.connect(url) as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "ALTER TABLE source_portal_captures ADD CONSTRAINT fixture_reject_write CHECK (FALSE)"
+        )
+    digests, errors = runtime._persist_daily_source_portals(state, url)
+    assert not digests and errors and state["source_portal_daily_runs"]
+    assert not state.get("pending_source_portal_publications")
+    with psycopg2.connect(url) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM source_portal_captures")
+        assert cursor.fetchone()[0] == 0
+        cursor.execute("ALTER TABLE source_portal_captures DROP CONSTRAINT fixture_reject_write")
+
     def crash_after_commit(*args, **kwargs):
         record(*args, **kwargs)
         raise OSError("fixture crash after Hub commit")
@@ -1642,14 +1883,40 @@ def test_daily_checkpoint_replays_after_hub_commit_before_publication(tmp_path, 
     monkeypatch.setattr(runtime, "content_hub_record_source_portal_daily", crash_after_commit)
     assert runtime._persist_daily_source_portals(state, url)[1]
     assert state["source_portal_daily_runs"]
+    assert not state.get("pending_source_portal_publications")
     monkeypatch.setattr(runtime, "content_hub_record_source_portal_daily", record)
     digests, errors = runtime._persist_daily_source_portals(state, url)
     assert len(digests) == 1 and not errors
     assert not state["source_portal_daily_runs"]
+    assert len(state["pending_source_portal_publications"]) == 1
+    assert runtime._persist_daily_source_portals(state, url) == ([], [])
     with psycopg2.connect(url) as connection:
         with connection.cursor() as cursor:
             cursor.execute("SELECT count(*) FROM source_portal_captures")
             assert cursor.fetchone()[0] == 1
+    targets = {
+        target: uninitialized_postgres_url_for_path(tmp_path / target)
+        for target in ("china", "overseas")
+    }
+    sent = []
+
+    def stream(_config, target, updates):
+        sent.extend((target, update["capture_id"]) for update in updates)
+        return apply_source_portals(
+            {"target": target, "cards": runtime.source_portal_cards(), "updates": updates},
+            storage_factory=lambda: Storage(targets[target]),
+        )
+
+    monkeypatch.setattr(runtime, "_stream_source_portals", stream)
+    config = {"targets": {target: {"host": "fixture"} for target in targets}}
+    assert runtime._sync_source_portals(state, config, url)["status"] == "succeeded"
+    assert runtime._sync_source_portals(state, config, url)["status"] == "succeeded"
+    capture_id = digests[0]["capture_id"]
+    assert sent == [("china", capture_id), ("overseas", capture_id)]
+    for target_url in targets.values():
+        with psycopg2.connect(target_url) as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT capture_id FROM source_portal_updates")
+            assert cursor.fetchall() == [(capture_id,)]
 
 
 @pytest.mark.parametrize("already_frozen", [False, True])
@@ -1844,6 +2111,10 @@ def test_migration_keeps_v5_directory_rows_and_enforces_daily_nullability(tmp_pa
     )
     assert old_daily["capture_kind"] == "daily_collection"
     assert old_daily["description_en"] == "No new AI materials were found."
+    assert "ai_discovery" not in old_daily
+    replay = hub.content_hub_record_source_portal_daily(evidence, database_url=url, schema=schema)
+    assert replay["capture_id"] == daily_id and replay["duplicate"]
+    assert "ai_discovery" not in replay
     with psycopg2.connect(url) as connection:
         with connection.cursor() as cursor:
             with pytest.raises(psycopg2.IntegrityError):
