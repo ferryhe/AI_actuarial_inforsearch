@@ -2,7 +2,7 @@
 doc_id: user-guide-en
 language: en
 title: AI Actuarial Info Search — User Guide
-source_version: 1.1.3
+source_version: 1.1.4
 ---
 
 # User Guide
@@ -11,7 +11,7 @@ This guide describes the current browsing, file, knowledge base, Chat, account, 
 
 ## Features and Dashboard {#features-dashboard}
 
-What features are available? The Dashboard at **/** shows current file, catalog and source counts, active tasks, and the latest published weekly additions when available. Use **Database** for search, **Source Portals** for source information, **Categories** for topics, **Knowledge Bases** for index status, **Chat** for questions, **Weekly** for the published update reader, **Profile** for your account and quota, and **Help and feedback** for help or suggestions. The navigation shows only entries your account can use.
+What features are available? The Dashboard at **/** shows current file, catalog and source counts, active tasks, and the latest published weekly additions when available. Use **Database** for search, **Source Updates** for source information, **Categories** for topics, **Knowledge Bases** for index status, **Chat** for questions, **Weekly** for the published update reader, **Profile** for your account and quota, and **Help and feedback** for help or suggestions. The navigation shows only entries your account can use.
 
 ## Browsing and search {#browse-search}
 
@@ -19,7 +19,7 @@ Open **Database** to browse collected files. Use text search to find files; the 
 
 ## Categories and sources {#categories-sources}
 
-Open **Categories** to browse categories currently used by files. Open **Source Portals** to browse reviewed source entries, their overviews, and recent updates. Some entries are historical or on hold. A category view can link to matching files. Some deployments show an **Ask AI** link when a ready knowledge base is available for that category and your account can use Chat.
+Open **Categories** to browse categories currently used by files. Open **Source Updates** to browse reviewed source entries, their overviews, and recent updates. Some entries are historical or on hold. A category view can link to matching files. Some deployments show an **Ask AI** link when a ready knowledge base is available for that category and your account can use Chat.
 
 ## Weekly reports {#weekly-reports}
 

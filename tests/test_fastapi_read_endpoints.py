@@ -277,6 +277,51 @@ def test_fastapi_stats_and_categories_are_native(tmp_path: Path, monkeypatch) ->
     assert all("capture_id" not in update for item in portal_body for update in item["updates"])
 
 
+def test_fastapi_source_portals_only_expose_public_updates(tmp_path: Path, monkeypatch) -> None:
+    client, app, _seed = _build_test_client(tmp_path, monkeypatch, require_auth=False)
+    discovery = {
+        "materials": [{"title": "Verified paper", "url": "https://example.org/paper.pdf"}],
+        "partial": False,
+    }
+    storage = Storage(app.state.database)
+    try:
+        with storage.transaction():
+            storage._conn.execute(
+                "INSERT INTO source_portal_cards VALUES "
+                "('example', 'https://example.org', '来源', 'Source', "
+                "'机构', 'Institution', '简介', 'Overview', 1, CURRENT_TIMESTAMP)"
+            )
+            storage._conn.execute(
+                "INSERT INTO source_portal_updates (portal_key, acquired_on, capture_id, "
+                "captured_at, description_zh, description_en, ai_discovery_json) "
+                "VALUES ('example', '2026-12-10', 1, CURRENT_TIMESTAMP, "
+                "'发现一份资料', 'Found one paper', ?::jsonb)",
+                (json.dumps(discovery),),
+            )
+            storage._conn.execute(
+                "INSERT INTO source_portal_catalog_runs "
+                "VALUES ('example', 'collection-only', '2026-12-11', CURRENT_TIMESTAMP, '{}')"
+            )
+    finally:
+        storage.close()
+
+    response = client.get("/api/source-portals")
+    assert response.status_code == 200
+    result = response.json()
+    assert set(result) == {"portals"}
+    card = next(card for card in result["portals"] if card["portal_key"] == "example")
+    assert "catalog_runs" not in card
+    assert "intake_updates" not in card
+    assert card["updates"] == [
+        {
+            "acquired_on": "2026-12-10",
+            "description_zh": "发现一份资料",
+            "description_en": "Found one paper",
+            "ai_discovery": discovery,
+        },
+    ]
+
+
 def test_fastapi_files_supports_filters_sorting_and_deleted(tmp_path: Path, monkeypatch) -> None:
     client, _app, seed = _build_test_client(tmp_path, monkeypatch, require_auth=False)
 

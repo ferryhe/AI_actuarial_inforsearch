@@ -167,37 +167,15 @@ try {
       await page.screenshot({ path: `${process.env.REPORT_DIR}/${width}-${lang}-${path === "/" ? "home" : "detail"}-${mode}.png`, fullPage: true });
     }
     if (path === "/weekly" && mode === "ai") {
-      await page.goto((process.env.SMOKE_URL || "http://127.0.0.1:5434") + "/source-portals/istituto-historical-site");
-      const run = page.getByTestId("source-portal-catalog-run");
-      const summary = run.locator("summary");
-      assert.ok((await summary.innerText()).includes(lang === "zh" ? "占位页" : "Placeholder page"));
-      await summary.click();
-      assert.ok((await run.innerText()).includes("abc123"));
-      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
-      results.push({ width, lang, path: "/source-portals/istituto-historical-site", mode, modelCalls: 0, pass: true });
-      await page.goto((process.env.SMOKE_URL || "http://127.0.0.1:5434") + "/source-portals/iaba-official-site");
-      const failedRun = page.getByTestId("source-portal-catalog-run");
-      await failedRun.locator("summary").click();
-      assert.ok((await failedRun.innerText()).includes(lang === "zh" ? "下载失败 (HTTP 404)" : "Download failed (HTTP 404)"));
-      assert.equal(await failedRun.locator(`a[href="${failedDownload.url}"]`).count(), 1);
-      assert.ok((await failedRun.innerText()).includes(lang === "zh" ? "栏目检查失败 (HTTP 503)" : "Catalog check failed (HTTP 503)"));
-      assert.ok((await failedRun.innerText()).includes(lang === "zh" ? "达到请求上限后暂停" : "Paused at request limit"));
-      for (const scope of stoppedPages) assert.equal(await failedRun.locator(`a[href="${scope.resume_url}"]`).count(), 1);
-      const sourceDates = await failedRun.innerText();
-      assert.ok(sourceDates.includes(lang === "zh" ? "原件入库 2026年10月21日" : "Original intake Oct 21, 2026"));
-      assert.ok(sourceDates.includes(lang === "zh" ? "资料本站首见 2026年10月17日" : "Material first seen Oct 17, 2026"));
-      assert.ok(sourceDates.includes(lang === "zh" ? "原件入库日期未记录" : "Original intake date not recorded"));
-      assert.ok(sourceDates.includes("2026-10-22T02:06:00Z"));
-      assert.ok(sourceDates.includes(lang === "zh" ? "原观察 2026年10月17日" : "Original observation Oct 17, 2026"));
-      assert.ok(sourceDates.includes("iaba-first-observation"));
-      assert.ok(sourceDates.includes(lang === "zh" ? "日采集内积压补写" : "Daily run backlog write"));
-      assert.ok(sourceDates.includes("d".repeat(32)));
-      assert.ok(sourceDates.includes(lang === "zh" ? "国内 · 对应首次收录资料 1 篇" : "China · First material intake: 1"));
-      assert.ok(sourceDates.includes(lang === "zh" ? "海外 · 入库轮次归属待核" : "Overseas · Intake run attribution pending"));
-      assert.ok(sourceDates.includes(lang === "zh" ? "资料本站首见 2026年10月23日" : "Material first seen Oct 23, 2026"));
-      assert.ok(!sourceDates.includes(lang === "zh" ? "海外 · 对应首次收录资料 0 篇" : "Overseas · First material intake: 0"));
-      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
-      results.push({ width, lang, path: "/source-portals/iaba-official-site", mode, modelCalls: 0, pass: true });
+      for (const source of ["istituto-historical-site", "iaba-official-site"]) {
+        const path = `/source-portals/${source}`;
+        await page.goto((process.env.SMOKE_URL || "http://127.0.0.1:5434") + path);
+        await page.getByTestId("source-portal-no-updates").waitFor();
+        assert.equal(await page.getByTestId("source-portal-catalog-run").count(), 0);
+        assert.equal(await page.getByTestId("source-portal-activity-day").count(), 0);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+        results.push({ width, lang, path, mode, modelCalls: 0, pass: true });
+      }
     }
     results.push({ width, lang, path, mode, modelCalls: 0, pass: true });
     await context.close();

@@ -77,12 +77,12 @@ try {
 
   const portals = await browser.newPage({ viewport: { width: 390, height: 844 } });
   const portalRequests = await setup(portals, "en", [
-    answer("Showing 12 of 13 sources; open [Source Portals](/source-portals)."),
+    answer("Showing 12 of 13 sources; open [Source Updates](/source-portals)."),
     answer("Recent SOA report.", { citations: [source], selected_target: target, evidence_ids: ["resource:recent"] }),
     answer("The same report remains selected.", { selected_target: target }),
   ]);
   await ask(portals, "Which sources are available?", 1);
-  await portals.locator("#assistant-panel article").first().getByRole("link", { name: "Source Portals" }).click();
+  await portals.locator("#assistant-panel article").first().getByRole("link", { name: "Source Updates" }).click();
   await portals.waitForURL("**/source-portals");
   await portals.getByTestId("source-portals-title").waitFor();
   assert.equal(await portals.locator("#assistant-panel article").count(), 1);

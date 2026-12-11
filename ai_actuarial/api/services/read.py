@@ -353,7 +353,9 @@ def _source_intake_updates(
     }
 
 
-def list_source_portals(*, db_path: str) -> dict[str, list[dict[str, Any]]]:
+def list_source_portals(
+    *, db_path: str, include_collection_activity: bool = True
+) -> dict[str, list[dict[str, Any]]]:
     storage = Storage(db_path)
     try:
         card_rows = storage._conn.execute(
@@ -364,14 +366,15 @@ def list_source_portals(*, db_path: str) -> dict[str, list[dict[str, Any]]]:
             "SELECT portal_key, acquired_on, description_zh, description_en, ai_discovery_json "
             "FROM source_portal_updates ORDER BY portal_key, acquired_on DESC"
         ).fetchall()
-        catalog_rows = storage._conn.execute(
-            "SELECT portal_key, detail_json FROM source_portal_catalog_runs "
-            "ORDER BY observed_on DESC, projected_at DESC, run_id"
-        ).fetchall()
-        portal_keys = {str(row[0]) for row in card_rows} or {
-            portal.portal_key for portal in SOURCE_PORTALS
-        }
-        intake_updates = _source_intake_updates(storage, portal_keys)
+        if include_collection_activity:
+            catalog_rows = storage._conn.execute(
+                "SELECT portal_key, detail_json FROM source_portal_catalog_runs "
+                "ORDER BY observed_on DESC, projected_at DESC, run_id"
+            ).fetchall()
+            portal_keys = {str(row[0]) for row in card_rows} or {
+                portal.portal_key for portal in SOURCE_PORTALS
+            }
+            intake_updates = _source_intake_updates(storage, portal_keys)
     finally:
         storage.close()
     cards = [
@@ -392,7 +395,6 @@ def list_source_portals(*, db_path: str) -> dict[str, list[dict[str, Any]]]:
     if not cards:
         cards = [{**card, "updates": []} for card in source_portal_cards()]
     for card in cards:
-        card["intake_updates"] = intake_updates.get(card["portal_key"], [])
         if card["portal_key"] == "soa-artificial-intelligence":
             card["entry_links"] = list(SOA_AI_ENTRY_LINKS)
     by_key = {card["portal_key"]: card for card in cards}
@@ -409,10 +411,15 @@ def list_source_portals(*, db_path: str) -> dict[str, list[dict[str, Any]]]:
                 **({"ai_discovery": row[4]} if row[4] is not None else {}),
             }
         )
-    for portal_key, run in catalog_rows:
-        if str(portal_key) in by_key:
-            by_key[str(portal_key)].setdefault("catalog_runs", []).append(run)
-    return {"portals": cards, "other_intake_updates": intake_updates.get(None, [])}
+    response = {"portals": cards}
+    if include_collection_activity:
+        for card in cards:
+            card["intake_updates"] = intake_updates.get(card["portal_key"], [])
+        for portal_key, run in catalog_rows:
+            if str(portal_key) in by_key:
+                by_key[str(portal_key)].setdefault("catalog_runs", []).append(run)
+        response["other_intake_updates"] = intake_updates.get(None, [])
+    return response
 
 
 def get_file_detail(

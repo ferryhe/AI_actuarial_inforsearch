@@ -535,12 +535,12 @@ it("opens an allowed Weekly action without reloading the assistant", async () =>
 
 it("keeps source-portal navigation and its follow-up in the same mounted conversation", async () => {
   apiGet.mockResolvedValue({ assistant_enabled: true, feedback_enabled: false });
-  apiPost.mockResolvedValueOnce({ ...reply("answer"), answer: "Showing 12 of 13 sources; open [Source Portals](/source-portals)." }).mockResolvedValue(reply("answer"));
+  apiPost.mockResolvedValueOnce({ ...reply("answer"), answer: "Showing 12 of 13 sources; open [Source Updates](/source-portals)." }).mockResolvedValue(reply("answer"));
   const { rerender } = render(<SupportWidget />);
   fireEvent.click(await screen.findByTestId("support-widget-trigger"));
   await screen.findByLabelText("assistant.message");
   question("Which sources are available?");
-  fireEvent.click(await screen.findByRole("link", { name: "Source Portals" }));
+  fireEvent.click(await screen.findByRole("link", { name: "Source Updates" }));
   expect(navigate).toHaveBeenCalledWith("/source-portals");
   route.current = "/source-portals";
   rerender(<SupportWidget />);

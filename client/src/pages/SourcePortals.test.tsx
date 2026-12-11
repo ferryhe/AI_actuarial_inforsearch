@@ -10,21 +10,14 @@ const state = vi.hoisted(() => ({
   lang: "en",
   translate: (key: string, values?: Record<string, string | number>) => {
     const message = ({
-      "source_portals.title": "Source Portals",
+      "source_portals.title": state.lang === "zh" ? "来源动态" : "Source Updates",
       "source_portals.subtitle": "Browse directories.",
       "source_portals.load_error": "Could not load source portals",
       "source_portals.empty": "No source portals are available yet.",
       "source_portals.open_source": "Open source directory",
-      "source_portals.updates": "Periodic updates",
-      "source_portals.observation_label": state.lang === "zh" ? "采集观察" : "Collection observations",
-      "source_portals.ai_details": "New AI materials ({count})",
-      "source_portals.intake_total": "{count} collected records",
-      "source_portals.intake_details": "Intake details ({count})",
-      "source_portals.new_count": "{count} new materials",
-      "source_portals.intake_new": "New material",
-      "weekly.backfill_count": "{count} verified backfills",
-      "weekly.other_intake_count": "{count} pending or other records",
-      "source_portals.no_updates": "Future updates to this directory will be introduced here.",
+      "source_portals.updates": state.lang === "zh" ? "来源动态" : "Source Updates",
+      "source_portals.ai_details": "Verified AI materials ({count})",
+      "source_portals.no_updates": "No public updates yet.",
       "source_portals.search_label": "Search source portals",
       "source_portals.search_placeholder": "Search by name, institution, or overview…",
       "source_portals.no_results": "No source portals match your search.",
@@ -38,7 +31,7 @@ const state = vi.hoisted(() => ({
       "source_portals.previous_page": "Previous",
       "source_portals.next_page": "Next",
       "source_portals.page_label": "Page {page} of {total}",
-      "source_portals.back_to_list": "Back to source portals",
+      "source_portals.back_to_list": state.lang === "zh" ? "返回来源动态" : "Back to Source Updates",
       "source_portals.not_found_title": "Source portal not found",
       "source_portals.not_found_description": "This source portal is unavailable or may have been removed.",
       "common.refresh": "Refresh",
@@ -130,126 +123,42 @@ it("collapses verified AI titles while keeping all original links available", as
   expect(within(disclosure).getByRole("link", { name: "Verified study 9" })).toHaveAttribute("href", materials[8].url);
 });
 
-it("shows each activity date once and opens the IAA intake on demand", async () => {
-  const first = "https://actuaries.org/prompting.pdf";
-  const second = "https://actuaries.org/framework.pdf";
-  const published = {
-    ...portal,
-    portal_key: "iaa-papers",
-    updates: [
-      {
-        acquired_on: "2026-11-09",
-        description_zh: "发现两份资料。",
-        description_en: "Found 2 new AI materials: “Prompting for Actuaries”; “A Framework for Considering AI Risk”.",
-      },
-      {
-        acquired_on: "2026-11-10",
-        description_zh: "未发现新的资料。",
-        description_en: "No new materials were found.",
-      },
-    ],
-    intake_updates: [{
-      acquired_on: "2026-11-09",
-      new_count: 2,
-      backfill_count: 0,
-      other_count: 0,
-      files: [
-        { url: first, title: "Prompting for Actuaries", timing: "new", published_on: "2026-11-07" },
-        { url: second, title: "A Framework for Considering AI Risk", timing: "new", published_on: "2026-11-07" },
-      ],
-    }],
-  };
-  state.apiGet.mockResolvedValue({ portals: [published] });
-  const { location } = renderPortalApp();
-  expect(await screen.findByTestId("source-portal-intake-counts")).toHaveTextContent("2 new materials · 0 verified backfills · 0 pending or other records");
-  await userEvent.click(screen.getByRole("link", { name: "Research Topics" }));
-  const [observedOnly, entry] = await screen.findAllByTestId("source-portal-activity-day");
-  expect(screen.getAllByTestId("source-portal-activity-day")).toHaveLength(2);
-  expect(observedOnly).toHaveTextContent("Nov 10, 2026");
-  expect(observedOnly).toHaveTextContent("No new materials were found.");
-  expect(observedOnly).toHaveTextContent("0 collected records");
-  expect(observedOnly.querySelector("details")).toBeNull();
-  expect(entry).toHaveTextContent("Nov 9, 2026");
-  expect(within(entry).getByText("Found 2 AI resource leads: “Prompting for Actuaries”; “A Framework for Considering AI Risk”.")).toBeVisible();
-  expect(within(entry).getByText(/2 collected records.*2 new materials/)).toBeVisible();
-  expect(entry.querySelector("details")).not.toHaveAttribute("open");
-  expect(screen.getByText("Prompting for Actuaries")).not.toBeVisible();
-  await userEvent.click(within(entry).getByText("Intake details (2)"));
-  expect(entry).toHaveTextContent("New material · 2026-11-07");
-  const link = screen.getByRole("link", { name: "Prompting for Actuaries" });
-  expect(link).toBeVisible();
-  expect(link.getAttribute("href")).toContain(encodeURIComponent(first));
-  expect(location.history).toContain("/source-portals/iaa-papers");
-});
-
-it("counts historical backfills from other sources and disables unavailable file links", async () => {
-  const url = "https://example.org/2021.pdf";
+it("uses only public summaries for the list date and the daily timeline", async () => {
+  state.lang = "zh";
   state.apiGet.mockResolvedValue({
-    portals: [portal],
-    other_intake_updates: [{
-      acquired_on: "2026-10-12",
-      new_count: 0,
-      backfill_count: 1,
-      other_count: 1,
-      files: [
-        { url, title: "2021 Report", timing: "backfill", published_on: "2021", available: true },
-        { url: "https://example.org/archived.pdf", title: "Unavailable Report", timing: "other", published_on: null, available: false },
+    portals: [{
+      ...portal,
+      updates: [
+        {
+          acquired_on: "2026-11-10",
+          description_zh: "未发现新的AI资料。",
+          description_en: "No new AI materials were found.",
+        },
+        ...portal.updates,
       ],
+      intake_updates: [{ acquired_on: "2026-11-12", files: [{ title: "Internal intake" }] }],
+      catalog_runs: [{ date_local: "2026-11-13", run_id: "internal-run-id" }],
     }],
+    other_intake_updates: [{ acquired_on: "2026-11-14", files: [] }],
   });
   renderPortalApp();
-  await userEvent.click(await screen.findByRole("link", { name: "Other Sources" }));
-  const entry = await screen.findByTestId("source-portal-activity-day");
-  expect(entry).toHaveTextContent("Oct 12, 2026");
-  expect(entry).toHaveTextContent("0 new materials · 1 verified backfills · 1 pending or other records");
-  expect(screen.getByText("Unavailable Report")).not.toBeVisible();
-  await userEvent.click(within(entry).getByText("Intake details (2)"));
-  expect(screen.getByRole("link", { name: "2021 Report" }).getAttribute("href")).toContain(encodeURIComponent(url));
-  expect(screen.getByText("Unavailable Report")).toBeVisible();
-  expect(screen.queryByRole("link", { name: "Unavailable Report" })).toBeNull();
-  expect(screen.queryByTestId("source-portal-original-link")).toBeNull();
-});
 
-it.each([
-  ["zh", "采集观察", "发现 1 条 AI 资料线索：「Spotlight on Andrea Cross」。 部分内容暂时无法查看。", "未发现新的 AI 资料线索。"],
-  ["en", "Collection observations", "Found 1 AI resource lead: “Spotlight on Andrea Cross”. Some content could not be checked.", "No new AI resource leads were found."],
-])("labels a discovered lead separately from a different backfill in %s", async (lang, label, lead, noLeads) => {
-  state.lang = lang;
-  state.apiGet.mockResolvedValue({ portals: [{
-    ...portal,
-    updates: [
-      {
-        acquired_on: "2026-11-10",
-        description_zh: "新发现1份AI资料：「Spotlight on Andrea Cross」。 部分内容暂时无法查看。",
-        description_en: "Found 1 new AI material: “Spotlight on Andrea Cross”. Some content could not be checked.",
-      },
-      {
-        acquired_on: "2026-11-09",
-        description_zh: "未发现新的AI资料。",
-        description_en: "No new AI materials were found.",
-      },
-    ],
-    intake_updates: [{
-      acquired_on: "2026-11-10", new_count: 0, backfill_count: 1, other_count: 0,
-      files: [{
-        url: "https://example.org/introduction-to-quantum-computing",
-        title: "Introduction to Quantum Computing",
-        timing: "backfill",
-        published_on: "2025-11-17",
-      }],
-    }],
-  }] });
-  renderPortalApp("/source-portals/soa-research-topics");
+  expect(await screen.findByRole("heading", { name: "来源动态" })).toBeVisible();
+  const row = await screen.findByTestId("source-portal-row");
+  expect(row.querySelector("time")).toHaveAttribute("dateTime", "2026-11-10");
+  expect(screen.getAllByTestId("source-portal-row")).toHaveLength(1);
+  await userEvent.click(screen.getByRole("link", { name: portal.title_zh }));
 
-  const [observedWithIntake, observedOnly] = await screen.findAllByTestId("source-portal-activity-day");
-  expect(within(observedWithIntake).getByText(label)).toBeVisible();
-  expect(within(observedWithIntake).getByText(lead)).toBeVisible();
-  expect(observedWithIntake).toHaveTextContent("1 collected records · 0 new materials · 1 verified backfills");
-  const details = within(observedWithIntake).getByTestId("source-portal-intake-details");
-  expect(details).not.toHaveAttribute("open");
-  await userEvent.click(within(details).getByText("Intake details (1)"));
-  expect(within(details).getByRole("link", { name: "Introduction to Quantum Computing" })).toBeVisible();
-  expect(within(observedOnly).getByText(noLeads)).toBeVisible();
+  const updates = await screen.findAllByTestId("source-portal-activity-day");
+  expect(updates.map((entry) => entry.querySelector("time")?.dateTime)).toEqual([
+    "2026-11-10", "2026-11-01", "2026-10-31",
+  ]);
+  expect(updates[0]).toHaveTextContent("未发现新的 AI 资料线索。");
+  expect(updates[0].querySelector("details")).toBeNull();
+  expect(updates[1]).toHaveTextContent(portal.updates[0].description_zh);
+  expect(screen.queryByText("Internal intake")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("source-portal-catalog-run")).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "返回来源动态" })).toHaveAttribute("href", "/source-portals");
 });
 
 it.each(["en", "zh"])("shows three SOA AI entry links in %s and keeps other cards' single link", async (language) => {
@@ -336,7 +245,7 @@ it("paginates and returns from a detail page to the same list page", async () =>
   expect(await screen.findByTestId("source-portal-detail-title")).toHaveTextContent("Research Topic 21");
   expect(screen.getByText("The directory now includes “New research”.")).toBeInTheDocument();
   expect(screen.getByTestId("source-portal-original-link")).toHaveAttribute("href", portal.url);
-  const backLink = screen.getByRole("link", { name: "Back to source portals" });
+  const backLink = screen.getByRole("link", { name: "Back to Source Updates" });
   expect(backLink).toHaveAttribute("href", "/source-portals?page=2");
   await user.click(backLink);
 
@@ -350,14 +259,14 @@ it("supports direct detail routes, empty history, and a returnable not-found sta
   renderPortalApp("/source-portals/soa-research-topics?query=SOA&page=2");
 
   expect(await screen.findByTestId("source-portal-detail")).toBeInTheDocument();
-  expect(screen.getByTestId("source-portal-no-updates")).toHaveTextContent("Future updates to this directory will be introduced here.");
-  expect(screen.getByRole("link", { name: "Back to source portals" })).toHaveAttribute("href", "/source-portals?query=SOA&page=2");
+  expect(screen.getByTestId("source-portal-no-updates")).toHaveTextContent("No public updates yet.");
+  expect(screen.getByRole("link", { name: "Back to Source Updates" })).toHaveAttribute("href", "/source-portals?query=SOA&page=2");
 
   cleanup();
   state.apiGet.mockResolvedValue({ portals: [portal] });
   const notFoundApp = renderPortalApp("/source-portals/not-a-portal");
   expect(await screen.findByTestId("source-portal-not-found")).toHaveTextContent("Source portal not found");
-  expect(screen.getByRole("link", { name: "Back to source portals" })).toHaveAttribute("href", "/source-portals");
+  expect(screen.getByRole("link", { name: "Back to Source Updates" })).toHaveAttribute("href", "/source-portals");
   expect(notFoundApp.location.history[0]).toBe("/source-portals/not-a-portal");
 });
 

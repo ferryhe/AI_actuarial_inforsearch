@@ -125,7 +125,7 @@ def api_source_portals(
     request: Request,
     _auth: AuthContext = Depends(require_permissions("files.read")),
 ) -> dict[str, object]:
-    return list_source_portals(db_path=_get_db_path(request))
+    return list_source_portals(db_path=_get_db_path(request), include_collection_activity=False)
 
 
 @router.get("/categories")

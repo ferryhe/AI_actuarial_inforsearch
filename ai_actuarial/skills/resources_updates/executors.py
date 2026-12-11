@@ -286,9 +286,9 @@ def grounded_answer(tool_id, data, locale):
             total = data.get("total", shown)
             action = data.get("action", "/source-portals")
             lines.append(
-                f"仅列出 {shown}/{total} 个来源；查看完整[来源门户]({action})。"
+                f"仅列出 {shown}/{total} 个来源；查看完整[来源动态]({action})。"
                 if zh
-                else f"Showing {shown} of {total} sources; open [Source Portals]({action}) for the complete list."
+                else f"Showing {shown} of {total} sources; open [Source Updates]({action}) for the complete list."
             )
         return "\n".join(lines)
     if tool_id in {"resources_updates.recent", "resources_updates.catalog_search"}:

@@ -2,7 +2,7 @@
 doc_id: user-guide-zh
 language: zh
 title: AI 精算信息检索 — 用户指南
-source_version: 1.1.3
+source_version: 1.1.4
 ---
 
 # 用户指南
@@ -11,7 +11,7 @@ source_version: 1.1.3
 
 ## 功能与 Dashboard {#features-dashboard}
 
-有哪些功能？怎么用？操作手册从这里开始：**Dashboard（首页，/）** 展示当前文件、目录、来源数量、进行中的任务，以及有快照时最近一期已发布周报的新增资料。**Database** 搜索文件，**Source Portals** 查看来源，**Categories** 浏览类别，**Knowledge Bases** 看索引状态，**Chat** 提问，**Weekly** 阅读周报，**Profile** 查看账户与额度，**Help and feedback** 查帮助或提建议。导航只显示当前账户有权限使用的入口。
+有哪些功能？怎么用？操作手册从这里开始：**Dashboard（首页，/）** 展示当前文件、目录、来源数量、进行中的任务，以及有快照时最近一期已发布周报的新增资料。**Database** 搜索文件，**来源动态** 查看公开更新，**Categories** 浏览类别，**Knowledge Bases** 看索引状态，**Chat** 提问，**Weekly** 阅读周报，**Profile** 查看账户与额度，**Help and feedback** 查帮助或提建议。导航只显示当前账户有权限使用的入口。
 
 ## 浏览与搜索 {#browse-search}
 
@@ -19,7 +19,7 @@ source_version: 1.1.3
 
 ## 类别与来源 {#categories-sources}
 
-打开 **Categories（类别）** 浏览文件当前使用的类别；打开 **Source Portals（来源入口）** 浏览已整理的来源条目、简介和近期动态。部分条目为历史记录或已暂停。类别页面可以跳转到匹配文件。如果存在该类别可用的就绪知识库，并且账户有 Chat 权限，页面可能显示 **Ask AI** 入口。
+打开 **Categories（类别）** 浏览文件当前使用的类别；打开 **来源动态** 浏览已整理的来源条目、简介和近期动态。部分条目为历史记录或已暂停。类别页面可以跳转到匹配文件。如果存在该类别可用的就绪知识库，并且账户有 Chat 权限，页面可能显示 **Ask AI** 入口。
 
 ## 周报使用 {#weekly-reports}
 
@@ -27,7 +27,7 @@ source_version: 1.1.3
 
 ## 日期与更新 {#dates-updates}
 
-资料的发布日期（`files.published_time`）、系统首次收录时间（`files.first_seen`）和加入知识库时间（`rag_kb_files.added_at`）分别表示不同事件。Source Portals 的动态记录描述来源活动。目前没有记录内容修订血缘，因此 `last_seen`、定时刷新、HTTP 状态或单一当前哈希不能证明正文曾更新。请分别询问发布日期、最近收录或周报新增。
+资料的发布日期（`files.published_time`）、系统首次收录时间（`files.first_seen`）和加入知识库时间（`rag_kb_files.added_at`）分别表示不同事件。来源动态的公开摘要描述来源活动。目前没有记录内容修订血缘，因此 `last_seen`、定时刷新、HTTP 状态或单一当前哈希不能证明正文曾更新。请分别询问发布日期、最近收录或周报新增。
 
 ## 文件详情与阅读 {#file-details}
 
