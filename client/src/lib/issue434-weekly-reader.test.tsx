@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { renderToStaticMarkup } from "react-dom/server";
 import { test } from "vitest";
 import { WeeklyDashboardSection } from "../components/WeeklyDashboardSection";
-import { WeeklyCatalogReceipts } from "../components/WeeklyCatalogReceipts";
 import { WeeklyHighlightCard } from "../components/WeeklyHighlightCard";
 import { buildWeeklyDashboardView, loadLatestWeeklyDashboard, loadWeeklyIntake, loadWeeklyUpdateDetail, localizedWeeklyFileMetadata, type WeeklyDashboardData } from "./weekly-dashboard";
 
@@ -11,152 +10,31 @@ const files = Array.from({ length: 5 }, (_, i) => ({ url: `https://example.org/$
 const base: WeeklyDashboardData = { status: "ready", snapshot, files, filesUnavailable: false, explanation: { snapshot_id: snapshot.id, status: "failed", explanation_zh: "", explanation_en: "", generated_at: null }, explanationUnavailable: false };
 const t = (key: string) => ({ "dashboard.explanation_missing": "Not generated", "dashboard.explanation_unavailable": "Unavailable", "dashboard.files_unavailable": "Files unavailable", "dashboard.explanation_failed": "AI guide unavailable" }[key] || key);
 
-test("the weekly catalog reader groups originals and preserves target dates and Ready", () => {
-  assert.equal(renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={snapshot} lang="en" t={t} />), "");
-  const urls = ["https://example.org/introduces", "https://example.org/report.pdf"];
-  const saved = { ...snapshot, metadata: { collection_catalog_week_v1: {
-    material_events: urls.map((url) => ({ url, event: "intake", material_id: "42", run_id: "run-42",
-      targets: { china: { status: "acknowledged", material_status: "confirmed",
-        first_seen_local_date: "2026-10-27", verified_publication_date: "2026-10-26",
-        ready_pending: false, readback_status: "retry" } },
-    })),
-  } } };
-  const markup = renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={saved} lang="en" t={t} />);
-  assert.equal(markup.match(/weekly\.catalog_event_intake/g)?.length, 1);
-  for (const value of [...urls, "run-42", "2026-10-27", "2026-10-26", "weekly.catalog_ready", "weekly.catalog_readback_retry"]) {
-    assert.ok(markup.includes(value));
-  }
-});
-
-test("the weekly catalog reader labels an older intake as a late confirmation", () => {
-  const saved = { ...snapshot, metadata: { collection_catalog_week_v1: {
-    material_events: [
-      { url: "https://example.org/old.pdf", event: "intake", report_event: "late_confirmation",
-        material_id: "42", run_id: "original-run-42", date_local: "2026-12-02",
-        targets: { overseas: { status: "acknowledged", material_status: "confirmed", first_seen_local_date: "2026-12-08" } } },
-      { url: "https://example.org/new.pdf", event: "intake", report_event: "intake", material_id: "43", run_id: "run-43" },
-      { url: "https://example.org/retry.pdf", event: "intake", report_event: "confirmation_pending",
-        material_id: "44", run_id: "old-run-pending-44",
-        targets: { china: { status: "acknowledged", material_status: "pending", readback_status: "retry" } } },
-    ],
-  } } };
-  for (const lang of ["en", "zh"]) {
-    const late = lang === "zh" ? "迟到确认" : "Late confirmation";
-    const current = lang === "zh" ? "新资料" : "New material";
-    const pending = lang === "zh" ? "补账待核" : "Reconciliation pending";
-    const translate = (key: string) => key.endsWith("event_late_confirmation") ? late
-      : key.endsWith("event_confirmation_pending") ? pending : key.endsWith("event_intake") ? current : key;
-    const markup = renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={saved} lang={lang} t={translate} />);
-    assert.ok(markup.includes(`${late} · #42`) && markup.includes(`${current} · #43`));
-    assert.ok(!markup.includes(`${current} · #42`));
-    assert.ok(markup.includes(`${pending} · #44`) && !markup.includes(`${late} · #44`));
-    for (const value of ["original-run-42", "2026-12-02", "2026-12-08", "https://example.org/old.pdf"]) {
-      assert.ok(markup.includes(value));
-    }
-  }
-});
-
-test("the weekly reader labels catalog lanes and each target's publication timing", () => {
-  const confirmed = { status: "acknowledged", material_status: "confirmed", date_status: "verified" };
-  const historical = { ...confirmed, timing: "backfill", verified_publication_date: "2019-11-06" };
-  const recent = { ...confirmed, timing: "new", verified_publication_date: "2026-12-08" };
-  const pending = { ...recent, date_status: "pending", verified_publication_date: null };
-  const saved = { ...snapshot, metadata: { collection_catalog_week_v1: {
-    material_events: [
-      { url: "https://example.org/archive.pdf", event: "intake", material_id: "41", run_id: "proof-a",
-        lane: "history", targets: { china: historical, overseas: historical } },
-      { url: "https://example.org/changed.pdf", event: "intake", material_id: "42", run_id: "proof-b",
-        lane: "changed", targets: { china: recent, overseas: pending } },
-    ],
-  } } };
-  const markup = renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={saved} lang="en" t={t} />);
-  for (const value of ["weekly.catalog_event_history_intake · #41", "weekly.catalog_event_intake · #42",
-    "weekly.catalog_lane_history", "weekly.catalog_lane_changed", "weekly.catalog_timing_other",
-    "weekly.catalog_china · weekly.catalog_confirmed · weekly.catalog_published 2026-12-08 · weekly.catalog_timing_new",
-    "weekly.catalog_overseas · weekly.catalog_confirmed · weekly.catalog_timing_other"]) {
-    assert.ok(markup.includes(value), value);
-  }
-  assert.equal(markup.split("weekly.catalog_timing_backfill").length - 1, 2);
-});
-
-test("the weekly reader distinguishes an earlier discovery from a verified version source", () => {
-  const saved = { ...snapshot, metadata: { collection_catalog_week_v1: { material_events: [
-    { url: "https://example.org/report.pdf", event: "intake", run_id: "collection-b", sources: [
-      { parent_url: "https://example.org/catalog", run_id: "discovery-a", parent_sha256: "a".repeat(64), evidence_kind: "prior_discovery" },
-      { parent_url: "https://example.org/catalog", run_id: "verified-c", parent_sha256: "c".repeat(64) },
-    ] },
-  ] } } };
-  const markup = renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={saved} lang="en" t={t} />);
-  assert.match(markup, /weekly\.catalog_prior_discovery.*discovery-a.*a{64}/);
-  assert.match(markup, /weekly\.catalog_verified_version_source.*verified-c.*c{64}/);
-  assert.ok(markup.includes("collection-b"));
-});
-
-test("the weekly reader shows IABA attribution and a historical first-seen confirmation", () => {
-  const original = "https://cdn.ymaws.com/www.blackactuaries.org/report.pdf";
-  const meeting = "https://www.blackactuaries.org/mpage/2022MeetingPresentations";
-  const saved = { ...snapshot, metadata: { collection_catalog_week_v1: { material_events: [
-    { url: original, event: "intake", run_id: "original-run", sources: [
-      { parent_url: original, parent_sha256: "a".repeat(64), attribution_url: meeting },
-    ], targets: { china: { status: "acknowledged", material_status: "pending",
-      confirmed_first_seen: { first_seen_local_date: "2026-12-03" } } } },
-  ] } } };
-  for (const [lang, attribution, historical] of [
-    ["en", "Association meeting source", "Previously confirmed first seen"],
-    ["zh", "协会会议来源", "此前已确认本站首见"],
-  ]) {
-    const translate = (key: string) => ({
-      "weekly.catalog_attribution": attribution,
-      "weekly.catalog_confirmed_first_seen": historical,
-    }[key] || key);
-    const markup = renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={saved} lang={lang} t={translate} />);
-    assert.ok(markup.includes(`href="${meeting}"`) && markup.includes(`>${attribution}</a>`));
-    assert.ok(markup.includes(`href="${original}"`) && markup.includes("a".repeat(64)));
-    assert.ok(markup.includes(`weekly.catalog_pending · ${historical} 2026-12-03`));
-  }
-});
-
-test("the weekly reader keeps material-ledger reconciliation separate from verified scopes", () => {
-  const common = { site_id: "italy", date_local: "2026-12-04", status: "complete",
-    catalog_rule_version: "current", changes: 0 };
-  const saved = { ...snapshot, metadata: { collection_catalog_week_v1: {
-    rounds: [
-      { ...common, run_id: "checked-empty", material_ledger: { status: "complete", event_count: 0, followup_count: 0 } },
-      { ...common, run_id: "awaiting-reconciliation", material_ledger: { status: "pending", event_count: null, followup_count: 1 } },
-      { ...common, run_id: "legacy" },
-    ],
-  } } };
-  for (const lang of ["en", "zh"]) {
-    const labels: Record<string, string> = lang === "zh"
-      ? { complete: "栏目已核实", pending: "资料账读回失败，待对账", empty: "已核对，本轮无资料事件", followups: "已收到 {count} 项补账" }
-      : { complete: "Catalog verified", pending: "Material ledger readback failed", empty: "No material events verified for this run", followups: "Follow-up entries: {count}" };
-    const translate = (key: string) => labels[key.replace(/^weekly\.catalog_(material_ledger_)?/, "")] || key;
-    const markup = renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={saved} lang={lang} t={translate} />);
-    assert.equal(markup.split(labels.complete).length - 1, 3);
-    assert.equal(markup.split(labels.empty).length - 1, 1);
-    assert.equal(markup.split(labels.pending).length - 1, 1);
-    assert.ok(markup.includes(labels.followups.replace("{count}", "1")));
-    assert.ok(markup.includes("awaiting-reconciliation"));
-  }
-});
-
-test("only collection rounds with measured priority and retry progress show those counts", () => {
-  const common = { site_id: "soa", date_local: "2026-12-02", status: "complete", changes: 0 };
-  const saved = { ...snapshot, metadata: { collection_catalog_week_v1: { rounds: [
-    { ...common, run_id: "archived" },
-    { ...common, run_id: "measured", changed_remaining: 1, retry_remaining: 2,
-      collection_progress: { changed: { finished: 2 }, history: { finished: 5 } } },
-  ] } } };
-  for (const [lang, translation, expected] of [
-    ["en", "{priority} done, {history} historical, {waiting} waiting, {retry} retries",
-      "2 done, 5 historical, 1 waiting, 2 retries"],
-    ["zh", "增量 {priority}、历史 {history}、待办 {waiting}、重试 {retry}", "增量 2、历史 5、待办 1、重试 2"],
-  ]) {
-    const markup = renderToStaticMarkup(<WeeklyCatalogReceipts snapshot={saved} lang={lang}
-      t={(key) => key === "weekly.catalog_progress" ? translation : key} />);
-    assert.equal(markup.split(expected).length - 1, 1);
-    assert.ok(markup.includes("archived"));
-  }
+test("the published weekly count and guide use one entry per confirmed material", () => {
+  const view = buildWeeklyDashboardView({
+    ...base,
+    files: files.slice(0, 3),
+    snapshot: {
+      ...snapshot,
+      metadata: { collection_material_intake_v1: {
+        member_material_ids: { [files[0].url]: "42", [files[1].url]: "42" },
+        materials: [],
+      } },
+    },
+    publicationCount: 3,
+    publicationMaterialCount: 2,
+    explanation: {
+      ...base.explanation!,
+      status: "complete",
+      explanation_en: `Weekly introduction.\n\n- [Primary](${files[0].url})\n  Kept summary\n\n- [Duplicate](${files[1].url})\n  Duplicate summary\n\n- [Separate](${files[2].url})`,
+    },
+  }, "en", t);
+  assert.equal(view.fileCount, 2);
+  assert.equal(view.originalPublicationCount, 3);
+  assert.equal(view.guideRecommendationCount, 2);
+  assert.equal(view.files.length, 2);
+  assert.ok(view.explanationText.includes("Weekly introduction.") && view.explanationText.includes("Kept summary"));
+  assert.ok(view.explanationText.includes("Separate") && !view.explanationText.includes("Duplicate"));
 });
 
 test("a verified-only historical week never fills empty recommendations from the archive", async () => {
@@ -189,7 +67,7 @@ test("a verified-only historical week never fills empty recommendations from the
   assert.ok(!markup.includes("weekly-file-row"));
 
   const intake = await loadWeeklyIntake(snapshot.id, async <T,>(url: string): Promise<T> => {
-    assert.equal(url, `/api/weekly-updates/${snapshot.id}/files?limit=50`);
+    assert.equal(url, `/api/weekly-updates/${snapshot.id}/files?limit=500&offset=0&classified=true`);
     return { files, total: files.length } as T;
   });
   assert.deepEqual(intake, files);

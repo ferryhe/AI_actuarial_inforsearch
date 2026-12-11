@@ -371,6 +371,7 @@ from ai_actuarial.api.routers.read import (
     api_files,
     api_globe,
     api_source_portals,
+    api_source_portals_daily,
     api_sources,
     api_stats,
 )
@@ -383,6 +384,7 @@ api_globe  # reason: FastAPI registers this decorated route.
 api_file_detail  # reason: FastAPI registers this decorated route.
 api_file_markdown  # reason: FastAPI registers this decorated route.
 api_source_portals  # reason: FastAPI registers this decorated route.
+api_source_portals_daily  # reason: FastAPI registers this decorated route.
 
 from ai_actuarial.api.routers.ready_data_automation import (
     api_set_ready_data_automation,
@@ -400,6 +402,7 @@ api_rollback_ready_data_publication  # reason: FastAPI registers this decorated 
 
 from ai_actuarial.api.routers.weekly_updates import (
     WeeklySnapshotDetailModel,
+    WeeklySnapshotFileModel,
     WeeklySnapshotFilesModel,
     api_weekly_explanation_detail,
     api_weekly_explanation_generate,
@@ -420,6 +423,9 @@ api_weekly_explanation_detail  # reason: FastAPI registers this decorated route.
 api_weekly_update_files  # reason: FastAPI registers this decorated route.
 api_weekly_update_detail  # reason: FastAPI registers this decorated route.
 WeeklySnapshotFilesModel.truncated  # reason: Pydantic serializes this response field.
+WeeklySnapshotFilesModel.material_publication_count  # reason: Pydantic serializes this response field.
+WeeklySnapshotFileModel.intake_timing  # reason: Pydantic serializes this response field.
+WeeklySnapshotFileModel.file_available  # reason: Pydantic serializes this response field.
 WeeklySnapshotDetailModel.summary_markdown  # reason: Pydantic serializes this response field.
 
 from ai_actuarial.web_listening_rule import (

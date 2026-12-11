@@ -24,6 +24,7 @@ interface WeeklyHighlightCardProps {
   databasePath?: string | null;
   /** Group files by their primary category for the full Weekly detail view. */
   grouped?: boolean;
+  showCollectionCounts?: boolean;
 }
 
 interface WeeklyArticleCardProps {
@@ -94,6 +95,7 @@ export function WeeklyHighlightCard({
   onOpenFile,
   databasePath,
   grouped = false,
+  showCollectionCounts = true,
 }: WeeklyHighlightCardProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const renderFiles = view.filesUnavailable
@@ -116,7 +118,7 @@ export function WeeklyHighlightCard({
   return (
     <div className="min-w-0 rounded-xl border border-border bg-card overflow-hidden">
       <div className="p-4 space-y-3">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
+        {showCollectionCounts && <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
           <span
             className="inline-flex items-center rounded-full bg-primary/10 text-primary font-medium px-2.5 py-1"
             data-testid="weekly-new-count"
@@ -129,7 +131,7 @@ export function WeeklyHighlightCard({
               {view.backfillCount === undefined ? null : (
                 <>
                   <span>{t("weekly.backfill_count").replace("{count}", String(view.backfillCount))}</span>
-                  <span>{t("weekly.other_intake_count").replace("{count}", String(view.snapshot.file_count - view.fileCount - view.backfillCount))}</span>
+                  <span>{t("weekly.other_intake_count").replace("{count}", String(view.snapshot.file_count - (view.originalPublicationCount ?? view.fileCount) - view.backfillCount))}</span>
                 </>
               )}
               <span>{t("weekly.recommended_count").replace("{count}", String(view.guideRecommendationCount ?? "—"))}</span>
@@ -144,7 +146,7 @@ export function WeeklyHighlightCard({
             <span>{t("weekly.recommended_material_count").replace("{count}", String(material.recommended_material_ids.length))}</span>
             {material.unmatched_file_count ? <span>{t("weekly.material_unmatched").replace("{count}", String(material.unmatched_file_count))}</span> : null}
           </> : null}
-        </div>
+        </div>}
         {view.explanationState === "failed" ? (
           <p className="text-xs text-muted-foreground">{t("dashboard.explanation_failed")}</p>
         ) : null}

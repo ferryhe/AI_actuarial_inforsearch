@@ -4,6 +4,20 @@ import { ArrowLeft, ArrowRight, Compass, ExternalLink, Search } from "lucide-rea
 import { useTranslation } from "@/components/Layout";
 import { apiGet, formatApiErrorDetail } from "@/lib/api";
 import { DATABASE_PAGE_SIZE } from "@/lib/database-query";
+import { buildFileDetailPath } from "@/lib/navigation";
+
+type IntakeTiming = "new" | "backfill" | "other";
+const intakeTimings: IntakeTiming[] = ["new", "backfill", "other"];
+
+interface IntakeEntry {
+  url: string;
+  title: string;
+  title_zh?: string;
+  title_en?: string;
+  timing: IntakeTiming;
+  published_on: string | null;
+  since_baseline: boolean;
+}
 
 interface PortalUpdate {
   acquired_on: string;
@@ -148,6 +162,7 @@ function portalListHref(query: string, page: number) {
   const params = new URLSearchParams();
   if (query) params.set("query", query);
   if (page > 1) params.set("page", String(page));
+  if (!params.size) params.set("view", "sources");
   const suffix = params.toString();
   return suffix ? `/source-portals?${suffix}` : "/source-portals";
 }
@@ -155,6 +170,98 @@ function portalListHref(query: string, page: number) {
 function portalDetailHref(portalKey: string, query: string, page: number) {
   const suffix = portalListHref(query, page).split("?")[1];
   return `/source-portals/${encodeURIComponent(portalKey)}${suffix ? `?${suffix}` : ""}`;
+}
+
+function dailyHref(day: string) {
+  return day ? `/source-portals?day=${encodeURIComponent(day)}` : "/source-portals";
+}
+
+function SourceDailyCollection({ portals }: { portals: SourcePortal[] }) {
+  const { lang, t } = useTranslation();
+  const [, navigate] = useLocation();
+  const requestedDay = new URLSearchParams(useSearch()).get("day");
+  const days = useMemo(
+    () => [...new Set(portals.flatMap((portal) => portal.updates.map((update) => update.acquired_on)))].sort().reverse(),
+    [portals],
+  );
+  const day = requestedDay && days.includes(requestedDay) ? requestedDay : days[0];
+  const [result, setResult] = useState<{ day: string; intake?: Record<string, IntakeEntry[]> }>();
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!day) return;
+    let cancelled = false;
+    setResult(undefined);
+    apiGet<{ intake: Record<string, IntakeEntry[]> }>(`/api/source-portals/daily?day=${encodeURIComponent(day)}`)
+      .then(({ intake }) => { if (!cancelled) setResult({ day, intake }); })
+      .catch(() => { if (!cancelled) setResult({ day }); });
+    return () => { cancelled = true; };
+  }, [day, retry]);
+
+  if (!day) return <p className="text-sm text-muted-foreground">{t("source_portals.no_updates")}</p>;
+  const intake = result?.day === day ? result.intake : undefined;
+
+  return (
+    <section className="space-y-4" aria-label={t("source_portals.daily")} data-testid="source-portals-daily">
+      <div className="flex flex-wrap items-center gap-2">
+        <label htmlFor="source-daily-date" className="text-sm font-medium">{t("source_portals.collection_day")}</label>
+        <select id="source-daily-date" value={day} className="min-h-[44px] max-w-full rounded-lg border border-border bg-card px-3 text-sm"
+          onChange={(event) => navigate(dailyHref(event.target.value))}>
+          {days.map((value) => <option key={value} value={value}>{formatDate(value, lang)}</option>)}
+        </select>
+      </div>
+      <p className="text-xs text-muted-foreground">{t("source_portals.recent_rule")}</p>
+      {result?.day !== day ? (
+        <p className="text-sm text-muted-foreground" role="status">{t("source_portals.loading_intake")}</p>
+      ) : !intake ? (
+        <SourcePortalError error={t("source_portals.intake_error")} onRetry={() => setRetry((value) => value + 1)} />
+      ) : null}
+      <ul key={day} className="divide-y divide-border rounded-xl border border-border bg-card">
+        {portals.flatMap((portal) => {
+          const update = portal.updates.find((item) => item.acquired_on === day);
+          if (!update) return [];
+          const entries = intake?.[portal.portal_key] ?? [];
+          const grouped = intakeTimings.map((timing) => [timing, entries.filter((entry) => entry.timing === timing)] as const);
+          return (
+            <li key={portal.portal_key} className="min-w-0 p-4" data-testid="source-daily-row">
+              <h2 className="break-words text-base font-semibold">
+                <Link className="text-primary hover:underline" href={`/source-portals/${encodeURIComponent(portal.portal_key)}?day=${encodeURIComponent(day)}`}>
+                  {localized(lang, portal.title_zh, portal.title_en)}
+                </Link>
+              </h2>
+              <p className="mt-1 text-sm text-muted-foreground">{t("source_portals.catalog_checked")}</p>
+              <PortalObservation update={update} />
+              {intake && !entries.length ? (
+                <p className="mt-2 text-sm text-muted-foreground">{t("source_portals.no_intake")}</p>
+              ) : null}
+              {entries.length > 0 && (
+                <details className="mt-2" data-testid="source-daily-intake">
+                  <summary className="min-h-[44px] cursor-pointer py-2 text-sm font-medium text-primary">
+                    {grouped.map(([timing, items]) => t(`source_portals.intake_${timing}`, { count: items.length })).join(" · ")}
+                  </summary>
+                  {grouped.map(([timing, items]) => items.length > 0 && (
+                    <div key={timing} className="space-y-1 pb-3 text-sm">
+                      <h3 className="font-medium">{t(`source_portals.intake_${timing}`, { count: items.length })}</h3>
+                      <ul className="ml-5 list-disc space-y-1">
+                        {items.map((entry) => (
+                          <li key={entry.url} className="[overflow-wrap:anywhere]">
+                            <Link className="text-primary underline underline-offset-2" href={buildFileDetailPath(entry.url, dailyHref(day))}>
+                              {(lang === "zh" ? entry.title_zh : entry.title_en) || entry.title}
+                            </Link>
+                            {entry.published_on && <span className="ml-2 text-xs text-muted-foreground">{entry.published_on}</span>}
+                            {entry.since_baseline && <span className="ml-2 text-xs text-muted-foreground">{t("source_portals.after_baseline")}</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </details>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
 }
 
 function parsePage(search: string) {
@@ -188,6 +295,7 @@ export default function SourcePortals() {
   const search = useSearch();
   const [, navigate] = useLocation();
   const params = new URLSearchParams(search);
+  const browsing = params.get("view") === "sources" || params.has("query") || params.has("page");
   const query = params.get("query") || "";
   const requestedPage = parsePage(search);
 
@@ -219,6 +327,18 @@ export default function SourcePortals() {
         </p>
       </div>
 
+      <nav className="flex flex-wrap gap-2" aria-label={t("source_portals.title")}>
+        {[[dailyHref(""), !browsing, t("source_portals.daily")], [portalListHref(query, requestedPage), browsing, t("source_portals.browse")]].map(([href, active, label]) => (
+          <Link key={String(href)} href={String(href)} aria-current={active ? "page" : undefined}
+            className={`inline-flex min-h-[44px] items-center rounded-lg px-3 text-sm font-medium ${active ? "bg-primary text-primary-foreground" : "border border-border text-primary"}`}>
+            {label}
+          </Link>
+        ))}
+      </nav>
+      {!browsing ? (
+        error ? <SourcePortalError error={error} onRetry={retryLoad} />
+          : loading ? <SourcePortalsLoading /> : <SourceDailyCollection portals={portals} />
+      ) : <>
       <div className="rounded-xl border border-border bg-card p-4">
         <label htmlFor="input-source-portal-search" className="mb-1 block text-xs font-medium text-muted-foreground">
           {t("source_portals.search_label")}
@@ -323,6 +443,7 @@ export default function SourcePortals() {
           )}
         </>
       )}
+      </>}
     </div>
   );
 }
@@ -332,16 +453,15 @@ export function SourcePortalDetail({ params }: { params?: { portalKey?: string }
   const { portals, loading, error, retryLoad } = useSourcePortals();
   const search = useSearch();
   const portal = portals.find((item) => item.portal_key === params?.portalKey);
-  const backHref = portalListHref(
-    new URLSearchParams(search).get("query") || "",
-    parsePage(search),
-  );
+  const query = new URLSearchParams(search);
+  const day = query.get("day");
+  const backHref = day ? dailyHref(day) : portalListHref(query.get("query") || "", parsePage(search));
 
   return (
     <div className="space-y-5">
       <Link href={backHref} className="inline-flex min-h-[44px] items-center gap-2 rounded-md text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary" data-testid="source-portal-back">
         <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-        {t("source_portals.back_to_list")}
+        {t(day ? "source_portals.back_to_daily" : "source_portals.back_to_list")}
       </Link>
 
       {error && <SourcePortalError error={error} onRetry={retryLoad} />}

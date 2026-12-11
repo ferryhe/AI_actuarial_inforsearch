@@ -1,3 +1,8 @@
+## 2026-12-11 来源动态与周报阅读汇总
+
+- AI_actuarial_inforsearch `codex/source-collection-summaries` 把每日汇总放进原来源动态。默认日期来自公开更新，日期和来源浏览共用原入口。入库清单按美东日期和当前精确版本的首次入库分组，保留原发日期证据和已核实的基线后标记。
+- Dashboard 与周报沿用原版式和双语入口。发布篇数、推荐和入库清单用快照已确认的资料身份去重，历史补录默认折叠。原采集和同步诊断保留在既有系统记录。
+
 ## 2026-12-03 Local collection and historical-data trial
 
 - The trial used the merged #518–523 code and the local Content Hub. Migrations 0008 and 0009 ran after a verified database backup. Collection and monitoring used isolated run state and receipts.

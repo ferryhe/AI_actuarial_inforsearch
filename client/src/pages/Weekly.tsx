@@ -12,7 +12,6 @@ import {
 } from "@/lib/weekly-dashboard";
 import { WeeklyHighlightCard } from "@/components/WeeklyHighlightCard";
 import { WeeklyIntakeList } from "@/components/WeeklyIntakeList";
-import { WeeklyCatalogReceipts } from "@/components/WeeklyCatalogReceipts";
 
 export default function Weekly() {
   const { t, lang } = useTranslation();
@@ -20,7 +19,7 @@ export default function Weekly() {
 
   const [summaries, setSummaries] = useState<WeeklySnapshot[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<WeeklyDashboardData | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -30,7 +29,7 @@ export default function Weekly() {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    setError("");
+    setError(false);
     loadWeeklyUpdateList()
       .then((items) => {
         if (cancelled) return;
@@ -40,7 +39,7 @@ export default function Weekly() {
         }
       })
       .catch(() => {
-        if (!cancelled) setError(t("weekly.load_error"));
+        if (!cancelled) setError(true);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -48,7 +47,7 @@ export default function Weekly() {
     return () => {
       cancelled = true;
     };
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     if (!selectedId) {
@@ -80,6 +79,8 @@ export default function Weekly() {
     };
   }, [selectedId]);
 
+  const view = detail && buildWeeklyDashboardView(detail, lang, t);
+
   return (
     <div className="space-y-6" data-testid="weekly-page">
       <div>
@@ -93,7 +94,7 @@ export default function Weekly() {
 
       {error && (
         <div className="rounded-xl border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive" data-testid="weekly-error">
-          {error}
+          {t("weekly.load_error")}
         </div>
       )}
 
@@ -144,27 +145,20 @@ export default function Weekly() {
                   <div key={index} className="h-14 rounded-lg bg-muted animate-pulse" />
                 ))}
               </div>
-            ) : detail && detail.snapshot ? (
+            ) : detail?.snapshot?.id === selectedId && view ? (
               <div key={detail.snapshot.id} className="space-y-3">
                 <h2 className="text-lg font-semibold">
                   {formatWeeklyPeriodLabel(detail.snapshot.period_start, detail.snapshot.period_end, lang)}
                 </h2>
                 <WeeklyHighlightCard
-                  view={buildWeeklyDashboardView(detail, lang, t)}
+                  view={view}
                   lang={lang}
                   t={t}
                   onOpenFile={openFile}
                   grouped
+                  showCollectionCounts={false}
                 />
-                <WeeklyCatalogReceipts snapshot={detail.snapshot} lang={lang} t={t} />
-                {detail.snapshot.file_count > 0 ? (
-                  <WeeklyIntakeList
-                    snapshot={detail.snapshot}
-                    lang={lang}
-                    t={t}
-                    onOpenFile={openFile}
-                  />
-                ) : null}
+                <WeeklyIntakeList snapshot={detail.snapshot} lang={lang} t={t} />
               </div>
             ) : (
               <div className="rounded-xl border border-dashed border-border bg-card p-8 text-center">

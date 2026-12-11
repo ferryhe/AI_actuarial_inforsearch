@@ -2701,10 +2701,27 @@ def test_verified_legacy_arrival_survives_metadata_only_and_later_rearrival(
     site_with_dates, metadata_first
 ):
     storage, db, capture, sync = site_with_dates
+
+    def intake_on(start, end):
+        rows, _ = storage.query_files_with_catalog(
+            first_seen_from=start, first_seen_before=end, version_first_seen=True
+        )
+        return {row["url"]: row["first_seen"] for row in rows}
+
     original = capture(URL, "2026-10-28")
     _write_original(storage, URL, *original, V1_SEEN, bind=False)
     if not metadata_first:
         assert sync()["date_revision"] == 1
+        sha = original[1]["raw_sha256"]
+        other_sha = hashlib.sha256(b"unbound recrawl").hexdigest()
+        with storage.transaction():
+            for previous, current in ((sha, other_sha), (other_sha, sha)):
+                storage._conn.execute(
+                    "INSERT INTO report_material_url_changes (url, previous_sha256, replacement_sha256) "
+                    "VALUES (?, ?, ?)",
+                    (URL, previous, current),
+                )
+        assert intake_on("2026-11-25", "2026-11-26") == {URL: V1_SEEN}
     storage.record_hub_file_version(
         URL,
         original[1]["content_version_id"],
@@ -2714,6 +2731,7 @@ def test_verified_legacy_arrival_survives_metadata_only_and_later_rearrival(
     )
     if metadata_first:
         assert sync()["date_revision"] == 1
+    assert intake_on("2026-11-25", "2026-11-26") == {URL: V1_SEEN}
     with patch.object(Storage, "now", return_value=WEEK_CLOSE.isoformat()):
         snapshot = generate_weekly_update_summary(
             db_path=db, storage=storage, now=WEEK_CLOSE, **WEEK
@@ -2736,6 +2754,8 @@ def test_verified_legacy_arrival_survives_metadata_only_and_later_rearrival(
         "new",
     )
     assert get_file_detail(db_path=db, url=URL)["first_seen"] == V1_SEEN
+    assert intake_on("2026-11-25", "2026-11-26") == {URL: V1_SEEN}
+    assert URL not in intake_on("2026-12-02", "2026-12-03")
 
 
 @pytest.mark.parametrize(

@@ -3189,6 +3189,7 @@ class Storage:
         material_view: bool = False,
         allow_material_markdown: bool = True,
         include_publication_date: bool = False,
+        version_first_seen: bool = False,
     ) -> tuple[list[dict], int]:
         """Query files with catalog information, filtering and pagination.
 
@@ -3209,6 +3210,7 @@ class Storage:
             published_time_from: Inclusive UTC-date boundary for verified day-precision publication
             published_time_before: Exclusive UTC-date boundary for verified day-precision publication
             snapshot_id: Restrict rows to immutable weekly snapshot membership
+            version_first_seen: Use the current exact version's intake timestamp for original rows
 
         Returns:
             Tuple of (list of file dicts, total count)
@@ -3344,6 +3346,20 @@ class Storage:
                 )
                 params.extend([category, f"{category};%", f"%; {category}", f"%; {category};%"])
 
+        intake_metadata = "c.bilingual_metadata_json"
+        if version_first_seen and not (snapshot_id or material_view or self._schema_only):
+            from ai_actuarial.report_material_site import (
+                MEMBER_BINDINGS,
+                VERSION_INTAKE_METADATA,
+                VERSION_INTAKE_TIME,
+            )
+
+            snapshot_first_seen = VERSION_INTAKE_TIME
+            intake_metadata = VERSION_INTAKE_METADATA
+            join_clause = catalog_join_clause + MEMBER_BINDINGS
+            if order_by == "first_seen":
+                order_column = snapshot_first_seen
+
         window_filters, window_params = _timestamp_filters(
             snapshot_first_seen, first_seen_from, first_seen_before
         )
@@ -3420,7 +3436,7 @@ class Storage:
                    END AS has_markdown,
                    c.markdown_source, c.markdown_updated_at,
                    c.rag_chunk_count, c.rag_indexed_at,
-                   c.bilingual_metadata_json
+                   {intake_metadata}
         """
         if material_view:
             group_order = f"r.sort_value {direction} NULLS LAST, r.material_key"
