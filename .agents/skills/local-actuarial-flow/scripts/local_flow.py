@@ -20,7 +20,7 @@ try:
 except ZoneInfoNotFoundError:
     TIME_ZONE = None
 
-HISTORICAL_SITES = (
+SITES = (
     "iaa",
     "iaba",
     "soa",
@@ -56,12 +56,13 @@ HISTORICAL_SITES = (
 )
 ROTATION_ANCHOR = date(2026, 10, 25)
 CATALOG_START = date(2026, 12, 2)
-# Keep both IDs valid for receipts. SIA gets its own identity in the vacated slot.
+# SITES retains the original 32-slot schedule. Only receipt and ledger readers
+# need the union of IDs across both schedules.
 RETIREMENT_DATE = date(2026, 12, 13)
 ACTIVE_SITES = tuple(
-    "sia-italy" if site == "istituto-italiano-degli-attuari" else site for site in HISTORICAL_SITES
+    "sia-italy" if site == "istituto-italiano-degli-attuari" else site for site in SITES
 )
-SITES = (*HISTORICAL_SITES, "sia-italy")
+KNOWN_SITES = (*SITES, "sia-italy")
 BASELINE_SIZE = 6
 MAX_EXTRA_RETRIES = 2
 HELD_SITES = {"istituto-italiano-degli-attuari"}
@@ -417,7 +418,7 @@ def _catalog_rules_by_scope(run: dict[str, Any], site: str, source: Path) -> dic
             or not re.fullmatch(r"https?://[^\s]+", url)
             or not isinstance(owners, list)
             or not owners
-            or any(not isinstance(owner, str) or owner not in SITES for owner in owners)
+            or any(not isinstance(owner, str) or owner not in KNOWN_SITES for owner in owners)
             or site not in owners
             or len(owners) != len(set(owners))
         ):
@@ -461,7 +462,7 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
         raise FlowError(f"{source}: date_local must use YYYY-MM-DD") from exc
     if day.isoformat() != day_value:
         raise FlowError(f"{source}: date_local must use YYYY-MM-DD")
-    if not isinstance(site, str) or site not in SITES:
+    if not isinstance(site, str) or site not in KNOWN_SITES:
         raise FlowError(f"{source}: unknown site_id {site!r}")
     receipt_id = raw.get("receipt_id")
     expected_id = f"{day_value}/{site}"
@@ -613,7 +614,7 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
                         or not re.fullmatch(
                             r"[0-9a-f]{64}", str(scope.get("observation_run_id", ""))
                         )
-                        or scope.get("observation_owner") not in SITES
+                        or scope.get("observation_owner") not in KNOWN_SITES
                         or _nonnegative_int(scope.get("page_count"), "catalog pages") < 1
                         or _nonnegative_int(scope.get("entry_count"), "catalog entries") < 1
                     ):
@@ -755,7 +756,7 @@ def _action(site: str, day: date | None = None) -> str:
 
 
 def scheduled_sites(day: date) -> tuple[str, ...]:
-    return ACTIVE_SITES if day >= RETIREMENT_DATE else HISTORICAL_SITES
+    return ACTIVE_SITES if day >= RETIREMENT_DATE else SITES
 
 
 def baseline_sites(day: date) -> list[str]:
@@ -913,12 +914,13 @@ def _retry_candidate_sites(receipts: dict[tuple[str, str], dict[str, Any]], day:
     ranked: list[tuple[str, int]] = []
     active = _active_failure_cases(receipts, day - timedelta(days=1))
     failed_sites = {case["site_id"] for case in active.values()}
+    schedule = scheduled_sites(day)
     for site in failed_sites:
         receipt = latest.get(site)
-        if site not in scheduled_sites(day) or _action(site, day) == "hold" or receipt is None:
+        if site not in schedule or _action(site, day) == "hold" or receipt is None:
             continue
-        ranked.append((receipt["date_local"], SITES.index(site)))
-    sites = [SITES[index] for _, index in sorted(ranked)]
+        ranked.append((receipt["date_local"], schedule.index(site)))
+    sites = [schedule[index] for _, index in sorted(ranked)]
     if sites:
         # A date-based cursor rotates a stable failure queue even if a planned retry has no receipt.
         cursor = (day - ROTATION_ANCHOR).days % len(sites)
@@ -959,7 +961,7 @@ def make_plan(
         "monitor_only_sites": sorted(
             site for site in baseline if _action(site, day) == "monitor_only"
         ),
-        "seven_day_baseline_coverage_claim": f"Any consecutive seven local dates cover all {len(scheduled_sites(day))} site IDs in the deterministic six-position rotation; this is scheduled coverage, not successful collection.",
+        "seven_day_baseline_coverage_claim": f"Seven consecutive local dates under the same schedule cover all {len(scheduled_sites(day))} site IDs in the deterministic six-position rotation; this is scheduled coverage, not successful collection.",
         "executes_collection": False,
         "writes_hub_or_servers": False,
         "writes_case_ledger": False,
@@ -1153,7 +1155,11 @@ def _failure_case_updates(
     return sorted(
         updates,
         key=lambda c: (
-            SITES.index(c["site_id"]) if c.get("site_id") in SITES else len(SITES),
+            (
+                KNOWN_SITES.index(c["site_id"])
+                if c.get("site_id") in KNOWN_SITES
+                else len(KNOWN_SITES)
+            ),
             c.get("stage", ""),
             c["case_id"],
         ),
@@ -1180,7 +1186,7 @@ def _research_queue(
 
     def priority(case: dict[str, Any]) -> tuple[str, int, str, str]:
         researched = case["last_researched_date"] or "0000-00-00"
-        return researched, SITES.index(case["site_id"]), case["stage"], case["case_id"]
+        return researched, KNOWN_SITES.index(case["site_id"]), case["stage"], case["case_id"]
 
     return sorted(pending, key=priority)
 
@@ -1286,7 +1292,7 @@ def _window_day(day: date, receipts: dict[tuple[str, str], dict[str, Any]]) -> d
     status = make_status(day, receipts)
     rows = status["rows"]
     actual = _date_receipts(receipts, day)
-    attempted = [site for site in SITES if site in actual]
+    attempted = [site for site in KNOWN_SITES if site in actual]
     collection_attempted = [site for site in attempted if "monitor" not in actual[site]["stages"]]
     monitor_attempted = [site for site in attempted if _monitor_receipt(actual[site]) is not None]
     planned = status["plan"]["baseline_sites"] + status["plan"]["extra_retry_sites"]
@@ -1588,7 +1594,7 @@ def _normalize_runtime_output(raw: Any, day: date, source: Path) -> dict[str, An
         if (
             not isinstance(row, dict)
             or not isinstance(row.get("site_id"), str)
-            or row["site_id"] not in SITES
+            or row["site_id"] not in KNOWN_SITES
         ):
             raise FlowError(f"{source}: runtime output contains an invalid site row")
         site = row["site_id"]
@@ -2510,7 +2516,7 @@ def _daily_material_intake(
             site: _pending_catalog_targets(
                 row for row in ledger["material_events"] if row["site_id"] == site
             )
-            for site in SITES
+            for site in KNOWN_SITES
         }
     else:
         pending_by_site = {
@@ -2563,7 +2569,9 @@ def make_report(
     status = make_status(day, receipts)
     actual = _date_receipts(receipts, day)
     collection = [
-        actual[site] for site in SITES if site in actual and "monitor" not in actual[site]["stages"]
+        actual[site]
+        for site in KNOWN_SITES
+        if site in actual and "monitor" not in actual[site]["stages"]
     ]
     runtime_runs = (runtime_output or {}).get("runs", [])
     runtime_attempt_sites = [row["site_id"] for row in runtime_runs if not row["preview"]]
@@ -2627,13 +2635,15 @@ def make_report(
             "planned_baseline_sites": status["plan"]["baseline_sites"],
             "planned_extra_retry_sites": status["plan"]["extra_retry_sites"],
             "planned_sites": status["plan"]["baseline_sites"] + status["plan"]["extra_retry_sites"],
-            "actual_receipt_sites": [site for site in SITES if site in actual],
+            "actual_receipt_sites": [site for site in KNOWN_SITES if site in actual],
             "actual_collection_receipt_sites": [
-                site for site in SITES if site in actual and "monitor" not in actual[site]["stages"]
+                site
+                for site in KNOWN_SITES
+                if site in actual and "monitor" not in actual[site]["stages"]
             ],
             "actual_monitor_receipt_sites": [
                 site
-                for site in SITES
+                for site in KNOWN_SITES
                 if site in actual and _monitor_receipt(actual[site]) is not None
             ],
             "runtime_attempt_sites": runtime_attempt_sites if runtime_output is not None else None,
@@ -2686,7 +2696,7 @@ def make_report(
             ],
             "actual_receipt_sites": [
                 site
-                for site in SITES
+                for site in KNOWN_SITES
                 if site in actual and _monitor_receipt(actual[site]) is not None
             ],
             "planned_is_not_success": True,
@@ -3431,7 +3441,8 @@ def _executive_summary(report: dict[str, Any], language: str = "zh") -> list[str
             )
     if planned_not_run:
         names = _text(language, "、", ", ").join(
-            _site_label(site, language) for site in sorted(planned_not_run, key=SITES.index)[:3]
+            _site_label(site, language)
+            for site in sorted(planned_not_run, key=KNOWN_SITES.index)[:3]
         )
         suffix = (
             _text(language, f"等{len(planned_not_run)}站", f" and {len(planned_not_run) - 3} more")
@@ -4537,7 +4548,7 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
     monitor_sites.update(monitor_rows)
     if monitor_sites:
         monitor_results = []
-        for site in sorted(monitor_sites, key=SITES.index):
+        for site in sorted(monitor_sites, key=KNOWN_SITES.index):
             saved_receipt = receipt_by_site.get(site)
             receipt = _monitor_receipt(saved_receipt) if saved_receipt else None
             run_row = monitor_rows.get(site)
