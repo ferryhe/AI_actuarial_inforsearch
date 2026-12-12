@@ -5,9 +5,14 @@ HTML scope pagination follows only that catalog's published same-scope page link
 """
 
 from ai_actuarial.collection_catalog import Scope
+from ai_actuarial.source_portals import SIA_FAC_URLS
 
 BODY = "//body"
 PDF = r"\.pdf$"
+# Older programmes are HTML. Do not treat ZIP/RAR code bundles as documents.
+SIA_FAC_ENTRIES = (
+    r"^/(?:corsi|materiale)/.+\.(?:pdf|pptx?|xlsx?|docx?)$" r"|^/corsi/corso_\d{2}-\d{2}_FAC\.htm$"
+)
 SOA_REPORTS = r"^/resources/research-reports/[^/]"
 SOA_PDF = r"^/globalassets/assets/files/(?:resources|research)/.*\.pdf$"
 SOA_BULLETIN = Scope(
@@ -20,6 +25,10 @@ CIA_PUBLICATIONS = Scope(
     r"^/publications/\d",
     format="wordpress",
     shared=True,
+)
+IABA_PUBLIC_PDFS = (
+    r"^https://(?:www\.)?blackactuaries\.org/wp-content/uploads/\d{4}/\d{2}/"
+    r"(?:voices-of-iaba|(?:iaba[-_])?(?:\d{4}[-_])?annual[-_]meeting)[^/?#]*\.pdf$"
 )
 IABA_FILES = (
     r"^https://(?:www\.)?blackactuaries\.org/resource/resmgr/(?:docs/|iaba_presentations_)"
@@ -46,6 +55,19 @@ SITE_SKILLS: dict[str, tuple[str, tuple[Scope, ...]]] = {
                 r"^/events/[^/]*annual-meeting/?$",
                 "//*[@id='content']",
                 attachments=IABA_FILES,
+            ),
+            Scope(
+                "https://www.blackactuaries.org/voices-of-iaba/",
+                r"^/voices-of-iaba/(?!page/)[a-z0-9-]+/?$",
+                "//*[@id='content']",
+                attachments=IABA_PUBLIC_PDFS,
+            ),
+            Scope(
+                "https://www.blackactuaries.org/events-calendar/",
+                r"^/events/[^/]*(?:annual-meeting|webinar|workshop|seminar|conference|"
+                r"professional-development|coffee-conversations)[^/]*/?$",
+                "//*[@id='content']",
+                attachments=IABA_PUBLIC_PDFS,
             ),
             Scope(
                 "https://cdn.ymaws.com/www.blackactuaries.org/resource/resmgr/iaba_presentations_2022/applications_of_data_science.pdf",
@@ -239,16 +261,7 @@ SITE_SKILLS: dict[str, tuple[str, tuple[Scope, ...]]] = {
             Scope("https://ordineattuari.it/pubblicazioni/", r"^/pubblicazioni/\d{4}/", BODY),
         ),
     ),
-    "istituto-italiano-degli-attuari": (
-        "it",
-        (
-            Scope(
-                "https://www.italian-actuaries.org/",
-                r"\.(?:pdf|docx?)$|^/(?:pubblicazioni|giornale|rivista)/[^/]",
-                BODY,
-            ),
-        ),
-    ),
+    "sia-italy": ("it", tuple(Scope(url, SIA_FAC_ENTRIES, BODY) for url in SIA_FAC_URLS)),
     "spain": (
         "es",
         (
