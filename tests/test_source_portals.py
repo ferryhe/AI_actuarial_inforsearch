@@ -40,7 +40,8 @@ def _database_schema(tmp_path: Path, name: str) -> tuple[str, str]:
 
 def test_catalog_urls_are_exact_runtime_site_seeds_and_aliases() -> None:
     assert SOURCE_PORTAL_URLS
-    assert len(SOURCE_PORTALS) == 30
+    assert len(SOURCE_PORTALS) == 29
+    assert "istituto-historical-site" not in SOURCE_PORTALS_BY_KEY
     represented = {site_id for portal in SOURCE_PORTALS for site_id in portal.site_ids}
     assert set(runtime.SITES) - represented == set()
     for portal in SOURCE_PORTALS:
@@ -85,7 +86,7 @@ def test_soa_ai_card_entries_and_fixed_collection_sources() -> None:
         "https://www.soa.org/research/topics/artificial-intelligence-topic-landing/"
         in SOURCE_PORTAL_URLS
     )
-    assert len(runtime.SITES) == 32
+    assert len(runtime.SITES) == 31
 
 
 def test_ai_resources_capture_uses_live_section_shape_and_partial_safety() -> None:
@@ -2636,13 +2637,13 @@ def test_catalog_source_runs_read_back_on_both_sites_with_replay(tmp_path, monke
     options = [
         ("iaba", "iaba-official-site"),
         ("eaa", "eaa-official-site"),
-        ("istituto-italiano-degli-attuari", "istituto-historical-site"),
+        ("italy", "italy-publications"),
     ]
     runs = []
     for index, (site, key) in enumerate(options):
         url = SOURCE_PORTALS_BY_KEY[key].url
         stamp = "2026-12-01T11:00:00+00:00"
-        blocked = site == "istituto-italiano-degli-attuari"
+        blocked = site == "italy"
         scope = {"status": "pending" if blocked else "complete", "url": url, "scope_id": str(index)}
         if blocked:
             scope.update(
@@ -2715,7 +2716,7 @@ def test_catalog_source_runs_read_back_on_both_sites_with_replay(tmp_path, monke
             [projected] = cards[portal]["catalog_runs"]
             assert projected["site_id"] == source
             assert projected["targets"] == {"china": [], "overseas": []}
-            if source == "istituto-italiano-degli-attuari":
+            if source == "italy":
                 assert projected["reason"] == "placeholder" and projected["stops"]
                 assert not projected["discoveries"]
             else:
@@ -2781,3 +2782,96 @@ def test_catalog_source_runs_read_back_on_both_sites_with_replay(tmp_path, monke
         )
         == 1
     )
+
+
+@pytest.mark.parametrize("include_active", [False, True])
+def test_retired_cards_stay_hidden_with_persisted_rows_and_empty_fallback(
+    monkeypatch, include_active
+):
+    from unittest.mock import MagicMock
+
+    from ai_actuarial.api.services import read
+
+    old = "istituto-historical-site"
+    storage = MagicMock()
+    cards = [(old, "https://retired.example/", *["old"] * 6, 1)]
+    if include_active:
+        cards.append(("custom", "https://example.org/", *["active"] * 6, 2))
+    storage._conn.execute.return_value.fetchall.side_effect = [
+        cards,
+        [(old, "2026-12-01", "旧", "Old", None)],
+        [(old,)],
+    ]
+    monkeypatch.setattr(read, "Storage", lambda _: storage)
+    public = read.list_source_portals(db_path="unused", include_collection_activity=False)
+    keys = {card["portal_key"] for card in public["portals"]}
+    assert keys == ({"custom"} if include_active else set(SOURCE_PORTALS_BY_KEY))
+    assert old not in keys
+    assert read.source_portal_daily_intake(db_path="unused", day=dt.date(2026, 12, 1)) == {
+        "intake": {}
+    }
+    storage.query_files_with_catalog.assert_not_called()
+
+
+def test_retired_pending_work_is_archived_once_without_blocking_active_batches(
+    tmp_path, monkeypatch
+):
+    old, live, day = "istituto-historical-site", "iaba-official-site", "2026-12-12"
+    path = tmp_path / "runtime-state.json"
+    state = runtime._load_state(path)
+    update = {
+        "portal_key": live,
+        "capture_id": 687,
+        "captured_at": day + "T12:30:00+00:00",
+        "capture_kind": "daily_projection",
+        "acquired_on": day,
+        "description_zh": "已核查",
+        "description_en": "Checked",
+    }
+    state["pending_source_portal_publications"] = {live + "|" + day: update}
+    state["pending_source_portal_catalog_runs"] = {live + "|run": {"portal_key": live}}
+    retired = {
+        "pending_source_portal_publications": (old + "|" + day, dict(update, portal_key=old)),
+        "pending_source_portal_catalog_runs": (old + "|run", {"portal_key": old, "run_id": "run"}),
+        "source_portal_daily_runs": ("daily", {"site_id": "istituto-italiano-degli-attuari"}),
+    }
+    for name, (identity, payload) in retired.items():
+        state.setdefault(name, {})[identity] = payload
+    capture = {"portal_key": old, "artifact_path": "retained.html"}
+    state["pending_source_portal_captures"] = [capture]
+    state["pending_source_portal_projection_versions"] = [42]
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", path)
+    monkeypatch.setattr(
+        runtime, "content_hub_source_portal_dates_for_versions", lambda *a, **kw: [(old, day)]
+    )
+
+    def latest(*, portal_key, **kwargs):
+        assert portal_key == live
+        return update
+
+    calls = []
+
+    def stream(_config, target, updates, *, catalog_runs=None):
+        rows = updates or catalog_runs or []
+        assert all(r["portal_key"] == live for r in rows)
+        calls.append((target, len(updates), len(catalog_runs or [])))
+        return {"catalog_runs_synced": len(catalog_runs or [])}
+
+    monkeypatch.setattr(runtime, "content_hub_latest_source_portal_update", latest)
+    monkeypatch.setattr(runtime, "_stream_source_portals", stream)
+    config = {"targets": {k: {"host": k} for k in ("china", "overseas")}}
+    for _ in range(2):
+        result = runtime._sync_source_portals(state, config, None)
+        assert result["status"] == "succeeded", result
+        state = runtime._load_state(path)
+        assert all(not state[name] for name in retired)
+        assert not state["pending_source_portal_captures"]
+        assert not state["pending_source_portal_projection_versions"]
+        archive = state["retired_source_portal_work"]
+        assert len(archive) == 4
+        for name, (identity, payload) in retired.items():
+            assert {"queue": name, "identity": identity, "payload": payload} in archive
+        assert {"queue": "pending_source_portal_captures", "payload": capture} in archive
+    assert calls == [
+        (target, n, m) for target in ("china", "overseas") for n, m in [(1, 0), (0, 1)]
+    ]

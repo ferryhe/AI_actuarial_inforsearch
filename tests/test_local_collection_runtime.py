@@ -18,8 +18,9 @@ import ai_actuarial.content_hub as content_hub
 import ai_actuarial.local_collection_runtime as runtime
 
 
-def test_registry_and_audited_source_filters_cover_all_32_sites() -> None:
-    assert len(runtime.SITES) == 32
+def test_registry_and_audited_source_filters_cover_all_active_sites() -> None:
+    assert len(runtime.SITES) == 31
+    assert "istituto-italiano-degli-attuari" not in runtime.SITES
     assert tuple(runtime.SITES) == tuple(runtime.SITE_SKILLS)
     assert all(site.action == "collect" for site in runtime.SITES.values())
     flow = runtime._load_flow_module()
@@ -28,7 +29,7 @@ def test_registry_and_audited_source_filters_cover_all_32_sites() -> None:
     assert {
         item["site_id"]
         for offset in range(6)
-        for item in flow.make_plan(date(2026, 12, 2 + offset))["items"]
+        for item in flow.make_plan(date(2026, 12, 13 + offset))["items"]
         if item["action"] == "collect"
     } == set(runtime.SITES)
     assert runtime.SITES["iaa"].seeds[0] == "https://actuaries.org/publications/papers/"

@@ -1,4 +1,4 @@
-"""Restartable local collection and publication runtime for the 32 site plan."""
+"""Restartable local collection and publication runtime for the active site plan."""
 
 from __future__ import annotations
 
@@ -98,6 +98,8 @@ from ai_actuarial.source_portal_daily import (
     public_scope_stop,
 )
 from ai_actuarial.source_portals import (
+    RETIRED_PORTAL_KEYS,
+    RETIRED_SITE_IDS,
     SOA_AI_ENTRY_LINKS,
     SOURCE_PORTALS,
     SOURCE_PORTALS_BY_KEY,
@@ -375,13 +377,6 @@ SITES: dict[str, Site] = {
         ),
         ("ordineattuari.it",),
         0.6,
-    ),
-    "istituto-italiano-degli-attuari": Site(
-        "istituto-italiano-degli-attuari",
-        "collect",
-        ("https://www.italian-actuaries.org/",),
-        ("italian-actuaries.org",),
-        0.5,
     ),
     "spain": Site(
         "spain",
@@ -6079,6 +6074,35 @@ def _persist_daily_source_portals(
     return digests, errors
 
 
+def _archive_retired_portal_work(state: dict[str, Any]) -> None:
+    """Preserve unsent evidence without including it in active card batches."""
+    archived = []
+    for name in (
+        "pending_source_portal_publications",
+        "pending_source_portal_catalog_runs",
+        "source_portal_daily_runs",
+    ):
+        queue = state.get(name, {})
+        for identity, payload in list(queue.items()):
+            if not isinstance(payload, dict):
+                continue
+            if (
+                payload.get("portal_key") in RETIRED_PORTAL_KEYS
+                or payload.get("site_id") in RETIRED_SITE_IDS
+            ):
+                archived.append({"queue": name, "identity": identity, "payload": payload})
+                del queue[identity]
+    captures = state.get("pending_source_portal_captures", [])
+    for item in list(captures):
+        if isinstance(item, dict) and item.get("portal_key") in RETIRED_PORTAL_KEYS:
+            archived.append({"queue": "pending_source_portal_captures", "payload": item})
+            captures.remove(item)
+    if archived:
+        state.setdefault("retired_source_portal_work", []).extend(archived)
+        if _ACTIVE_STATE_PATH is not None:
+            _atomic_json(_state_path_for_data(state), state)
+
+
 def _sync_source_portals(
     state: dict[str, Any],
     config: dict[str, Any],
@@ -6087,6 +6111,8 @@ def _sync_source_portals(
     projection_versions: list[int] | None = None,
     only_key: str | None = None,
 ) -> dict[str, Any]:
+    if only_key is None:
+        _archive_retired_portal_work(state)
     pending_captures = state.setdefault("pending_source_portal_captures", [])
     pending_updates = state.setdefault("pending_source_portal_publications", {})
     pending_rounds = state.get("pending_source_portal_catalog_runs", {}) if only_key is None else {}
@@ -6195,6 +6221,10 @@ def _sync_source_portals(
             page_exhausted = len(dates) < requested
             for portal_key, acquired_on in dates:
                 remaining_dates -= 1
+                if portal_key in RETIRED_PORTAL_KEYS:
+                    # The historical Hub record stays intact. Advance past this date.
+                    page_last = (portal_key, acquired_on)
+                    continue
                 identity = f"{portal_key}|{acquired_on}"
                 try:
                     record = content_hub_project_source_portal_daily(
@@ -10616,14 +10646,14 @@ def preflight(config: dict[str, Any], *, remote: bool = False) -> dict[str, Any]
         config.get("codex_executable") or shutil.which("codex.exe") or shutil.which("codex")
     )
     flow = _load_flow_module()
-    report["checks"]["all_32_registry_actions_match_offline_contract"] = tuple(
+    report["checks"]["all_active_registry_actions_match_offline_contract"] = tuple(
         SITES
-    ) == flow.SITES == tuple(SITE_SKILLS) and all(
+    ) == flow.ACTIVE_SITES == tuple(SITE_SKILLS) and all(
         site.action
         == flow._action(site_id, max(dt.datetime.now(TIME_ZONE).date(), flow.CATALOG_START))
         for site_id, site in SITES.items()
     )
-    report["checks"]["all_32_site_skills_have_source_cards"] = set(SITE_SKILLS) == {
+    report["checks"]["all_active_site_skills_have_source_cards"] = set(SITE_SKILLS) == {
         site_id for portal in SOURCE_PORTALS for site_id in portal.site_ids
     }
     report["site_skills"] = {
@@ -10682,7 +10712,9 @@ def _daily_run(
         results = []
         run_count = 0
         shared_catalog = {}
-        planned = [item for item in plan["items"] if item["action"] != "hold"][:MAX_DAILY_SITE_RUNS]
+        planned = [
+            item for item in plan["items"] if item["action"] != "hold" and item["site_id"] in SITES
+        ][:MAX_DAILY_SITE_RUNS]
         if not preview and date_value >= _load_flow_module().CATALOG_START:
             active = {item["site_id"]: index for index, item in enumerate(planned)}
             owner = active.get(SOA_BULLETIN_OWNER)
@@ -11240,7 +11272,7 @@ def main(argv: list[str] | None = None) -> int:
                 if key.endswith(
                     ("_writable", "_found", "_current", "_capacity_clear", "_profiles_valid")
                 )
-                or key.startswith("all_32")
+                or key.startswith("all_active_")
             ]
             return 0 if required and all(output["checks"][key] for key in required) else 2
         if args.command == "article-interpretations":

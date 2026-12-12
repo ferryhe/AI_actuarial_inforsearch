@@ -171,10 +171,24 @@ def test_catalog_resume_keeps_complete_baseline_and_preserves_partial_original(
     assert offline["scopes"][0]["status"] == "verified"
 
 
-def test_istituto_placeholder_and_restored_directory_leave_distinct_receipts(tmp_path, monkeypatch):
+@pytest.fixture
+def archive_directory(monkeypatch):
     from ai_actuarial import local_collection_runtime as runtime
 
-    site = runtime.SITES["istituto-italiano-degli-attuari"]
+    site = runtime.SITES["italy"]
+    scope = catalog.Scope(
+        "https://ordineattuari.it/", r"\.(?:pdf|docx?)$|^/pubblicazioni/[^/]", "//body"
+    )
+    monkeypatch.setitem(runtime.SITE_SKILLS, site.site_id, ("it", (scope,)))
+    return site
+
+
+def test_placeholder_and_restored_directory_leave_distinct_receipts(
+    tmp_path, monkeypatch, archive_directory
+):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = archive_directory
     url = runtime.SITE_SKILLS[site.site_id][1][0].url
     contents = iter(
         [
@@ -637,13 +651,15 @@ def test_durable_catalog_outbox_delivers_interrupted_diff_once(tmp_path, monkeyp
     assert not replay["changes"]
 
 
-def test_run_site_preview_keeps_official_catalog_and_capture_work(tmp_path, monkeypatch, capsys):
+def test_run_site_preview_keeps_official_catalog_and_capture_work(
+    tmp_path, monkeypatch, capsys, archive_directory
+):
     import json
 
     from ai_actuarial import local_collection_runtime as runtime
     from tests.test_source_portal_daily import _processed
 
-    site = "istituto-italiano-degli-attuari"
+    site = archive_directory.site_id
     scope = runtime.SITE_SKILLS[site][1][0]
     new_url = scope.url + "giornale-1.pdf"
     saved_url = scope.url + "saved-pending.pdf"
@@ -3137,7 +3153,11 @@ def test_daily_planned_collection_stays_unrecorded_with_only_observation(
                 )
                 if scope.format == "file"
                 else (
-                    b'<main id="content"><a href="/events/2026-annual-meeting/">Annual Meeting</a></main>',
+                    (
+                        b'<main id="content"><a href="/voices-of-iaba/when-numbers-meet-impact-2/">Read More</a></main>'
+                        if scope.url.endswith("/voices-of-iaba/")
+                        else b'<main id="content"><a href="/events/2027-annual-meeting/">Annual Meeting</a></main>'
+                    ),
                     {"content-type": "text/html"},
                 )
             )
@@ -3183,7 +3203,8 @@ def test_daily_planned_collection_stays_unrecorded_with_only_observation(
             == 0
         )
         receipt = json.loads(capsys.readouterr().out)
-        assert len(requested) == len(set(requested)) == len(responses) == 3
+        assert len(requested) == len(scopes)
+        assert set(requested) == set(responses)
         [run] = receipt["catalog_runs"]
         assert run["status"] == "complete" and run["observation_only"]
         assert "material_events" not in run
@@ -5657,3 +5678,61 @@ def test_old_captured_body_still_has_independent_version_verification_to_resume(
     )
     assert summary["changed_remaining"] == summary["retry_remaining"] == 1
     assert summary["collection_stops"][0]["error"] == "HTTP Error 404"
+
+
+def test_iaba_discovery_is_limited_to_public_articles_meetings_and_professional_events():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.SITES["iaba"]
+    base = "https://www.blackactuaries.org"
+    issue = "/wp-content/uploads/2026/10/Voices-of-IABA-Vol-2.pdf"
+    article = "/voices-of-iaba/when-numbers-meet-impact-2/"
+    annual = "/events/2027-annual-meeting/"
+    webinar = "/events/actuarial-ai-webinar/"
+    paths = [
+        issue,
+        article,
+        annual,
+        webinar,
+        "/events/boot-camp/",
+        "/events/scholarship-application/",
+        "/voices-of-iaba/page/2/",
+        "/wp-content/uploads/2026/10/sponsor-list.pdf",
+        "https://other.example/voices-of-iaba/foreign/",
+        "https://other.example" + issue,
+    ]
+    raw = body(*[(path, "Read More") for path in paths]).replace(b"<main>", b'<main id="content">')
+    scopes = {s.url: s for s in runtime.SITE_SKILLS["iaba"][1]}
+    for path, wanted in [
+        ("/voices-of-iaba/", {issue, article}),
+        ("/annual-meeting/", {annual}),
+        ("/events-calendar/", {annual, webinar, issue}),
+    ]:
+        scope = scopes[base + path]
+        rows, _ = runtime._catalog_parse_observation(site, scope, {"url": scope.url}, raw)
+        assert {row["url"] for row in rows} == {base + p for p in wanted}
+        assert all(row["parent_url"] == scope.url for row in rows)
+        assert [row["url"] for row in rows if row["kind"] == "file"] == (
+            [base + issue] if issue in wanted else []
+        )
+
+
+def test_retirement_preserves_historical_plans_and_continuous_active_rotation(monkeypatch):
+    from ai_actuarial import local_collection_runtime as runtime
+
+    flow = runtime._load_flow_module()
+    old = "istituto-italiano-degli-attuari"
+    assert old in flow.make_plan(dt.date(2026, 12, 9))["baseline_sites"]
+    assert tuple(runtime.SITES) == flow.ACTIVE_SITES
+    day = dt.date(2026, 12, 13)
+    assert "eaa" in flow.baseline_sites(day)
+    assert flow.baseline_sites(day - dt.timedelta(days=1)) == list(flow.SITES[:6])
+    monkeypatch.setattr(flow, "_active_failure_cases", lambda *_: {"old": {"site_id": old}})
+    receipts = {("2026-12-09", old): {"date_local": "2026-12-09"}}
+    for i in range(38):
+        plan = flow.make_plan(day + dt.timedelta(days=i), receipts)
+        assert len(set(plan["baseline_sites"])) == 6
+        assert old not in [item["site_id"] for item in plan["items"]]
+    for i in range(-6, 32):
+        week = {s for j in range(7) for s in flow.baseline_sites(day + dt.timedelta(days=i + j))}
+        assert set(runtime.SITES) <= week

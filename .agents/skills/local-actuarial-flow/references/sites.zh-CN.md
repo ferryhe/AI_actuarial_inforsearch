@@ -1,8 +1,8 @@
-# 32 个监控项的脚本审计与轮换建议
+# 31 个在采监控项与历史审计
 
-口径：这里的 **32** 是配置中的监控项/site ID，不是 32 个唯一域名或 32 个机构。入口 hostname 去重为 **29**；SOA 和 CIA 各有专题条目，CAS 还跨期刊 hostname。每项从原仓库忽略的证据快照 `reports/local-automation-20261025/audit-source/workspace/sites/<site_id>/` 静态审读 `collect.py`、`playbook.md`、`filters.json`、`status.json`；采集器只能证明被读的代码行为，不代表本机完整运行成功。这些快照不属于新 clone 中可直接执行的源码。旧 `status.json` 是历史记录，不是本次轮次回执。源清单映射和原型目录文件都已按 32 项对齐，全部 filter regex 可编译。
+口径：下表保留历史序号，**32** 是原始审计的监控项/site ID，不是 32 个唯一域名或 32 个机构。入口 hostname 去重为 **29**；SOA 和 CIA 各有专题条目，CAS 还跨期刊 hostname。每项从原仓库忽略的证据快照 `reports/local-automation-20261025/audit-source/workspace/sites/<site_id>/` 静态审读 `collect.py`、`playbook.md`、`filters.json`、`status.json`；采集器只能证明被读的代码行为，不代表本机完整运行成功。这些快照不属于新 clone 中可直接执行的源码。旧 `status.json` 是历史记录，不是本次轮次回执。源清单映射和原型目录文件都已按 32 项对齐，全部 filter regex 可编译。
 
-历史入口探测只对每个监控项发出一个 GET。30 项返回了网页响应。IFoA 的 `www.actuaries.org.uk` 返回 HTTP 503，规范无 `www` 的 `https://actuaries.org.uk/` 返回响应。Istituto 当时的演示页被记录为 hold，现行独立轮转遇到同一演示页时保留待核停点。入口响应仅作为可达性证据，附件、分页、正文及 Hub 入库由各自回执验收。
+历史入口探测只对每个监控项发出一个 GET。30 项返回了网页响应。IFoA 的 `www.actuaries.org.uk` 返回 HTTP 503，规范无 `www` 的 `https://actuaries.org.uk/` 返回响应。Istituto 当时的演示页被记录为 hold，自 2026-12-13 起退出轮换。入口响应仅作为可达性证据，附件、分页、正文及 Hub 入库由各自回执验收。
 
 表格按固定的站点序列列出监控项。每日取连续六项，最多加两个已知失败重试。当前栏目入口、语言、条目与附件规则以 [运行时站点技能](../../../../ai_actuarial/collection_site_skills.py) 为准。下表的采集器勘察保留历史背景。旧 IABA/EAA `monitor_only` 和 Istituto `hold` 记录按原含义读取。
 
@@ -11,7 +11,7 @@
 | 轮换序号 | site ID / 监控项 | 计划动作 | 对既有脚本与 playbook 的处理建议 |
 |---|---|---|---|
 | 01 | `iaa` / International Actuarial Association | collect | `collect.py` 目前把外部搜索/URL 转成候选；不可永久限制为 search-only，先用本机 Crawler 完整验证 sitemap 和真实枚举。 |
-| 02 | `iaba` / International Association of Black Actuaries | collect | 核对协会官网和可证归属的年会材料。保留外部文件服务的原网址、年会父页及失败回执。 |
+| 02 | `iaba` / International Association of Black Actuaries | collect | 从协会季刊目录发现单篇文章和整期 PDF，从年会页和活动日历发现会议、研讨会及专业活动。保留外部文件服务的原网址、年会父页及失败回执。 |
 | 03 | `soa` / Society of Actuaries | collect | 低频扫主题链；与两个 SOA focused 监控项按规范 URL 去重，避免同一页面重复入库。 |
 | 04 | `soa-ai-topic-landing` / SOA AI Resources | collect | 采集 AI Resources 页面并入 SOA 父项周期；同一 URL 去重。 |
 | 05 | `soa-ai-bulletin-focused` / SOA AI Research Reports and Bulletin | collect | 固定采集 AI Research Reports 目录与 Bulletin；并入 SOA 父站周期，按 URL 去重并保留目录年月。 |
@@ -27,7 +27,7 @@
 | 15 | `dav` / German Association of Actuaries | collect | 用 sitemap `lastmod` 驱动 `--since`；AI 路径正则只是召回预筛，最终按摘要/正文分类。 |
 | 16 | `swiss-association-of-actuaries` / Swiss Association of Actuaries | collect | 保持来源过滤和 0.6 秒请求间隔；默认 HTTP cap 30，单站 CLI 可明确使用 `--request-limit 60`。本轮下载当轮处理，历史积压最多复用或重试 24 篇，并独立富信息处理最多 8 篇；预算暂停保留 frontier。 |
 | 17 | `italy` / Ordine Nazionale degli Attuari | collect | 接通或移除当前未生效的 `--depth`；补 `/documenti/sezioni-statiche` 种子，低频轮询。 |
-| 18 | `istituto-italiano-degli-attuari` / Istituto Italiano degli Attuari | collect | 独立观察历史入口。演示页和入口错误保留停点与原件，资料基线待建立。 |
+| 18 | `istituto-italiano-degli-attuari` / Istituto Italiano degli Attuari | retired | 仅保留历史记录。不再访问存档演示站。意大利协会仍单独采集。 |
 | 19 | `spain` / Instituto de Actuarios Españoles | collect | 修 canonical host；`/document-category/` 于 2026-10-28 再次返回 404，应只清理这个已核实的旧入口，继续复用当前 REST/sitemap 枚举并保存时间和分页游标。 |
 | 20 | `australia` / Actuaries Institute | collect | 保留 `practiceAreas` / `tags` 作为候选召回字段；当前 `AI_RE` 未用于 candidates，最终 AI 标记需下游正文分类，再按 URL/SHA 去重。 |
 | 21 | `iai` / Institute of Actuaries of India | collect | 核心 hub 每轮轻量检查；杂志按年份轮换，记录 URL/version，下载、抽取后由内容分类决定 AI 发布。2026-11-01 三条旧 GN/APS PDF 返回 404；两份名为员工政策的 PDF 可下载但无可用正文，先核对来源栏目和正文再决定是否排除，当前保留提取缺口。2026 年 1 月杂志约 43 MB，超过当前 40 MiB 单件限制，另行评估杂志处理，不因单件提额。 |

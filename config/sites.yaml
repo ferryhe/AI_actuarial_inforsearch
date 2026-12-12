@@ -419,17 +419,6 @@ sites:
   exclude_keywords:
   - news letter
   - newsletter
-- name: Istituto Italiano degli Attuari
-  url: http://www.italian-actuaries.org/
-  keywords:
-  - intelligenza artificiale
-  - apprendimento automatico
-  - apprendimento profondo
-  - intelligenza artificiale generativa
-  - modello linguistico di grandi dimensioni
-  exclude_keywords:
-  - news letter
-  - newsletter
 - name: Instituto de Actuarios Españoles (Spain)
   url: https://www.actuarios.org/
   keywords:
