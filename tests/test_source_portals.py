@@ -2811,3 +2811,67 @@ def test_retired_cards_stay_hidden_with_persisted_rows_and_empty_fallback(
         "intake": {}
     }
     storage.query_files_with_catalog.assert_not_called()
+
+
+def test_retired_pending_work_is_archived_once_without_blocking_active_batches(
+    tmp_path, monkeypatch
+):
+    old, live, day = "istituto-historical-site", "iaba-official-site", "2026-12-12"
+    path = tmp_path / "runtime-state.json"
+    state = runtime._load_state(path)
+    update = {
+        "portal_key": live,
+        "capture_id": 687,
+        "captured_at": day + "T12:30:00+00:00",
+        "capture_kind": "daily_projection",
+        "acquired_on": day,
+        "description_zh": "已核查",
+        "description_en": "Checked",
+    }
+    state["pending_source_portal_publications"] = {live + "|" + day: update}
+    state["pending_source_portal_catalog_runs"] = {live + "|run": {"portal_key": live}}
+    retired = {
+        "pending_source_portal_publications": (old + "|" + day, dict(update, portal_key=old)),
+        "pending_source_portal_catalog_runs": (old + "|run", {"portal_key": old, "run_id": "run"}),
+        "source_portal_daily_runs": ("daily", {"site_id": "istituto-italiano-degli-attuari"}),
+    }
+    for name, (identity, payload) in retired.items():
+        state.setdefault(name, {})[identity] = payload
+    capture = {"portal_key": old, "artifact_path": "retained.html"}
+    state["pending_source_portal_captures"] = [capture]
+    state["pending_source_portal_projection_versions"] = [42]
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", path)
+    monkeypatch.setattr(
+        runtime, "content_hub_source_portal_dates_for_versions", lambda *a, **kw: [(old, day)]
+    )
+
+    def latest(*, portal_key, **kwargs):
+        assert portal_key == live
+        return update
+
+    calls = []
+
+    def stream(_config, target, updates, *, catalog_runs=None):
+        rows = updates or catalog_runs or []
+        assert all(r["portal_key"] == live for r in rows)
+        calls.append((target, len(updates), len(catalog_runs or [])))
+        return {"catalog_runs_synced": len(catalog_runs or [])}
+
+    monkeypatch.setattr(runtime, "content_hub_latest_source_portal_update", latest)
+    monkeypatch.setattr(runtime, "_stream_source_portals", stream)
+    config = {"targets": {k: {"host": k} for k in ("china", "overseas")}}
+    for _ in range(2):
+        result = runtime._sync_source_portals(state, config, None)
+        assert result["status"] == "succeeded", result
+        state = runtime._load_state(path)
+        assert all(not state[name] for name in retired)
+        assert not state["pending_source_portal_captures"]
+        assert not state["pending_source_portal_projection_versions"]
+        archive = state["retired_source_portal_work"]
+        assert len(archive) == 4
+        for name, (identity, payload) in retired.items():
+            assert {"queue": name, "identity": identity, "payload": payload} in archive
+        assert {"queue": "pending_source_portal_captures", "payload": capture} in archive
+    assert calls == [
+        (target, n, m) for target in ("china", "overseas") for n, m in [(1, 0), (0, 1)]
+    ]

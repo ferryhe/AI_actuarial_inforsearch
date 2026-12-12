@@ -59,6 +59,7 @@ SOA_AI_OLD_TOPIC_URL = "https://www.soa.org/research/topics/artificial-intellige
 
 
 RETIRED_PORTAL_KEYS = frozenset({"istituto-historical-site"})
+RETIRED_SITE_IDS = frozenset({"istituto-italiano-degli-attuari"})
 SOURCE_PORTALS = (
     SourcePortal(
         "soa-research-topics",

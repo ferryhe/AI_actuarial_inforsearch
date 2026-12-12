@@ -98,6 +98,8 @@ from ai_actuarial.source_portal_daily import (
     public_scope_stop,
 )
 from ai_actuarial.source_portals import (
+    RETIRED_PORTAL_KEYS,
+    RETIRED_SITE_IDS,
     SOA_AI_ENTRY_LINKS,
     SOURCE_PORTALS,
     SOURCE_PORTALS_BY_KEY,
@@ -6072,6 +6074,35 @@ def _persist_daily_source_portals(
     return digests, errors
 
 
+def _archive_retired_portal_work(state: dict[str, Any]) -> None:
+    """Preserve unsent evidence without including it in active card batches."""
+    archived = []
+    for name in (
+        "pending_source_portal_publications",
+        "pending_source_portal_catalog_runs",
+        "source_portal_daily_runs",
+    ):
+        queue = state.get(name, {})
+        for identity, payload in list(queue.items()):
+            if not isinstance(payload, dict):
+                continue
+            if (
+                payload.get("portal_key") in RETIRED_PORTAL_KEYS
+                or payload.get("site_id") in RETIRED_SITE_IDS
+            ):
+                archived.append({"queue": name, "identity": identity, "payload": payload})
+                del queue[identity]
+    captures = state.get("pending_source_portal_captures", [])
+    for item in list(captures):
+        if isinstance(item, dict) and item.get("portal_key") in RETIRED_PORTAL_KEYS:
+            archived.append({"queue": "pending_source_portal_captures", "payload": item})
+            captures.remove(item)
+    if archived:
+        state.setdefault("retired_source_portal_work", []).extend(archived)
+        if _ACTIVE_STATE_PATH is not None:
+            _atomic_json(_state_path_for_data(state), state)
+
+
 def _sync_source_portals(
     state: dict[str, Any],
     config: dict[str, Any],
@@ -6080,6 +6111,8 @@ def _sync_source_portals(
     projection_versions: list[int] | None = None,
     only_key: str | None = None,
 ) -> dict[str, Any]:
+    if only_key is None:
+        _archive_retired_portal_work(state)
     pending_captures = state.setdefault("pending_source_portal_captures", [])
     pending_updates = state.setdefault("pending_source_portal_publications", {})
     pending_rounds = state.get("pending_source_portal_catalog_runs", {}) if only_key is None else {}
@@ -6188,6 +6221,10 @@ def _sync_source_portals(
             page_exhausted = len(dates) < requested
             for portal_key, acquired_on in dates:
                 remaining_dates -= 1
+                if portal_key in RETIRED_PORTAL_KEYS:
+                    # The historical Hub record stays intact. Advance past this date.
+                    page_last = (portal_key, acquired_on)
+                    continue
                 identity = f"{portal_key}|{acquired_on}"
                 try:
                     record = content_hub_project_source_portal_daily(
