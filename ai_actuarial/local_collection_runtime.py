@@ -8815,13 +8815,15 @@ def _catalog_frontier(inventory, capture_state, current_sources, date_text):
             previous = saved.get("discovery_metadata") or {}
             if previous.get("catalog_attachment_sources"):
                 metadata["catalog_attachment_sources"] = previous["catalog_attachment_sources"]
+                if saved.get("kind") == "document" or saved.get("expected_pdf"):
+                    item.update(kind="document", title=saved["title"])
+                if saved.get("expected_pdf"):
+                    item["expected_pdf"] = True
             if saved.get("report_pdf_hints"):
                 item["report_pdf_hints"] = saved["report_pdf_hints"]
             if previous.get("catalog_page_download"):
                 item.update(kind="document", title=saved["title"])
                 metadata.update(catalog_lane="changed", catalog_page_download=True)
-            if saved.get("expected_pdf") and previous.get("catalog_attachment_sources"):
-                item.update(kind="document", title=saved["title"], expected_pdf=True)
             if previous.get("catalog_primary_body"):
                 item.update(kind="document", title=saved["title"], expected_pdf=True)
                 metadata.update(catalog_lane="changed", catalog_primary_body=True)

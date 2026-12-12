@@ -1011,11 +1011,16 @@ def test_soa_official_download_cards_distinguish_cover_titles_and_exclude_relate
     ],
     ids=["download-attribute", "download-button"],
 )
-def test_new_page_captures_opaque_download_as_a_general_file(publisher, control):
-    origin, replies, sent, work, new_state, capture, _, article = publisher
+@pytest.mark.parametrize(
+    "date, lane",
+    [("November 30, 2026", "changed"), ("November 30, 2025", "history")],
+    ids=["new-page", "historical-page"],
+)
+def test_page_download_stays_a_general_file_after_catalog_rebuild(publisher, control, date, lane):
+    origin, replies, sent, work, new_state, capture, state_path, article = publisher
     intro, pdf = REPORTS + "page/", REPORTS + "asset?id=7"
     raw = (
-        article(intro, pdf)[2]
+        article(intro, pdf, date)[2]
         .replace(f'<link rel="canonical" href="{origin}{intro}">'.encode(), b"")
         .replace(
             f'<a href="{pdf}">Download the full report</a>'.encode(),
@@ -1033,23 +1038,44 @@ def test_new_page_captures_opaque_download_as_a_general_file(publisher, control)
     replies[intro] = [(200, "text/html", raw)]
     replies[pdf] = [
         (200, "text/html", b"<html>Login required</html>"),
-        (200, "application/octet-stream", pdf_with_date("November 30, 2026")),
+        (200, "application/octet-stream", pdf_with_date(date)),
     ]
-    state = new_state([work(intro, "changed", "page")])
+    state = new_state([work(intro, lane, "page")])
     result = capture(state)
     assert sent == ["/robots.txt", intro, pdf]
     assert len(result["errors"]) == 1
     assert [row["detected_kind"] for row in result["downloads"]] == ["html"]
+    state = runtime._load_state(state_path)
     frontier = state["sites"][SITE]["catalog_frontier"]
     [retry] = frontier["retry_queue"]
     assert retry["kind"] == "document" and not retry.get("expected_pdf")
-    frontier.update(queue=[retry], cursor=0, visited=[], retry_queue=[], completed_frontier=False)
+    inventory = {
+        "candidates": {
+            origin
+            + pdf: {
+                "state": "queued",
+                "lane": "history",
+                "generation": "next-day",
+                "sources": [{"parent_url": origin + "/catalog/", "kind": "page", "title": TITLE}],
+            }
+        }
+    }
+    pending = runtime._catalog_frontier(inventory, frontier, {}, "2026-12-03")
+    [job] = pending
+    assert job["kind"] == "document" and job["title"] == "Download" and job["attempts"] == 1
+    assert not job.get("expected_pdf")
+    assert runtime._catalog_work_lane(job) == lane
+    frontier.update(queue=pending, cursor=0, visited=[], retry_queue=[], completed_frontier=False)
     [document] = capture(state)["downloads"]
     assert sent.count(pdf) == 2
     assert document["detected_kind"] == "pdf"
     metadata = document["discovery_metadata"]
-    assert metadata["catalog_page_download"] and not metadata.get("catalog_primary_body")
-    assert document["catalog_version_sources"][0]["parent_url"] == origin + intro
+    assert bool(metadata.get("catalog_page_download")) == (lane == "changed")
+    assert not metadata.get("catalog_primary_body")
+    [source] = document["catalog_version_sources"]
+    assert source["parent_url"] == origin + intro
+    assert source["parent_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert not runtime._pending_capture_frontier(frontier)
 
 
 def test_new_page_downloads_survive_html_response_and_catalog_rebuild(publisher, monkeypatch):
