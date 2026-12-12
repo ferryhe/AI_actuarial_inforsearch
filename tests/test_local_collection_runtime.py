@@ -19,7 +19,7 @@ import ai_actuarial.local_collection_runtime as runtime
 
 
 def test_registry_and_audited_source_filters_cover_all_active_sites() -> None:
-    assert len(runtime.SITES) == 31
+    assert len(runtime.SITES) == 32
     assert "istituto-italiano-degli-attuari" not in runtime.SITES
     assert tuple(runtime.SITES) == tuple(runtime.SITE_SKILLS)
     assert all(site.action == "collect" for site in runtime.SITES.values())

@@ -100,6 +100,7 @@ from ai_actuarial.source_portal_daily import (
 from ai_actuarial.source_portals import (
     RETIRED_PORTAL_KEYS,
     RETIRED_SITE_IDS,
+    SIA_FAC_URLS,
     SOA_AI_ENTRY_LINKS,
     SOURCE_PORTALS,
     SOURCE_PORTALS_BY_KEY,
@@ -378,6 +379,7 @@ SITES: dict[str, Site] = {
         ("ordineattuari.it",),
         0.6,
     ),
+    "sia-italy": Site("sia-italy", "collect", SIA_FAC_URLS, ("sia-attuari.it",), 0.6),
     "spain": Site(
         "spain",
         "collect",
@@ -975,48 +977,62 @@ def _source_portal_observation(
     captured_at: dt.datetime,
 ) -> dict[str, Any]:
     site = SITES[portal.extraction_source_id]
-    parser = _PortalLinkParser(resource_sections=portal.portal_key == "soa-artificial-intelligence")
-    parser.feed(body.decode("utf-8", errors="replace"))
     entries: dict[str, str] = {}
     resource_entries: set[tuple[str, str]] = set()
     ai_resources = portal.portal_key == "soa-artificial-intelligence" and page_url == portal.url
-    for href, label in parser.links:
-        candidate = _canonical_http_link(page_url, href)
-        if (
-            not candidate
-            or candidate == page_url
-            or not label.strip()
-            or (
-                not ai_resources
-                and (
-                    not _allowed_host(candidate, site)
-                    or not _allowed_path(candidate, site)
-                    or not _site_candidate_allowed(site, candidate, label)
-                    or not (
-                        _looks_site_document(candidate, label, site)
-                        or _relevant_page(candidate, label, site)
+    capture_scope = portal.scope_key
+    if site.site_id == "sia-italy":
+        # FAC uses legacy table markup without <main>. Keep each directory's
+        # baseline separate even though both are shown on one public card.
+        scope = next((s for s in SITE_SKILLS[site.site_id][1] if s.url == page_url), None)
+        next_pages = []
+        if scope:
+            capture_scope = scope_key(scope)
+            rows, next_pages = parse_catalog_page(scope, page_url, body, {}, _canonical_url)
+            entries = {row["url"]: row["title"] or row["url"] for row in rows}
+        complete = bool(entries) and len(entries) <= 2000 and not next_pages
+    else:
+        parser = _PortalLinkParser(
+            resource_sections=portal.portal_key == "soa-artificial-intelligence"
+        )
+        parser.feed(body.decode("utf-8", errors="replace"))
+        for href, label in parser.links:
+            candidate = _canonical_http_link(page_url, href)
+            if (
+                not candidate
+                or candidate == page_url
+                or not label.strip()
+                or (
+                    not ai_resources
+                    and (
+                        not _allowed_host(candidate, site)
+                        or not _allowed_path(candidate, site)
+                        or not _site_candidate_allowed(site, candidate, label)
+                        or not (
+                            _looks_site_document(candidate, label, site)
+                            or _relevant_page(candidate, label, site)
+                        )
                     )
                 )
-            )
-        ):
-            continue
-        if ai_resources:
-            resource_entries.add((candidate, label.strip()))
-        else:
-            entries[candidate] = label.strip()
-        if len(resource_entries if ai_resources else entries) > 2000:
-            break
-    complete = (
-        parser.section_found
-        and parser.section_depth == 0
-        and bool(resource_entries if ai_resources else entries)
-        and not parser.pagination
-        and len(resource_entries if ai_resources else entries) <= 2000
-    )
+            ):
+                continue
+            if ai_resources:
+                resource_entries.add((candidate, label.strip()))
+            else:
+                entries[candidate] = label.strip()
+            if len(resource_entries if ai_resources else entries) > 2000:
+                break
+        complete = (
+            parser.section_found
+            and parser.section_depth == 0
+            and bool(resource_entries if ai_resources else entries)
+            and not parser.pagination
+            and len(resource_entries if ai_resources else entries) <= 2000
+        )
     return {
         "portal_key": portal.portal_key,
         "page_url": page_url,
-        "scope_key": portal.scope_key,
+        "scope_key": capture_scope,
         "captured_at": captured_at.isoformat(),
         "acquired_on": captured_at.date().isoformat(),
         "page_sha256": hashlib.sha256(body).hexdigest(),
@@ -3048,7 +3064,7 @@ def _capture(
     if initial_frontier is None and refresh_portal_roots:
         portal_roots = [
             {
-                "url": portal.capture_urls[0],
+                "url": capture_url,
                 "kind": "page",
                 "depth": 0,
                 "referrer": portal.url,
@@ -3057,6 +3073,9 @@ def _capture(
             }
             for portal in SOURCE_PORTALS
             if site.site_id in portal.site_ids
+            for capture_url in (
+                portal.capture_urls if site.site_id == "sia-italy" else portal.capture_urls[:1]
+            )
         ]
         if portal_roots:
             portal_identities = {_queue_identity(item) for item in portal_roots}

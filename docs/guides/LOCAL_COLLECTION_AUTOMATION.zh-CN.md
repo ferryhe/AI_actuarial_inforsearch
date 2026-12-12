@@ -1,6 +1,6 @@
 # 本机资料轮换采集与日报规划
 
-自 2026-12-13 起，31 个监控项对应 29 张公开来源卡。美东每日 06:00 轮换六项，最多另排两个不同站点补采。七天计划覆盖全部活动项。每日 09:00 核对前一天的实际回执。IABA 跟踪季刊、年会和专业活动，EAA 继续采集培训和会议。意大利研究所旧站退出轮换、重试和公开列表，原始记录留存。意大利精算师协会继续单独采集。部署后需同步切换本机冻结采集与日报版本，验证新预检字段 all_active_registry_actions_match_offline_contract 和 all_active_site_skills_have_source_cards。
+自 2026-12-13 起，32 个监控项对应 30 张公开来源卡。美东每日 06:00 轮换六项，最多另排两个不同站点补采。七天计划覆盖全部活动项。每日 09:00 核对前一天的实际回执。IABA 跟踪季刊、年会和专业活动，EAA 继续采集培训和会议。意大利研究所旧站退出轮换、重试和公开列表，原始记录留存。意大利精算师协会继续单独采集。SIA（sia-italy）单独展示，FAC 当年与历史目录各有基线，共用一个轮换位置，首个计划日为 12 月 14 日。首次发现的历史资料按预算补采，不当作新发布。部署后需同步切换本机冻结采集与日报版本，验证新预检字段 all_active_registry_actions_match_offline_contract 和 all_active_site_skills_have_source_cards。
 
 全链路建议、每站风险/改造建议、JSON 回执合同与当前阻塞见 [skill](../../.agents/skills/local-actuarial-flow/SKILL.md) 及其 references。历史站点入口 probe 只测各站一个入口：30 个收到响应，IFoA 的已配置 `www` 入口 503 但规范无 `www` 入口可达，Istituto 返回 placeholder/demo。单个入口响应不代表附件、正文或覆盖完整。
 

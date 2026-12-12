@@ -38,6 +38,20 @@ class SourcePortal:
         return self.extraction_site_id or self.site_ids[0]
 
 
+SIA_FAC_ENTRY_LINKS = (
+    {
+        "url": "https://www.sia-attuari.it/corsi_fac.htm",
+        "title_zh": "当年 FAC 课程",
+        "title_en": "Current FAC courses",
+    },
+    {
+        "url": "https://www.sia-attuari.it/corsi_fac_archivio.htm",
+        "title_zh": "FAC 历史档案",
+        "title_en": "FAC course archive",
+    },
+)
+SIA_FAC_URLS = tuple(entry["url"] for entry in SIA_FAC_ENTRY_LINKS)
+
 SOA_AI_ENTRY_LINKS = (
     {
         "url": "https://www.soa.org/programs/ai-resources/",
@@ -179,6 +193,18 @@ SOURCE_PORTALS = (
         "Italian National Council of Actuaries",
         "意大利精算师协会发布的资料入口。",
         "Materials published by the Italian National Council of Actuaries.",
+    ),
+    SourcePortal(
+        "sia-fac",
+        SIA_FAC_URLS[0],
+        ("sia-italy",),
+        SIA_FAC_URLS,
+        "FAC 继续教育课程与历史档案",
+        "FAC continuing education and archives",
+        "意大利精算培训机构（SIA）",
+        "Sviluppo Iniziative Attuariali S.r.l. (SIA)",
+        "SIA 当年及历年公开课程大纲、讲义和配套资料。历史文献按原件署名标注归属。",
+        "Current and archived FAC programmes, teaching materials and supporting documents hosted by SIA.",
     ),
     SourcePortal(
         "europe-papers",

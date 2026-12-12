@@ -19,6 +19,7 @@ from ai_actuarial.publication_dates import reviewed_catalog_publication_date
 from ai_actuarial.shared_runtime import get_categories_config_path, load_yaml, parse_int_clamped
 from ai_actuarial.source_portals import (
     RETIRED_PORTAL_KEYS,
+    SIA_FAC_ENTRY_LINKS,
     SOA_AI_ENTRY_LINKS,
     SOURCE_PORTAL_URLS,
     SOURCE_PORTALS,
@@ -478,6 +479,8 @@ def list_source_portals(
     for card in cards:
         if card["portal_key"] == "soa-artificial-intelligence":
             card["entry_links"] = list(SOA_AI_ENTRY_LINKS)
+        elif card["portal_key"] == "sia-fac":
+            card["entry_links"] = list(SIA_FAC_ENTRY_LINKS)
     by_key = {card["portal_key"]: card for card in cards}
     for row in update_rows:
         card = by_key.get(str(row[0]))

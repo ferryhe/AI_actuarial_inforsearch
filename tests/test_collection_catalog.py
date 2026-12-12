@@ -5717,6 +5717,54 @@ def test_iaba_discovery_is_limited_to_public_articles_meetings_and_professional_
         )
 
 
+def test_sia_fac_two_directories_share_one_card_but_keep_independent_baselines():
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial.source_portals import SIA_FAC_ENTRY_LINKS, SOURCE_PORTALS_BY_KEY
+
+    site = runtime.SITES["sia-italy"]
+    portal = SOURCE_PORTALS_BY_KEY["sia-fac"]
+    language, scopes = runtime.SITE_SKILLS[site.site_id]
+    assert language == "it"
+    assert site.seeds == portal.capture_urls == tuple(scope.url for scope in scopes)
+    assert [entry["url"] for entry in SIA_FAC_ENTRY_LINKS] == list(site.seeds)
+    current, archive = scopes
+    raw = [
+        b'<table><tr><td><a href="corsi/Circ_FAC_01_2026.pdf">Programma del corso</a>'
+        b'<a href="materiale/IA.pdf">Intelligenza artificiale</a>'
+        b'<a href="corsi_fac_archivio.htm">Archivio</a></td></tr></table>',
+        body(
+            ("materiale/IA.pdf", "Intelligenza artificiale"),
+            ("corsi/corso_01-19_FAC.htm", "Programma"),
+            ("materiale/Fac2-23/reserve.xlsx", "Reserving"),
+            ("materiale/2019.pptx", "Slides"),
+            ("materiale/programma.zip", "Code"),
+            ("materiale/allegati.rar", "Archive"),
+            ("https://other.example/materiale/2019.pdf", "External"),
+            ("corsi/iscrizione.htm", "Registration"),
+        ),
+    ]
+    inventory = {}
+    when = dt.datetime(2026, 12, 12, tzinfo=dt.timezone.utc)
+    for run in ("initial", "repeat"):
+        for scope, content in zip(scopes, raw, strict=True):
+            rows, pages = runtime._catalog_parse_observation(
+                site, scope, {"url": scope.url}, content
+            )
+            assert len(rows) == (2 if scope == current else 4)
+            assert not pages
+            snapshot = catalog.finish_scope(inventory, scope, run, when.isoformat(), rows, [])
+            assert not snapshot["changes"]
+            capture = runtime._source_portal_observation(portal, scope.url, content, when)
+            assert capture["complete"] and capture["scope_key"] == catalog.scope_key(scope)
+            assert {e["url"] for e in capture["entries"]} == {e["url"] for e in rows}
+    assert len(inventory["scopes"]) == 2
+    assert len(inventory["candidates"]) == 5
+    assert {c["lane"] for c in inventory["candidates"].values()} == {"history"}
+    assert (
+        len(inventory["candidates"]["https://www.sia-attuari.it/materiale/IA.pdf"]["sources"]) == 2
+    )
+
+
 def test_retirement_preserves_historical_plans_and_continuous_active_rotation(monkeypatch):
     from ai_actuarial import local_collection_runtime as runtime
 
@@ -5726,6 +5774,7 @@ def test_retirement_preserves_historical_plans_and_continuous_active_rotation(mo
     assert tuple(runtime.SITES) == flow.ACTIVE_SITES
     day = dt.date(2026, 12, 13)
     assert "eaa" in flow.baseline_sites(day)
+    assert "sia-italy" in flow.baseline_sites(day + dt.timedelta(days=1))
     assert flow.baseline_sites(day - dt.timedelta(days=1)) == list(flow.SITES[:6])
     monkeypatch.setattr(flow, "_active_failure_cases", lambda *_: {"old": {"site_id": old}})
     receipts = {("2026-12-09", old): {"date_local": "2026-12-09"}}
@@ -5735,4 +5784,5 @@ def test_retirement_preserves_historical_plans_and_continuous_active_rotation(mo
         assert old not in [item["site_id"] for item in plan["items"]]
     for i in range(-6, 32):
         week = {s for j in range(7) for s in flow.baseline_sites(day + dt.timedelta(days=i + j))}
-        assert set(runtime.SITES) <= week
+        # The first mixed window ends before SIA first runs on Dec 14.
+        assert set(runtime.SITES) - ({"sia-italy"} if i == -6 else set()) <= week

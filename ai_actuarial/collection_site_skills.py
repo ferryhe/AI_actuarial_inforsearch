@@ -5,9 +5,14 @@ HTML scope pagination follows only that catalog's published same-scope page link
 """
 
 from ai_actuarial.collection_catalog import Scope
+from ai_actuarial.source_portals import SIA_FAC_URLS
 
 BODY = "//body"
 PDF = r"\.pdf$"
+# Older programmes are HTML. Do not treat ZIP/RAR code bundles as documents.
+SIA_FAC_ENTRIES = (
+    r"^/(?:corsi|materiale)/.+\.(?:pdf|pptx?|xlsx?|docx?)$" r"|^/corsi/corso_\d{2}-\d{2}_FAC\.htm$"
+)
 SOA_REPORTS = r"^/resources/research-reports/[^/]"
 SOA_PDF = r"^/globalassets/assets/files/(?:resources|research)/.*\.pdf$"
 SOA_BULLETIN = Scope(
@@ -256,6 +261,7 @@ SITE_SKILLS: dict[str, tuple[str, tuple[Scope, ...]]] = {
             Scope("https://ordineattuari.it/pubblicazioni/", r"^/pubblicazioni/\d{4}/", BODY),
         ),
     ),
+    "sia-italy": ("it", tuple(Scope(url, SIA_FAC_ENTRIES, BODY) for url in SIA_FAC_URLS)),
     "spain": (
         "es",
         (

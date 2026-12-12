@@ -20,7 +20,7 @@ try:
 except ZoneInfoNotFoundError:
     TIME_ZONE = None
 
-SITES = (
+HISTORICAL_SITES = (
     "iaa",
     "iaba",
     "soa",
@@ -56,9 +56,12 @@ SITES = (
 )
 ROTATION_ANCHOR = date(2026, 10, 25)
 CATALOG_START = date(2026, 12, 2)
-# SITES retains historical IDs for receipt validation and pre-retirement reports.
+# Keep both IDs valid for receipts. SIA gets its own identity in the vacated slot.
 RETIREMENT_DATE = date(2026, 12, 13)
-ACTIVE_SITES = tuple(site for site in SITES if site != "istituto-italiano-degli-attuari")
+ACTIVE_SITES = tuple(
+    "sia-italy" if site == "istituto-italiano-degli-attuari" else site for site in HISTORICAL_SITES
+)
+SITES = (*HISTORICAL_SITES, "sia-italy")
 BASELINE_SIZE = 6
 MAX_EXTRA_RETRIES = 2
 HELD_SITES = {"istituto-italiano-degli-attuari"}
@@ -752,17 +755,12 @@ def _action(site: str, day: date | None = None) -> str:
 
 
 def scheduled_sites(day: date) -> tuple[str, ...]:
-    return ACTIVE_SITES if day >= RETIREMENT_DATE else SITES
-
-
-def rotation_anchor(day: date) -> date:
-    # Dec 12 began at IAA. Continue with the next six without shifting the EAA slot.
-    return RETIREMENT_DATE - timedelta(days=1) if day >= RETIREMENT_DATE else ROTATION_ANCHOR
+    return ACTIVE_SITES if day >= RETIREMENT_DATE else HISTORICAL_SITES
 
 
 def baseline_sites(day: date) -> list[str]:
     sites = scheduled_sites(day)
-    offset = ((day - rotation_anchor(day)).days * BASELINE_SIZE) % len(sites)
+    offset = ((day - ROTATION_ANCHOR).days * BASELINE_SIZE) % len(sites)
     return [sites[(offset + i) % len(sites)] for i in range(BASELINE_SIZE)]
 
 
@@ -950,7 +948,7 @@ def make_plan(
         "date_local": day.isoformat(),
         "timezone": "America/New_York",
         "scheduled_local_at": local_at.isoformat(timespec="minutes"),
-        "rotation_anchor_date": rotation_anchor(day).isoformat(),
+        "rotation_anchor_date": ROTATION_ANCHOR.isoformat(),
         "baseline_size": BASELINE_SIZE,
         "max_extra_retries": MAX_EXTRA_RETRIES,
         "baseline_sites": baseline,
@@ -4765,6 +4763,7 @@ def _site_label(site: str, language: str = "zh") -> str:
         "dav": ("德国精算师协会", "German Association of Actuaries (DAV)"),
         "swiss-association-of-actuaries": ("瑞士精算师协会", "Swiss Association of Actuaries"),
         "italy": ("意大利国家精算师协会", "Italian National Council of Actuaries"),
+        "sia-italy": ("意大利精算培训机构（SIA）", "Sviluppo Iniziative Attuariali"),
         "istituto-italiano-degli-attuari": ("意大利精算师学会", "Italian Actuarial Institute"),
         "spain": ("西班牙精算师协会", "Spanish Institute of Actuaries"),
         "australia": ("澳大利亚精算师协会", "Actuaries Institute Australia"),

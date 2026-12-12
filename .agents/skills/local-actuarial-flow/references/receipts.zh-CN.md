@@ -100,7 +100,7 @@ python .agents/skills/local-actuarial-flow/scripts/local_flow.py report --date 2
 python .agents/skills/local-actuarial-flow/scripts/local_flow.py report --date 2026-10-25 --receipts reports/local-automation-state/receipts --format markdown --language en
 ```
 
-`plan` 显示 06:00 美东固定六项 baseline 和最多两个不同站点的额外失败重试。每日日期锚定，不按 DST 小时滚动；连续任意七个自然日的 baseline 计划覆盖所有活动项（2026-12-13 起为 31 项）。失败重试有日期轮转游标，不改变 baseline；这代表计划覆盖，不能保证实际运行或成功覆盖。hold 占一个 baseline 位置但不计为尝试或成功。monitor-only 项只做结构检查。
+`plan` 显示 06:00 美东固定六项 baseline 和最多两个不同站点的额外失败重试。每日日期锚定，不按 DST 小时滚动；切换后连续任意七个自然日的 baseline 计划覆盖所有活动项（2026-12-13 起为 32 项）。失败重试有日期轮转游标，不改变 baseline；这代表计划覆盖，不能保证实际运行或成功覆盖。hold 占一个 baseline 位置但不计为尝试或成功。monitor-only 项只做结构检查。
 
 `status` 按当日有效清单列出 `succeeded`、`partial`、`failed`、`not_run`、`not_scheduled` 或 `hold`，并给计划位置、原因、失败阶段和证据。planned 项缺回执是 `not_run`（调度缺口），不是网页失败。计划外回执、单站多次尝试以及总 distinct site/attempt 数超过 8 都会在 `budget_exceptions` 分别列明，绝不静默丢掉。
 

@@ -1,4 +1,4 @@
-# 31 个在采监控项与历史审计
+# 32 个在采监控项与历史审计
 
 口径：下表保留历史序号，**32** 是原始审计的监控项/site ID，不是 32 个唯一域名或 32 个机构。入口 hostname 去重为 **29**；SOA 和 CIA 各有专题条目，CAS 还跨期刊 hostname。每项从原仓库忽略的证据快照 `reports/local-automation-20261025/audit-source/workspace/sites/<site_id>/` 静态审读 `collect.py`、`playbook.md`、`filters.json`、`status.json`；采集器只能证明被读的代码行为，不代表本机完整运行成功。这些快照不属于新 clone 中可直接执行的源码。旧 `status.json` 是历史记录，不是本次轮次回执。源清单映射和原型目录文件都已按 32 项对齐，全部 filter regex 可编译。
 
@@ -27,7 +27,7 @@
 | 15 | `dav` / German Association of Actuaries | collect | 用 sitemap `lastmod` 驱动 `--since`；AI 路径正则只是召回预筛，最终按摘要/正文分类。 |
 | 16 | `swiss-association-of-actuaries` / Swiss Association of Actuaries | collect | 保持来源过滤和 0.6 秒请求间隔；默认 HTTP cap 30，单站 CLI 可明确使用 `--request-limit 60`。本轮下载当轮处理，历史积压最多复用或重试 24 篇，并独立富信息处理最多 8 篇；预算暂停保留 frontier。 |
 | 17 | `italy` / Ordine Nazionale degli Attuari | collect | 接通或移除当前未生效的 `--depth`；补 `/documenti/sezioni-statiche` 种子，低频轮询。 |
-| 18 | `istituto-italiano-degli-attuari` / Istituto Italiano degli Attuari | retired | 仅保留历史记录。不再访问存档演示站。意大利协会仍单独采集。 |
+| 18 | `sia-italy` / Sviluppo Iniziative Attuariali | collect | [当年 FAC 课程](https://www.sia-attuari.it/corsi_fac.htm) 与 [历史档案](https://www.sia-attuari.it/corsi_fac_archivio.htm) 独立比较。跟进公开课程详情、PDF 和 Office 资料，跳过压缩包。SIA 与意大利协会和旧研究所分别归属。 |
 | 19 | `spain` / Instituto de Actuarios Españoles | collect | 修 canonical host；`/document-category/` 于 2026-10-28 再次返回 404，应只清理这个已核实的旧入口，继续复用当前 REST/sitemap 枚举并保存时间和分页游标。 |
 | 20 | `australia` / Actuaries Institute | collect | 保留 `practiceAreas` / `tags` 作为候选召回字段；当前 `AI_RE` 未用于 candidates，最终 AI 标记需下游正文分类，再按 URL/SHA 去重。 |
 | 21 | `iai` / Institute of Actuaries of India | collect | 核心 hub 每轮轻量检查；杂志按年份轮换，记录 URL/version，下载、抽取后由内容分类决定 AI 发布。2026-11-01 三条旧 GN/APS PDF 返回 404；两份名为员工政策的 PDF 可下载但无可用正文，先核对来源栏目和正文再决定是否排除，当前保留提取缺口。2026 年 1 月杂志约 43 MB，超过当前 40 MiB 单件限制，另行评估杂志处理，不因单件提额。 |

@@ -40,7 +40,7 @@ def _database_schema(tmp_path: Path, name: str) -> tuple[str, str]:
 
 def test_catalog_urls_are_exact_runtime_site_seeds_and_aliases() -> None:
     assert SOURCE_PORTAL_URLS
-    assert len(SOURCE_PORTALS) == 29
+    assert len(SOURCE_PORTALS) == 30
     assert "istituto-historical-site" not in SOURCE_PORTALS_BY_KEY
     represented = {site_id for portal in SOURCE_PORTALS for site_id in portal.site_ids}
     assert set(runtime.SITES) - represented == set()
@@ -86,7 +86,7 @@ def test_soa_ai_card_entries_and_fixed_collection_sources() -> None:
         "https://www.soa.org/research/topics/artificial-intelligence-topic-landing/"
         in SOURCE_PORTAL_URLS
     )
-    assert len(runtime.SITES) == 31
+    assert len(runtime.SITES) == 32
 
 
 def test_ai_resources_capture_uses_live_section_shape_and_partial_safety() -> None:
