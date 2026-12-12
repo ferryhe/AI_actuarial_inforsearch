@@ -3772,9 +3772,15 @@ def test_no_link_page_finds_verified_publisher_pdf_without_fabricating_a_link(tm
             "INSERT INTO source_aliases VALUES ('www.soa.org','hostname','soa','verified','{}')"
         )
     cache = {}
-    for _ in range(2):
+    for finished in (False, True):
         result = materials.observe_report_page(
-            root, _source(PAGE, page), {}, live=True, pdf_title_cache=cache, **opts
+            root,
+            _source(PAGE, page),
+            {},
+            live=True,
+            capture_finished=finished,
+            pdf_title_cache=cache,
+            **opts,
         )
         assert not result["links"] and not result["changed"]
         [candidate] = result["pdf_suggestions"]

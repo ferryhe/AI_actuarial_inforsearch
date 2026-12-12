@@ -1506,7 +1506,8 @@ def _prioritize_pending_documents(
                 (item.get("discovery_metadata") or {}).get("catalog_lane") != "changed",
                 not item.get("budget_request_floor"),
                 not (item.get("discovery_metadata") or {}).get("catalog_primary_body"),
-                not (item.get("discovery_metadata") or {}).get("catalog_page_download"),
+                not (item.get("discovery_metadata") or {}).get("catalog_page_download")
+                or bool(item.get("attempts")),
                 not (item.get("discovery_metadata") or {}).get("catalog_revalidation_date"),
                 item is not catalog_retry,
                 _catalog_work_lane(item) == "changed" and item.get("kind") == "document",
@@ -3614,7 +3615,11 @@ def _capture(
                         site.site_id == "australia"
                         and b"content.actuaries.asn.au/resources/resource-" in body
                     )
-                    or re.search(rb"\bpdf\b|\bdownload\s*=|<(?:object|iframe|embed)\b", body, re.I)
+                    or re.search(
+                        rb"\bpdf\b|\bdownload\s*=|data-download-url|<(?:object|iframe|embed)\b",
+                        body,
+                        re.I,
+                    )
                 ):
                     page_title, page_language, valid_page, pdf_links = parse_report_links(
                         body,
@@ -3634,14 +3639,16 @@ def _capture(
                             )
                         for link in pdf_links:
                             target = _canonical_http_link(link_base, link["target_url"])
+                            if target is None:
+                                continue
                             if target in hinted:
                                 pdf_titles.setdefault(target, link["anchor"])
                                 page_downloads.add(target)
-                            if (
-                                target is not None
-                                and intake_day
-                                and report_download_candidate(link, page_language)
+                            if target in downloaded_pdfs and (
+                                link["declared_document"] or target in hinted
                             ):
+                                late_attachments.setdefault(target, link["anchor"])
+                            if intake_day and report_download_candidate(link, page_language):
                                 if page_priority["lane"] == "changed":
                                     page_downloads.add(target)
                                 if urlsplit(target).path.lower().endswith(".pdf"):
@@ -3656,36 +3663,31 @@ def _capture(
                                 and not (link.get("pdf_declared") or link.get("publisher_primary"))
                             ):
                                 continue
-                            if target is not None:
-                                if target in downloaded_pdfs and link["declared_document"]:
-                                    late_attachments.setdefault(target, link["anchor"])
-                                primary = (
-                                    intake_day
-                                    and report_primary_candidate(link, page_title, page_language)
-                                    and (
-                                        urlsplit(target).path.lower().endswith(".pdf")
-                                        or link.get("pdf_declared")
-                                        or link.get("publisher_primary")
-                                        or re.search(r"\bpdf\b", link["anchor"], re.I)
-                                    )
-                                )
-                                if primary and valid_page and page_priority["lane"] == "changed":
-                                    primary_titles[target] = page_title
-                                    pdf_titles[target] = page_title
-                                if intake_day and not (
-                                    link.get("pdf_declared")
+                            primary = (
+                                intake_day
+                                and report_primary_candidate(link, page_title, page_language)
+                                and (
+                                    urlsplit(target).path.lower().endswith(".pdf")
+                                    or link.get("pdf_declared")
                                     or link.get("publisher_primary")
-                                    or primary
-                                ):
-                                    continue
-                                pdf_titles.setdefault(
-                                    target,
-                                    (
-                                        page_title
-                                        if primary or link.get("publisher_primary")
-                                        else link["anchor"]
-                                    ),
+                                    or re.search(r"\bpdf\b", link["anchor"], re.I)
                                 )
+                            )
+                            if primary and valid_page and page_priority["lane"] == "changed":
+                                primary_titles[target] = page_title
+                                pdf_titles[target] = page_title
+                            if intake_day and not (
+                                link.get("pdf_declared") or link.get("publisher_primary") or primary
+                            ):
+                                continue
+                            pdf_titles.setdefault(
+                                target,
+                                (
+                                    page_title
+                                    if primary or link.get("publisher_primary")
+                                    else link["anchor"]
+                                ),
+                            )
                         links.extend(
                             (target, title, "")
                             for target, title in (file_titles | pdf_titles).items()
@@ -5591,8 +5593,8 @@ def _queue_report_recheck(site, state, queue, cursor, queued_urls, visited, *, f
                     continue
                 page = insertion[0]
             hints = [
-                url
-                for url, candidate in candidates.items()
+                target
+                for target, candidate in candidates.items()
                 if candidate.get("status") == "hub_title_match"
             ]
             if hints:
@@ -5678,8 +5680,7 @@ def _persist_report_observations(state, config, hub, site_id):
                 if (link["target_version_id"] is not None and link["status"] != "unavailable")
                 or (link["reason"] == "returned_html" and link["observed_sha256"])
             )
-            if not page_finished or any(link["reason"] == "awaiting_hub_version" for link in links):
-                continue
+            # A long-running download retry must not hide an already archived alternative.
             suggestions = result.get("pdf_suggestions") or []
             article = state.get("articles", {}).get(identity)
             if article is not None:
@@ -5687,6 +5688,8 @@ def _persist_report_observations(state, config, hub, site_id):
                     article["report_pdf_suggestions"] = suggestions
                 else:
                     article.pop("report_pdf_suggestions", None)
+            if not page_finished or any(link["reason"] == "awaiting_hub_version" for link in links):
+                continue
             # An archived title can prompt a new paired observation, never replace it.
             hinted_urls = {
                 _canonical_url(link["target_url"])

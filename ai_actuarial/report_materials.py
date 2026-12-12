@@ -426,7 +426,8 @@ def _publisher_pdfs(cursor, publisher):
         "AND t.source_snapshot_id = o.source_snapshot_id AND t.field_name = 'title' "
         "AND NOT t.payload_is_null WHERE o.deleted_at_json = 'null' AND o.availability = 'present' "
         "AND (o.legacy_metadata_json::jsonb->>'detected_kind' = 'pdf' OR "
-        "o.legacy_metadata_json::jsonb->>'content_type' ILIKE 'application/pdf%%') "
+        "o.legacy_metadata_json::jsonb->>'content_type' ILIKE 'application/pdf%%' OR "
+        "split_part(f.url, '?', 1) ILIKE '%%.pdf') "
         f"AND {source_sql()} = %s",
         (publisher,),
     )
@@ -1008,12 +1009,8 @@ def observe_report_page(
                 cursor, root, page, title, language, valid_page, anchors, fetches, normalize_url
             )
             suggestions = []
-            if (
-                live
-                and capture_finished
-                and not any(
-                    link["role"] == "primary" and link["status"] == "confirmed" for link in evidence
-                )
+            if live and not any(
+                link["role"] == "primary" and link["status"] == "confirmed" for link in evidence
             ):
                 suggestions = _pdf_suggestions(
                     cursor,

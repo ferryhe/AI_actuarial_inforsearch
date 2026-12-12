@@ -1036,6 +1036,16 @@ def test_new_page_downloads_survive_html_response_and_catalog_rebuild(publisher,
     [retry] = frontier["retry_queue"]
     meta = retry["discovery_metadata"]
     assert meta["catalog_page_download"] and not meta.get("catalog_primary_body")
+    page = state["articles"][runtime._article_identity(first["downloads"][0])]
+    match = {"url": origin + "/earlier.pdf", "version_id": 24, "score": 0.93}
+
+    def pending(*args, **kwargs):
+        assert not kwargs["capture_finished"]
+        return {"page_status": "verified", "pdf_suggestions": [match], "links": []}
+
+    monkeypatch.setattr(runtime, "observe_report_page", pending)
+    runtime._persist_report_observations(state, {"data_root": "."}, None, SITE)
+    assert page["report_pdf_suggestions"] == [match]
     assert meta["catalog_attachment_sources"][0]["parent_sha256"] == hashlib.sha256(raw).hexdigest()
     # A listing may describe the very same opaque URL as a page on the following day.
     monkeypatch.setattr(runtime, "catalog_candidates", lambda *_: [work(pdf, "history", "page")])
