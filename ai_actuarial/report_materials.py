@@ -1027,23 +1027,24 @@ def observe_report_page(
             evidence = _candidate_links(
                 cursor, root, page, title, language, valid_page, anchors, fetches, normalize_url
             )
-            suggestions = []
-            if live and not any(
-                link["role"] == "primary" and link["status"] == "confirmed" for link in evidence
-            ):
-                suggestions = _pdf_suggestions(
+
+            def find_suggestions():
+                if not live:
+                    return []
+                return _pdf_suggestions(
                     cursor,
                     root,
                     page,
                     title or source.get("title", ""),
                     pdf_title_cache if pdf_title_cache is not None else {},
                 )
+
             if not evidence:
                 return {
                     "changed": False,
                     "links": [],
                     "page_status": check,
-                    "pdf_suggestions": suggestions,
+                    "pdf_suggestions": find_suggestions(),
                 }
             writing = live or apply
             if writing:
@@ -1148,6 +1149,7 @@ def observe_report_page(
                     )
             if not writing:
                 return {"changed": False, "links": evidence, "page_status": check}
+            suggestions = find_suggestions() if confirmed is None else []
             added = []
             for link in evidence:
                 key = hashlib.sha256(

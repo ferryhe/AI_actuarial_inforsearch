@@ -3753,15 +3753,28 @@ def test_pdf_title_ranking_keeps_distinct_versions_and_rejects_other_years():
     assert matches[0]["score"] == 1 > matches[1]["score"]
 
 
-def test_no_link_page_finds_verified_publisher_pdf_without_fabricating_a_link(tmp_path):
+@pytest.mark.parametrize("conflicting", [False, True], ids=["no-links", "conflicting-pdfs"])
+def test_page_without_confirmed_body_suggests_verified_publisher_pdfs(tmp_path, conflicting):
     from ai_actuarial import report_materials as materials
 
     root = tmp_path / "hub"
     db = _database(tmp_path, "hub-db")
     opts = {"database_url": db, "schema": _schema(db)}
     hub.apply_content_hub_schema(db, schema=opts["schema"])
-    page = _ingest(db, root, PAGE, _page(links=[]))
+    alternate = "https://www.soa.org/research/primer-revision.pdf"
+    links = [(PDF, TITLE), (alternate, TITLE)] if conflicting else []
+    page = _ingest(db, root, PAGE, _page(links=links))
+    source = _source(PAGE, page)
     pdf = _ingest(db, root, PDF, _pdf(b"original"), title=TITLE + " (PDF)")
+    expected = {pdf["content_version_id"]}
+    fetches = {}
+    if conflicting:
+        revision = _ingest(db, root, alternate, _pdf(b"revision"), title=TITLE + " (PDF)")
+        expected.add(revision["content_version_id"])
+        fetches = {
+            url: {"status": "fetched", **_source(url, receipt)}
+            for url, receipt in ((PDF, pdf), (alternate, revision))
+        }
     _ingest(db, root, "https://other.example/report.pdf", _pdf(b"wrong publisher"))
     _ingest(db, root, "https://www.soa.org/returns-html", _page(links=[]))
     with hub._connect(db) as conn, conn.cursor() as cursor:
@@ -3775,22 +3788,37 @@ def test_no_link_page_finds_verified_publisher_pdf_without_fabricating_a_link(tm
     for finished in (False, True):
         result = materials.observe_report_page(
             root,
-            _source(PAGE, page),
-            {},
+            source,
+            fetches,
             live=True,
             capture_finished=finished,
             pdf_title_cache=cache,
             **opts,
         )
-        assert not result["links"] and not result["changed"]
-        [candidate] = result["pdf_suggestions"]
-        assert candidate["version_id"] == pdf["content_version_id"]
-        assert candidate["source_key"] == "soa" and candidate["score"] < 1
+        if conflicting:
+            assert {edge["target_version_id"] for edge in result["links"]} == expected
+            assert {(edge["role"], edge["status"], edge["reason"]) for edge in result["links"]} == {
+                ("unclassified", "pending", "conflicting_primary_version")
+            }
+        else:
+            assert not result["links"]
+        assert result["changed"] == (conflicting and not finished)
+        suggestions = result["pdf_suggestions"]
+        assert {candidate["version_id"] for candidate in suggestions} == expected
+        assert all(
+            candidate["source_key"] == "soa" and candidate["score"] < 1 for candidate in suggestions
+        )
+    if conflicting:
+        [event] = materials.material_projection_page(0, **opts)
+        assert not event["members"] and not event["aliases"]
     with hub._connect(db) as conn, conn.cursor() as cursor:
         cursor.execute(
             "INSERT INTO source_projection (url, raw_sha256, source_key) VALUES (%s, %s, NULL)",
             (PDF, pdf["raw_sha256"]),
         )
-    assert not materials.observe_report_page(root, _source(PAGE, page), {}, live=True, **opts)[
+    suggestions = materials.observe_report_page(root, source, fetches, live=True, **opts)[
         "pdf_suggestions"
     ]
+    assert {candidate["version_id"] for candidate in suggestions} == expected - {
+        pdf["content_version_id"]
+    }
