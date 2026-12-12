@@ -615,15 +615,17 @@ def report_download_candidate(link, page_language):
     ) and _attachment_role(link, page_language) in {None, "attachment", "translation"}
 
 
-def report_primary_candidate(link, page_title, page_language, *, explicit_report=False):
+def is_full_report_download(link, page_language):
+    return bool(_REPORT_ANCHOR.fullmatch(link["anchor"])) and not _attachment_role(
+        link, page_language
+    )
+
+
+def report_primary_candidate(link, page_title, page_language):
     return (
         link["declared_document"]
         and not _attachment_role(link, page_language)
-        and bool(
-            _REPORT_ANCHOR.fullmatch(link["anchor"])
-            if explicit_report
-            else _primary_anchor(link, page_title)
-        )
+        and bool(_primary_anchor(link, page_title))
     )
 
 

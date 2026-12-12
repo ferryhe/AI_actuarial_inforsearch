@@ -84,6 +84,7 @@ from ai_actuarial.report_materials import (
     backfill_materials,
     catalog_material_members,
     catalog_standalone_html_body,
+    is_full_report_download,
     material_projection_page,
     observe_report_page,
     parse_report_links,
@@ -3666,6 +3667,8 @@ def _capture(
                             if intake_day and report_download_candidate(link, page_language):
                                 if page_priority["lane"] == "changed":
                                     page_downloads.add(target)
+                                    if is_full_report_download(link, page_language):
+                                        preferred_downloads.add(target)
                                 if urlsplit(target).path.lower().endswith(".pdf"):
                                     pdf_titles.setdefault(target, link["anchor"])
                                 elif not link.get("pdf_declared"):
@@ -3688,14 +3691,9 @@ def _capture(
                                     or re.search(r"\bpdf\b", link["anchor"], re.I)
                                 )
                             )
-                            if primary and page_priority["lane"] == "changed":
-                                if valid_page:
-                                    primary_titles[target] = page_title
-                                    pdf_titles[target] = page_title
-                                elif report_primary_candidate(
-                                    link, page_title, page_language, explicit_report=True
-                                ):
-                                    preferred_downloads.add(target)
+                            if primary and valid_page and page_priority["lane"] == "changed":
+                                primary_titles[target] = page_title
+                                pdf_titles[target] = page_title
                             if intake_day and not (
                                 link.get("pdf_declared") or link.get("publisher_primary") or primary
                             ):

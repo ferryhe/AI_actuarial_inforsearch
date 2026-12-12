@@ -1090,25 +1090,37 @@ def test_page_download_stays_a_general_file_after_catalog_rebuild(
     ],
     ids=["explicit-report", "generic-pdf", "ambiguous-reports"],
 )
-def test_uncanonical_page_download_order(publisher, label, other_label, report_first):
+@pytest.mark.parametrize(
+    "canonical, declared_pdf",
+    [(False, True), (False, False), (True, False)],
+    ids=["pdf-button", "download-without-canonical", "download-with-canonical"],
+)
+def test_page_download_order(publisher, label, other_label, report_first, canonical, declared_pdf):
     origin, replies, sent, work, new_state, capture, _, article = publisher
-    intro, report, other = (REPORTS + name for name in ("page/", "document?id=1", "document?id=2"))
-    raw = (
-        article(intro, report)[2]
-        .replace(f'<link rel="canonical" href="{origin}{intro}">'.encode(), b"")
-        .replace(
-            f'<a href="{report}">Download the full report</a>'.encode(),
-            (
-                f'<button data-pdf-url="{other}">{other_label}</button>'
-                f'<button data-pdf-url="{report}">{label}</button>'
-            ).encode(),
-        )
+    intro, report, other = (
+        REPORTS + name for name in ("page/", "download.php?id=2", "download.php?id=1")
+    )
+    raw = article(intro, report)[2]
+    if not canonical:
+        raw = raw.replace(f'<link rel="canonical" href="{origin}{intro}">'.encode(), b"")
+    if declared_pdf:
+        control = '<button data-pdf-url="{url}">{label}</button>'
+    else:
+        control = '<a href="{url}" download>{label}</a>'
+        label = label.removesuffix(" PDF")
+        other_label = other_label.removesuffix(" PDF")
+    raw = raw.replace(
+        f'<a href="{report}">Download the full report</a>'.encode(),
+        (
+            control.format(url=other, label=other_label) + control.format(url=report, label=label)
+        ).encode(),
     )
     replies[intro] = [(200, "text/html", raw)]
     pdf = pdf_with_date("November 30, 2026")
     for url in (report, other):
-        replies[url] = [(200, "application/pdf", pdf)]
-    result = capture(new_state([work(intro, "changed", "page")]))
+        replies[url] = [(200, "application/octet-stream", pdf)]
+    state = new_state([work(intro, "changed", "page")])
+    result = capture(state)
     assert sent == ["/robots.txt", intro, *([report, other] if report_first else [other, report])]
     page, *downloads = result["downloads"]
     assert page["detected_kind"] == "html"
@@ -1116,6 +1128,8 @@ def test_uncanonical_page_download_order(publisher, label, other_label, report_f
     for document in downloads:
         assert document["detected_kind"] == "pdf"
         assert not document["discovery_metadata"].get("catalog_primary_body")
+    queue = state["sites"][SITE]["catalog_frontier"]["queue"]
+    assert all(bool(job.get("expected_pdf")) == declared_pdf for job in queue[1:])
 
 
 def test_new_page_downloads_survive_html_response_and_catalog_rebuild(publisher, monkeypatch):
