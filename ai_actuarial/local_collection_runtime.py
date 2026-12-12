@@ -84,10 +84,12 @@ from ai_actuarial.report_materials import (
     backfill_materials,
     catalog_material_members,
     catalog_standalone_html_body,
+    is_full_report_download,
     material_projection_page,
     observe_report_page,
     parse_report_links,
     read_report_artifact,
+    report_download_candidate,
     report_link_base,
     report_primary_candidate,
 )
@@ -1516,6 +1518,8 @@ def _prioritize_pending_documents(
                 (item.get("discovery_metadata") or {}).get("catalog_lane") != "changed",
                 not item.get("budget_request_floor"),
                 not (item.get("discovery_metadata") or {}).get("catalog_primary_body"),
+                not (item.get("discovery_metadata") or {}).get("catalog_page_download")
+                or bool(item.get("attempts")),
                 not (item.get("discovery_metadata") or {}).get("catalog_revalidation_date"),
                 item is not catalog_retry,
                 _catalog_work_lane(item) == "changed" and item.get("kind") == "document",
@@ -3019,6 +3023,8 @@ def _capture(
         if primary:
             row.update(kind="document", title=title, expected_pdf=True)
             metadata.update(catalog_lane="changed", catalog_primary_body=True)
+        elif row["url"] in page_downloads:
+            metadata.update(catalog_lane="changed", catalog_page_download=True)
         metadata.setdefault("catalog_lane", "history")
         if current_sources and (
             cached := catalog_cached_original(current_sources.get(row["url"], []))
@@ -3603,63 +3609,107 @@ def _capture(
                     else [(href, label, "") for href, label in parser.links]
                 )
                 pdf_titles = {}
+                file_titles = {}
                 primary_titles = {}
+                page_downloads = set()
+                preferred_downloads = set()
+                hints = item.get("report_pdf_hints") or {}
+                hinted = (
+                    set(hints["urls"])
+                    if hints
+                    and hints["url"] == _canonical_url(final_url)
+                    and hints["sha256"] == hashlib.sha256(body).hexdigest()
+                    else set()
+                )
                 page_priority = None
                 queued_attachments = set()
                 late_attachments = {}
                 if item.get("kind") == "page" and (
                     intake_day
+                    or hinted
                     or (
                         site.site_id == "australia"
                         and b"content.actuaries.asn.au/resources/resource-" in body
                     )
                     or re.search(
-                        rb"application/pdf|\bdownload\s*=|<(?:object|iframe|embed)\b", body, re.I
+                        rb"\bpdf\b|\bdownload\s*=|data-download-url|<(?:object|iframe|embed)\b",
+                        body,
+                        re.I,
                     )
                 ):
                     page_title, page_language, valid_page, pdf_links = parse_report_links(
                         body,
                         _canonical_url(final_url),
                         normalize_url=_canonical_url,
-                        pdf_downloads_only=not intake_day,
+                        pdf_downloads_only=not intake_day and not hinted,
                     )
-                    if valid_page:
+                    if (
+                        intake_day
+                        or valid_page
+                        or hinted
+                        or any(link.get("pdf_declared") for link in pdf_links)
+                    ):
                         if intake_day:
                             page_priority = _collection_priority(
                                 item, body, _canonical_url(final_url), page_title, intake_day
                             )
                         for link in pdf_links:
                             target = _canonical_http_link(link_base, link["target_url"])
-                            if target is not None:
-                                if target in downloaded_pdfs and link["declared_document"]:
-                                    late_attachments.setdefault(target, link["anchor"])
-                                primary = (
-                                    intake_day
-                                    and report_primary_candidate(link, page_title, page_language)
-                                    and (
-                                        urlsplit(target).path.lower().endswith(".pdf")
-                                        or link.get("pdf_declared")
-                                        or link.get("publisher_primary")
-                                        or re.search(r"\bpdf\b", link["anchor"], re.I)
-                                    )
-                                )
-                                if primary and page_priority["lane"] == "changed":
-                                    primary_titles[target] = page_title
-                                if intake_day and not (
-                                    link.get("pdf_declared")
+                            if target is None:
+                                continue
+                            if target in hinted:
+                                pdf_titles.setdefault(target, link["anchor"])
+                                page_downloads.add(target)
+                            if target in downloaded_pdfs and (
+                                link["declared_document"] or target in hinted
+                            ):
+                                late_attachments.setdefault(target, link["anchor"])
+                            if intake_day and report_download_candidate(link, page_language):
+                                if page_priority["lane"] == "changed":
+                                    page_downloads.add(target)
+                                    if is_full_report_download(link, page_language):
+                                        preferred_downloads.add(target)
+                                if urlsplit(target).path.lower().endswith(".pdf"):
+                                    pdf_titles.setdefault(target, link["anchor"])
+                                elif not link.get("pdf_declared"):
+                                    file_titles.setdefault(target, link["anchor"])
+                            if not valid_page and not link.get("pdf_declared"):
+                                continue
+                            if (
+                                not intake_day
+                                and hinted
+                                and not (link.get("pdf_declared") or link.get("publisher_primary"))
+                            ):
+                                continue
+                            primary = (
+                                intake_day
+                                and report_primary_candidate(link, page_title, page_language)
+                                and (
+                                    urlsplit(target).path.lower().endswith(".pdf")
+                                    or link.get("pdf_declared")
                                     or link.get("publisher_primary")
-                                    or primary
-                                ):
-                                    continue
-                                pdf_titles.setdefault(
-                                    target,
-                                    (
-                                        page_title
-                                        if primary or link.get("publisher_primary")
-                                        else link["anchor"]
-                                    ),
+                                    or re.search(r"\bpdf\b", link["anchor"], re.I)
                                 )
-                        links.extend((target, title, "") for target, title in pdf_titles.items())
+                            )
+                            if primary and valid_page and page_priority["lane"] == "changed":
+                                primary_titles[target] = page_title
+                                pdf_titles[target] = page_title
+                            if intake_day and not (
+                                link.get("pdf_declared") or link.get("publisher_primary") or primary
+                            ):
+                                continue
+                            pdf_titles.setdefault(
+                                target,
+                                (
+                                    page_title
+                                    if primary or link.get("publisher_primary")
+                                    else link["anchor"]
+                                ),
+                            )
+                        links.extend(
+                            (target, title, "")
+                            for target, title in (file_titles | pdf_titles).items()
+                        )
                 if len(primary_titles) > 1:
                     primary_titles.clear()
                 parent_sha = hashlib.sha256(body).hexdigest() if preserve_budget else None
@@ -3723,6 +3773,7 @@ def _capture(
                         if (
                             period_hint
                             or expected_pdf
+                            or candidate in file_titles
                             or (intake_day and _looks_site_document(candidate, label, site))
                         ):
                             for pending in [
@@ -3735,14 +3786,17 @@ def _capture(
                                     pending_metadata = pending.setdefault("discovery_metadata", {})
                                     if not pending_metadata.get("date_hint"):
                                         pending_metadata.update(period_metadata)
-                                if expected_pdf and pending.get("kind") in {"page", "document"}:
+                                if (expected_pdf or candidate in file_titles) and pending.get(
+                                    "kind"
+                                ) in {"page", "document"}:
                                     if pending["kind"] == "page":
                                         pending.update(
                                             kind="document",
                                             title=label or pending.get("title", ""),
                                             referrer=final_url,
                                         )
-                                    pending["expected_pdf"] = True
+                                    if expected_pdf:
+                                        pending["expected_pdf"] = True
                                 if intake_day and pending.get("kind") == "document":
                                     queued_attachments.add(candidate)
                                     attach_source(
@@ -3754,7 +3808,11 @@ def _capture(
                                     )
                                 break
                         continue
-                    if expected_pdf or _looks_site_document(candidate, label, site):
+                    if (
+                        expected_pdf
+                        or candidate in file_titles
+                        or _looks_site_document(candidate, label, site)
+                    ):
                         if site.site_id == "iaa" and not _site_candidate_allowed(
                             site, candidate, label
                         ):
@@ -3817,6 +3875,12 @@ def _capture(
                             }
                         )
                         queued_urls.add(candidate)
+                preferred_downloads &= queued_attachments
+                if len(preferred_downloads) == 1:
+                    for index in range(cursor + 1, len(queue)):
+                        if queue[index]["url"] in preferred_downloads:
+                            queue.insert(cursor + 1, queue.pop(index))
+                            break
                 # Direct publication pages are useful source records; nav/list pages are not.
                 if (
                     int(item.get("depth") or 0) > 0
@@ -3891,6 +3955,7 @@ def _capture(
                                 material_round["pages"][key] = {
                                     "url": record["url"],
                                     "sha256": raw_sha,
+                                    "title": record["title"],
                                     "capture_order": capture_order,
                                     **(
                                         {"scheduled_attachments": sorted(queued_attachments)}
@@ -5551,6 +5616,17 @@ def _queue_report_recheck(site, state, queue, cursor, queued_urls, visited, *, f
                 if not insertion:
                     continue
                 page = insertion[0]
+            hints = [
+                target
+                for target, candidate in candidates.items()
+                if candidate.get("status") == "hub_title_match"
+            ]
+            if hints:
+                page["report_pdf_hints"] = {
+                    "url": url,
+                    "sha256": pending["page"]["sha256"],
+                    "urls": sorted(hints),
+                }
             queue.insert(cursor, page)
             pending["scheduled"] = dict(candidates)
             pending["scheduled_frontier"] = frontier
@@ -5577,6 +5653,7 @@ def _persist_report_observations(state, config, hub, site_id):
         if fetch["status"] == "fetched"
     }
     checked = {}
+    pdf_title_cache = {}
     frontier = (state.get("sites", {}).get(site_id) or {}).get("catalog_frontier", {})
     pending_urls = {row["url"] for row in _pending_capture_frontier(frontier)}
     waiting_sources = {
@@ -5613,6 +5690,7 @@ def _persist_report_observations(state, config, hub, site_id):
                 database_url=hub,
                 live=True,
                 capture_finished=page_finished,
+                pdf_title_cache=pdf_title_cache,
                 normalize_url=_canonical_url,
             )
             if result["page_status"] != "verified":
@@ -5626,8 +5704,22 @@ def _persist_report_observations(state, config, hub, site_id):
                 if (link["target_version_id"] is not None and link["status"] != "unavailable")
                 or (link["reason"] == "returned_html" and link["observed_sha256"])
             )
+            # A long-running download retry must not hide an already archived alternative.
+            suggestions = result.get("pdf_suggestions") or []
+            article = state.get("articles", {}).get(identity)
+            if article is not None:
+                if suggestions:
+                    article["report_pdf_suggestions"] = suggestions
+                else:
+                    article.pop("report_pdf_suggestions", None)
             if not page_finished or any(link["reason"] == "awaiting_hub_version" for link in links):
                 continue
+            # An archived title can prompt a new paired observation, never replace it.
+            hinted_urls = {
+                _canonical_url(link["target_url"])
+                for link in links
+                if link["reason"] == "version_unproven" and link["role"] == "unclassified"
+            } & {_canonical_url(row["url"]) for row in suggestions}
             waiting = {
                 _canonical_url(link["target_url"])
                 for link in links
@@ -5647,6 +5739,8 @@ def _persist_report_observations(state, config, hub, site_id):
                     observation.setdefault("waiting", {})[identity] = pending
                     waiting_sources[identity] = pending
                 pending["targets"] = sorted(set(pending["targets"]) | waiting)
+                for url in sorted(hinted_urls & waiting):
+                    pending["candidates"].setdefault(url, {"status": "hub_title_match", "url": url})
                 pending["candidates"].update(
                     {
                         url: fetches[url]
@@ -8731,6 +8825,15 @@ def _catalog_frontier(inventory, capture_state, current_sources, date_text):
             previous = saved.get("discovery_metadata") or {}
             if previous.get("catalog_attachment_sources"):
                 metadata["catalog_attachment_sources"] = previous["catalog_attachment_sources"]
+                if saved.get("kind") == "document" or saved.get("expected_pdf"):
+                    item.update(kind="document", title=saved["title"])
+                if saved.get("expected_pdf"):
+                    item["expected_pdf"] = True
+            if saved.get("report_pdf_hints"):
+                item["report_pdf_hints"] = saved["report_pdf_hints"]
+            if previous.get("catalog_page_download"):
+                item.update(kind="document", title=saved["title"])
+                metadata.update(catalog_lane="changed", catalog_page_download=True)
             if previous.get("catalog_primary_body"):
                 item.update(kind="document", title=saved["title"], expected_pdf=True)
                 metadata.update(catalog_lane="changed", catalog_primary_body=True)
@@ -8748,6 +8851,7 @@ def _catalog_frontier(inventory, capture_state, current_sources, date_text):
         row
         for row in pending.values()
         if _catalog_priority_body(row)
+        or (row.get("discovery_metadata") or {}).get("catalog_page_download")
         or not (row.get("discovery_metadata") or {}).get("catalog_revalidation_date")
     )
     frontier.sort(key=lambda item: pending_order.get(_queue_identity(item), len(pending_order)))
@@ -9848,6 +9952,14 @@ def _run_site(
     if not preview:
         try:
             rechecks = _persist_report_observations(state, config, hub, site_id)
+            for article in captured["downloads"]:
+                if suggestions := article.get("report_pdf_suggestions"):
+                    evidence.append(
+                        f"PDF title matches for review, {article['url']}: "
+                        + ", ".join(
+                            f"Hub {row['version_id']} ({row['score']:.0%})" for row in suggestions
+                        )
+                    )
             if rechecks:
                 evidence.append(
                     f"Report attachments queued for source re-verification: {rechecks}."

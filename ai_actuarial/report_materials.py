@@ -8,6 +8,7 @@ import json
 import re
 import unicodedata
 from contextlib import closing
+from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -18,8 +19,14 @@ from pypdf.errors import PyPdfError
 
 from . import content_hub as hub
 from .source_portals import canonical_collection_host
+from .source_registry import PENDING_KEY, resolve_source, source_sql
 
 _DOCUMENT = re.compile(r"\.(?:pdf|docx?|pptx?|xlsx?|rtf|txt)(?:$|[/?&#])|dl_file\.php", re.I)
+_DOWNLOAD_ROUTE_SUFFIXES = {"", ".asp", ".aspx", ".cfm", ".cgi", ".jsp", ".php"}
+_REPORT_ANCHOR = re.compile(
+    r"(?:(?:download|read|view) (?:the )?(?:full )?|full )" r"(?:report|paper)(?:\s*\(?pdf\)?)?",
+    re.I,
+)
 _PDF = re.compile(r"\bpdf\b", re.I)
 _PDF_FILENAME = re.compile(r"[^/\\]+\.pdf", re.I)
 _DIALOGUE_MONTH = re.compile(
@@ -119,6 +126,7 @@ def _body_anchors(regions, *, full_page, publisher_cards=()):
         section = ""
         for el in region.xpath(
             ".//h2|.//h3|.//h4|.//a[@href]|.//object[@data]|.//iframe[@src]|.//embed[@src]"
+            "|.//button[@data-download-url or @data-pdf-url]"
         ):
             navigation = _inside_navigation(el, full_page=full_page)
             if el.tag in {"h2", "h3", "h4"}:
@@ -132,6 +140,8 @@ def _body_anchors(regions, *, full_page, publisher_cards=()):
 
 def _attachment_reference(node, page_url, base):
     href = node.get("href") or node.get("data") or node.get("src")
+    if node.tag == "button":
+        href = node.get("data-pdf-url") or node.get("data-download-url")
     if not href or href.startswith("#"):
         return None
     target = _url(href, base=base)
@@ -142,7 +152,31 @@ def _pdf_declaration(node):
     mime = (node.get("type") or "").partition(";")[0].strip().lower()
     filename = (node.get("download") or "").strip() if node.tag == "a" else ""
     pdf_filename = filename if _PDF_FILENAME.fullmatch(filename) else ""
-    return mime == "application/pdf" or bool(pdf_filename), pdf_filename
+    return mime == "application/pdf" or bool(pdf_filename or node.get("data-pdf-url")), pdf_filename
+
+
+def _pdf_action(node, target, label):
+    # Explicit file controls only. Do not guess a download from arbitrary prose or run JS.
+    path = urlsplit(target).path.lower()
+    if path.endswith(".pdf"):
+        # Ordinary anchors already carry a document URL. Keep archived evidence stable.
+        return node.tag != "a"
+    if node.tag not in {"a", "button"} or re.search(r"\.(?:docx?|xlsx?|pptx?|zip|html?)$", path):
+        return False
+    if (
+        node.tag == "button"
+        and node.get("data-download-url")
+        and re.fullmatch(r"download (?:the )?(?:full )?(?:report|paper)", label, re.I)
+    ):
+        return True
+    return bool(
+        re.fullmatch(
+            r"(?:(?:download|view|open|read)\s+(?:the\s+)?(?:full\s+)?(?:report\s+|paper\s+)?)?"
+            r"\(?pdf\)?(?:\s+(?:file|document))?|下载\s*(?:报告|全文)?\s*pdf|pdf\s*下载",
+            label,
+            re.I,
+        )
+    )
 
 
 def _australian_report_pdf(url):
@@ -307,12 +341,21 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
             continue
         href, target = reference
         soa_title = soa_cards.get(el)
-        label = soa_title or _text(el.text_content() or el.get("title"))[:500]
+        label = (
+            soa_title
+            or (_text(el.text_content()) or _text(el.get("aria-label") or el.get("title")))[:500]
+        )
         if soa_title:
             section = "Download Materials"
         mime = el.get("type", "")
         pdf_declared, pdf_filename = _pdf_declaration(el)
-        pdf_declared = pdf_declared or bool(soa_title)
+        pdf_declared = pdf_declared or bool(soa_title) or _pdf_action(el, target, label)
+        download_name = el.get("download") if el.tag == "a" else None
+        opaque_download = (
+            (download_name is not None or (el.tag == "button" and el.get("data-download-url")))
+            and Path(urlsplit(target).path).suffix.lower() in _DOWNLOAD_ROUTE_SUFFIXES
+            and (not Path(download_name or "").suffix or _DOCUMENT.search(download_name))
+        )
         publisher_cta = (
             el.tag == "a"
             and valid_page
@@ -354,6 +397,7 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
                 ),
                 **({"publisher_primary": True} if publisher_primary else {}),
                 **({"soa_report_card": True} if soa_title else {}),
+                **({"opaque_download": True} if opaque_download else {}),
                 **({"pdf_declared": True} if pdf_declared else {}),
                 **({"download_filename": pdf_filename} if pdf_filename else {}),
             }
@@ -378,6 +422,75 @@ def catalog_standalone_html_body(raw, page_url, markdown, *, normalize_url=None)
         and paragraph in text
     }
     return len(paragraphs) >= 2
+
+
+def _publisher_pdfs(cursor, publisher):
+    """Read only present, non-excluded PDF titles. Respect version-level attribution overrides."""
+    cursor.execute(
+        "WITH files AS (SELECT content_version_id AS version_id, "
+        "url_value_json::jsonb #>> '{}' AS url, raw_sha256 AS sha256, NULL::text AS source_site "
+        "FROM content_versions v JOIN content_blobs b ON b.sha256 = v.blob_sha256 "
+        "WHERE b.availability = 'present' AND NOT EXISTS (SELECT 1 FROM excluded_urls x "
+        "WHERE x.url_identity_sha256 = v.url_identity_sha256)) "
+        "SELECT DISTINCT f.version_id, f.url, f.sha256, t.payload_value_json::jsonb #>> '{}' AS title "
+        "FROM files f JOIN source_file_observations o ON o.content_version_id = f.version_id "
+        "JOIN text_variants t ON t.content_version_id = f.version_id "
+        "AND t.source_snapshot_id = o.source_snapshot_id AND t.field_name = 'title' "
+        "AND NOT t.payload_is_null WHERE o.deleted_at_json = 'null' AND o.availability = 'present' "
+        "AND (o.legacy_metadata_json::jsonb->>'detected_kind' = 'pdf' OR "
+        "o.legacy_metadata_json::jsonb->>'content_type' ILIKE 'application/pdf%%' OR "
+        "split_part(f.url, '?', 1) ILIKE '%%.pdf') "
+        f"AND {source_sql()} = %s",
+        (publisher,),
+    )
+    return [dict(row) for row in cursor.fetchall()]
+
+
+def _rank_pdf_titles(title, rows):
+    expected = _title(title)
+    years = re.findall(r"(?:19|20)[0-9]{2}", expected)
+    ranked = {}
+    for row in rows:
+        candidate = _title(row["title"] or "")
+        if not 0.75 * len(expected) <= len(candidate) <= 1.34 * len(expected):
+            continue
+        other_years = re.findall(r"(?:19|20)[0-9]{2}", candidate)
+        if years and other_years and years != other_years:
+            continue
+        matcher = SequenceMatcher(None, expected, candidate, autojunk=False)
+        if matcher.quick_ratio() < 0.86 or (score := matcher.ratio()) < 0.86:
+            continue
+        key = row["version_id"]
+        if key not in ranked or (score, row["title"]) > (
+            ranked[key]["score"],
+            ranked[key]["title"],
+        ):
+            ranked[key] = {**row, "score": score}
+    return sorted(ranked.values(), key=lambda row: (-row["score"], row["version_id"]))
+
+
+def _pdf_suggestions(cursor, root, page, title, cache):
+    """Hints never supply fetch evidence or grant a material identity."""
+    if not 12 <= len(_title(title)) <= 300:
+        return []
+    publisher = resolve_source(
+        cursor.connection, url=page["url"], raw_source=None, raw_sha256=page["sha256"]
+    )
+    if publisher == PENDING_KEY:
+        return []
+    if publisher not in cache:
+        cache[publisher] = _publisher_pdfs(cursor, publisher)
+    suggestions = []
+    for row in _rank_pdf_titles(title, cache[publisher])[:10]:
+        if row["url"] == page["url"] or not _url(row["url"]):
+            continue
+        raw, _ = _read_raw(root, _version(cursor, row))
+        if _kind(raw) != "pdf":
+            continue
+        suggestions.append({**row, "score": round(row["score"], 4), "source_key": publisher})
+        if len(suggestions) == 5:
+            break
+    return suggestions
 
 
 def _version(cursor, source):
@@ -470,9 +583,9 @@ def _primary_anchor(link, title):
     return (
         link.get("publisher_primary")
         or _title(link["anchor"]) == _title(title)
+        or _REPORT_ANCHOR.fullmatch(link["anchor"])
         or re.fullmatch(
-            r"(?:(?:download|read|view) (?:the )?(?:full )?|full )"
-            r"(?:report|paper)(?:\s*\(?pdf\)?)?",
+            r"(?:download|open|view|read) pdf(?: (?:file|document))?|下载(?:报告|全文)?\s*pdf|pdf\s*下载",
             link["anchor"],
             re.I,
         )
@@ -491,6 +604,21 @@ def _attachment_role(link, page_language):
         return "related"
     if re.search(r"\b(?:appendix|supplement|data table|spreadsheet)\b|附录|补充材料", label):
         return "attachment"
+
+
+def report_download_candidate(link, page_language):
+    """Prioritize the page's own files without promoting them to primary bodies."""
+    return (
+        link.get("pdf_declared")
+        or link.get("opaque_download")
+        or _DOCUMENT.search(link["target_url"])
+    ) and _attachment_role(link, page_language) in {None, "attachment", "translation"}
+
+
+def is_full_report_download(link, page_language):
+    return bool(_REPORT_ANCHOR.fullmatch(link["anchor"])) and not _attachment_role(
+        link, page_language
+    )
 
 
 def report_primary_candidate(link, page_title, page_language):
@@ -834,7 +962,7 @@ def _candidate_links(
                 **{
                     key: val
                     for key, val in anchor.items()
-                    if key not in {"anchor_language", "declared_document"}
+                    if key not in {"anchor_language", "declared_document", "opaque_download"}
                 },
                 **({"pdf_language": pdf_language} if pdf_language else {}),
                 **({"anchor_language": anchor_language} if language_conflict else {}),
@@ -876,6 +1004,7 @@ def observe_report_page(
     schema=hub.HUB_SCHEMA,
     live=False,
     capture_finished=True,
+    pdf_title_cache=None,
     apply=False,
     normalize_url=None,
 ):
@@ -898,8 +1027,25 @@ def observe_report_page(
             evidence = _candidate_links(
                 cursor, root, page, title, language, valid_page, anchors, fetches, normalize_url
             )
+
+            def find_suggestions():
+                if not live:
+                    return []
+                return _pdf_suggestions(
+                    cursor,
+                    root,
+                    page,
+                    title or source.get("title", ""),
+                    pdf_title_cache if pdf_title_cache is not None else {},
+                )
+
             if not evidence:
-                return {"changed": False, "links": [], "page_status": check}
+                return {
+                    "changed": False,
+                    "links": [],
+                    "page_status": check,
+                    "pdf_suggestions": find_suggestions(),
+                }
             writing = live or apply
             if writing:
                 # Assignment and revision order share a lock so committed revisions cannot overtake.
@@ -1003,6 +1149,7 @@ def observe_report_page(
                     )
             if not writing:
                 return {"changed": False, "links": evidence, "page_status": check}
+            suggestions = find_suggestions() if confirmed is None else []
             added = []
             for link in evidence:
                 key = hashlib.sha256(
@@ -1034,6 +1181,7 @@ def observe_report_page(
         connection.commit()
         return {
             "changed": bool(added or members or aliases),
+            "pdf_suggestions": suggestions,
             "links": evidence,
             "page_status": check,
         }
