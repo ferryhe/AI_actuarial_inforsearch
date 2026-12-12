@@ -38,6 +38,20 @@ class SourcePortal:
         return self.extraction_site_id or self.site_ids[0]
 
 
+SIA_FAC_ENTRY_LINKS = (
+    {
+        "url": "https://www.sia-attuari.it/corsi_fac.htm",
+        "title_zh": "当年 FAC 课程",
+        "title_en": "Current FAC courses",
+    },
+    {
+        "url": "https://www.sia-attuari.it/corsi_fac_archivio.htm",
+        "title_zh": "FAC 历史档案",
+        "title_en": "FAC course archive",
+    },
+)
+SIA_FAC_URLS = tuple(entry["url"] for entry in SIA_FAC_ENTRY_LINKS)
+
 SOA_AI_ENTRY_LINKS = (
     {
         "url": "https://www.soa.org/programs/ai-resources/",
@@ -58,6 +72,8 @@ SOA_AI_ENTRY_LINKS = (
 SOA_AI_OLD_TOPIC_URL = "https://www.soa.org/research/topics/artificial-intelligence-topic-landing/"
 
 
+RETIRED_PORTAL_KEYS = frozenset({"istituto-historical-site"})
+RETIRED_SITE_IDS = frozenset({"istituto-italiano-degli-attuari"})
 SOURCE_PORTALS = (
     SourcePortal(
         "soa-research-topics",
@@ -177,6 +193,18 @@ SOURCE_PORTALS = (
         "Italian National Council of Actuaries",
         "意大利精算师协会发布的资料入口。",
         "Materials published by the Italian National Council of Actuaries.",
+    ),
+    SourcePortal(
+        "sia-fac",
+        SIA_FAC_URLS[0],
+        ("sia-italy",),
+        SIA_FAC_URLS,
+        "FAC 继续教育课程与历史档案",
+        "FAC continuing education and archives",
+        "意大利精算培训机构（SIA）",
+        "Sviluppo Iniziative Attuariali S.r.l. (SIA)",
+        "SIA 当年及历年公开课程大纲、讲义和配套资料。历史文献按原件署名标注归属。",
+        "Current and archived FAC programmes, teaching materials and supporting documents hosted by SIA.",
     ),
     SourcePortal(
         "europe-papers",
@@ -390,12 +418,12 @@ SOURCE_PORTALS = (
         "https://www.blackactuaries.org/",
         ("iaba",),
         ("https://www.blackactuaries.org/",),
-        "官方入口与年会资料",
-        "Official Site and Annual Meeting Materials",
+        "季刊、年会与专业活动",
+        "Quarterly Journal, Annual Meeting and Professional Events",
         "国际黑人精算师协会（IABA）",
         "International Association of Black Actuaries (IABA)",
-        "IABA 官网与可核实归属的公开年会资料。采集记录列出发现、补件和实际入库日。",
-        "IABA's official site and attributable public annual meeting materials. Run logs show discoveries, supplements and actual intake dates.",
+        "IABA 季刊《Voices of IABA》、公开年会资料及专业活动。",
+        "Voices of IABA, public annual meeting materials and professional events.",
     ),
     SourcePortal(
         "eaa-official-site",
@@ -408,18 +436,6 @@ SOURCE_PORTALS = (
         "European Actuarial Academy (EAA)",
         "EAA 公开课程、讲稿、议程及会议材料。采集记录列出栏目变化和实际入库日。",
         "Public EAA courses, presentations, programs and conference materials. Run logs show catalog changes and actual intake dates.",
-    ),
-    SourcePortal(
-        "istituto-historical-site",
-        "http://www.italian-actuaries.org/",
-        ("istituto-italiano-degli-attuari",),
-        ("http://www.italian-actuaries.org/",),
-        "历史入口（待核实）",
-        "Historical Site (Pending Verification)",
-        "意大利精算师研究所",
-        "Istituto Italiano degli Attuari",
-        "意大利精算师研究所旧站。轮换记录保留占位页、目录恢复和未入库原因。",
-        "Historical Italian Actuarial Institute site. Rotation logs record placeholder pages, directory recovery and reasons for zero intake.",
     ),
     SourcePortal(
         "colombia-official-site",

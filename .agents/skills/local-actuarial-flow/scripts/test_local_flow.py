@@ -91,10 +91,17 @@ def failed_receipt(day, site):
 class LocalFlowTests(unittest.TestCase):
     def test_six_site_rotation_covers_all_32_in_any_seven_dates_including_dst_weeks(self):
         self.assertEqual(len(flow.SITES), 32)
-        for start in (date(2026, 3, 5), date(2026, 10, 29), date(2026, 10, 25)):
+        for start in (
+            date(2026, 3, 5),
+            date(2026, 10, 29),
+            date(2026, 10, 25),
+            date(2026, 12, 13),
+            date(2027, 3, 11),
+        ):
             plans = [flow.make_plan(start + timedelta(days=i)) for i in range(7)]
             planned = {site for plan in plans for site in plan["baseline_sites"]}
             self.assertEqual(len(planned), 32)
+            self.assertEqual(planned, set(flow.scheduled_sites(start)))
             self.assertTrue(all(len(plan["baseline_sites"]) == 6 for plan in plans))
             self.assertTrue(all(len(plan["items"]) == 6 for plan in plans))
         self.assertTrue(
@@ -141,6 +148,20 @@ class LocalFlowTests(unittest.TestCase):
             retried.update(plan["extra_retry_sites"])
             self.assertLessEqual(len(plan["extra_retry_sites"]), 2)
         self.assertEqual(set(flow.SITES) - flow.HELD_SITES, retried)
+
+    def test_retries_use_active_slots_and_keep_retired_receipts_readable(self):
+        first = date(2026, 12, 15)
+        prior = first - timedelta(days=1)
+        receipts = history(
+            failed_receipt(date(2026, 12, 9), "istituto-italiano-degli-attuari"),
+            *(failed_receipt(prior, site) for site in flow.ACTIVE_SITES),
+        )
+        retried = set()
+        for offset in range(32):
+            plan = flow.make_plan(first + timedelta(days=offset), receipts)
+            retried.update(plan["extra_retry_sites"])
+            self.assertLessEqual(len(plan["extra_retry_sites"]), 2)
+        self.assertEqual(set(flow.ACTIVE_SITES), retried)
 
     def test_receipts_deduplicate_identical_files_and_reject_conflicts_or_v1(self):
         day = date(2026, 10, 25)

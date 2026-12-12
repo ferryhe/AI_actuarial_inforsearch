@@ -4,6 +4,18 @@
 - 采集后在 Hub 按已核实的机构检索相近标题，排除年份冲突，读取并核对原件。候选列在本机文章的 report_pdf_suggestions 和采集回执中。网页内已有同一地址时可发起版本复查，只有标题相似时不自动合并。未补采历史或切换线上运行副本。
 - 修改 local_collection_runtime.py、report_materials.py 和三个对应测试文件。本机 Black、isort、Ruff 和差异检查通过。独立测试模拟磁盘余量后通过 79 项，另 21 项缺 POSTGRES_TEST_URL，新增数据库集成用例也需由 CI 验证。后续在测试库运行 python -m pytest tests/test_report_materials.py tests/test_collection_catalog.py tests/test_collection_priority_recovery.py。原检出状态文件和四个未跟踪目录保留。
 
+## 2026-12-12 SIA 双目录与历史补采 · PR #542
+
+- 独立来源 sia-italy 共用一张 sia-fac 卡。当年课程与历史档案分开比较，首次发现进入历史队列。旧研究所回执维持原归属。切换后 32 个监控项、30 张来源卡，12 月 13 日 EAA、14 日 SIA。
+- 核实两个官网目录的 14 和 175 个不同链接。源代码测试覆盖重复回放、跨目录去重和混合周排期。目录盘点不代表生产 Hub 已入库，实际结果按冻结版切换后的原始快照、两站回执核实。
+- 本地前端 12 项、构建及中英桌面与手机冒烟通过。测试进程模拟充足容量后 287 项通过，另 70 项依赖 POSTGRES_TEST_URL，需检查新提交的 CI。
+
+## 2026-12-12 IABA 资料扩展与意大利研究所旧站退役
+
+- 来源轮换自 12 月 13 日起按 31 项排期，继续每天六项，EAA 首日仍在列。保留旧回执和历史排期，退役来源不再进入公开列表、重试和研究队列。意大利协会保留。
+- IABA 增加季刊文章、整期 PDF 与专业活动目录。SIA 可独立评估，不替代研究所。上线仍须更新两站及本机冻结版本，核对 29 张卡、31 个采集项和既有存档。
+- 本地离线与模拟容量测试通过。PostgreSQL 集成依赖专用 POSTGRES_TEST_URL，交由独立 CI 验证。
+
 ## 2026-12-11 来源动态与周报阅读汇总
 
 - AI_actuarial_inforsearch `codex/source-collection-summaries` 把每日汇总放进原来源动态。默认日期来自公开更新，日期和来源浏览共用原入口。入库清单按美东日期和当前精确版本的首次入库分组，保留原发日期证据和已核实的基线后标记。

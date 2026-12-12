@@ -18,6 +18,8 @@ from ai_actuarial.api.services.weekly_updates import (
 from ai_actuarial.publication_dates import reviewed_catalog_publication_date
 from ai_actuarial.shared_runtime import get_categories_config_path, load_yaml, parse_int_clamped
 from ai_actuarial.source_portals import (
+    RETIRED_PORTAL_KEYS,
+    SIA_FAC_ENTRY_LINKS,
     SOA_AI_ENTRY_LINKS,
     SOURCE_PORTAL_URLS,
     SOURCE_PORTALS,
@@ -379,6 +381,7 @@ def source_portal_daily_intake(*, db_path: str, day: date) -> dict[str, Any]:
                 "SELECT portal_key FROM source_portal_updates WHERE acquired_on = ?",
                 (acquired_on,),
             ).fetchall()
+            if key not in RETIRED_PORTAL_KEYS
         }
         if not keys:
             return {"intake": {}}
@@ -439,6 +442,8 @@ def list_source_portals(
             "SELECT portal_key, official_url, title_zh, title_en, institution_zh, institution_en, "
             "overview_zh, overview_en, sort_order FROM source_portal_cards ORDER BY sort_order, portal_key"
         ).fetchall()
+        # Historical cards and their updates remain in storage after retirement.
+        card_rows = [row for row in card_rows if row[0] not in RETIRED_PORTAL_KEYS]
         update_rows = storage._conn.execute(
             "SELECT portal_key, acquired_on, description_zh, description_en, ai_discovery_json "
             "FROM source_portal_updates ORDER BY portal_key, acquired_on DESC"
@@ -474,6 +479,8 @@ def list_source_portals(
     for card in cards:
         if card["portal_key"] == "soa-artificial-intelligence":
             card["entry_links"] = list(SOA_AI_ENTRY_LINKS)
+        elif card["portal_key"] == "sia-fac":
+            card["entry_links"] = list(SIA_FAC_ENTRY_LINKS)
     by_key = {card["portal_key"]: card for card in cards}
     for row in update_rows:
         card = by_key.get(str(row[0]))

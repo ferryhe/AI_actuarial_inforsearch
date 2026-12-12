@@ -419,16 +419,15 @@ sites:
   exclude_keywords:
   - news letter
   - newsletter
-- name: Istituto Italiano degli Attuari
-  url: http://www.italian-actuaries.org/
+- name: Sviluppo Iniziative Attuariali (SIA, Italy)
+  url: https://www.sia-attuari.it/corsi_fac.htm
   keywords:
   - intelligenza artificiale
   - apprendimento automatico
-  - apprendimento profondo
+  - machine learning
   - intelligenza artificiale generativa
-  - modello linguistico di grandi dimensioni
+  - ingegneria dei prompt
   exclude_keywords:
-  - news letter
   - newsletter
 - name: Instituto de Actuarios Españoles (Spain)
   url: https://www.actuarios.org/
