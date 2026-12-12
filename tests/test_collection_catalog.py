@@ -3153,7 +3153,11 @@ def test_daily_planned_collection_stays_unrecorded_with_only_observation(
                 )
                 if scope.format == "file"
                 else (
-                    b'<main id="content"><a href="/events/2026-annual-meeting/">Annual Meeting</a></main>',
+                    (
+                        b'<main id="content"><a href="/voices-of-iaba/when-numbers-meet-impact-2/">Read More</a></main>'
+                        if scope.url.endswith("/voices-of-iaba/")
+                        else b'<main id="content"><a href="/events/2027-annual-meeting/">Annual Meeting</a></main>'
+                    ),
                     {"content-type": "text/html"},
                 )
             )
@@ -3199,7 +3203,8 @@ def test_daily_planned_collection_stays_unrecorded_with_only_observation(
             == 0
         )
         receipt = json.loads(capsys.readouterr().out)
-        assert len(requested) == len(set(requested)) == len(responses) == 3
+        assert len(requested) == len(scopes)
+        assert set(requested) == set(responses)
         [run] = receipt["catalog_runs"]
         assert run["status"] == "complete" and run["observation_only"]
         assert "material_events" not in run
