@@ -2,11 +2,11 @@
 
 ## 当前实现状态（2026-10-25）
 
-跟踪源码现含 32 项 bounded discovery、URL/SHA 版本化 Hub v3 live-capture、Luna/high 双语分类和三类日期补全、两目标独立文章写入与原生 KB/Ready 以及可恢复 v2 回执。代码和隔离测试通过后仍需 fresh review 与 IAA/CAS 低流量真实验收；这份设计记录中标为“待实现”的旧叙述只代表历史审计时状态。当前命令、配置和 pilot 次序见 [本机运行指南](runtime.zh-CN.md)。生产 automation 不由 CLI 修改。
+跟踪源码现含 31 项 bounded discovery、URL/SHA 版本化 Hub v3 live-capture、Luna/high 双语分类和三类日期补全、两目标独立文章写入与原生 KB/Ready 以及可恢复 v2 回执。代码和隔离测试通过后仍需 fresh review 与 IAA/CAS 低流量真实验收；这份设计记录中标为“待实现”的旧叙述只代表历史审计时状态。当前命令、配置和 pilot 次序见 [本机运行指南](runtime.zh-CN.md)。生产 automation 不由 CLI 修改。
 
 ## 每轮与日报
 
-用户确认的目标是每日轮换 32 个监控项：helper 按固定 America/New_York 日期锚点，每天取六个 baseline，最多再选两个不同站点做历史失败重试。连续任意七个自然日的六项 baseline 覆盖全部 32 项；这是计划覆盖，未运行站点不能算成功。没有同日运行输出时，缺回执只表示未见回执；有 `--runtime-output` 时，日报可区分执行中断且缺回执与运行明细中未见的计划站点。候选运行代码用 2026-12-02 作为新版轮转日期边界。Istituto、IABA 和 EAA 在原有位置执行各自的栏目规则。更早的记录保留当时的 `hold` 或 `monitor_only`。日计划目标为美东 06:00，09:00 日报覆盖前一美东自然日。日期而非 UTC 经过小时推进，因此跨 DST 不重复或跳过计划日。单站失败不减少其余 baseline，也不改变未来日期轮换。
+自 2026-12-13 起轮换 31 个监控项。helper 按固定 America/New_York 日期锚点，每天取六个 baseline，最多再选两个不同站点做历史失败重试。连续任意七个自然日的六项 baseline 覆盖全部 31 项；这是计划覆盖，未运行站点不能算成功。没有同日运行输出时，缺回执只表示未见回执；有 `--runtime-output` 时，日报可区分执行中断且缺回执与运行明细中未见的计划站点。候选运行代码用 2026-12-02 作为新版轮转日期边界。IABA 和 EAA 按各自的栏目规则执行。Istituto 仅保留历史记录。更早的记录保留当时的 `hold` 或 `monitor_only`。日计划目标为美东 06:00，09:00 日报覆盖前一美东自然日。日期而非 UTC 经过小时推进，因此跨 DST 不重复或跳过计划日。单站失败不减少其余 baseline，也不改变未来日期轮换。
 
 流程目标如下。粗线外的站点脚本仅提供本仓库现有证据；适配器和持久调度尚待实现。
 
@@ -66,7 +66,7 @@ flowchart LR
 
 实施建议按顺序进行：
 
-1. 为 IFoA 配置无 `www` canonical 入口并保留旧 `www` PDF 来源别名；Istituto 先保持 hold，低频确认是否恢复或换权威源。按 32 个监控项完善 robots、分页、附件、host 白名单和限速检查。
+1. 为 IFoA 配置无 `www` canonical 入口并保留旧 `www` PDF 来源别名；Istituto 旧站已退役。按现行清单完善 robots、分页、附件、host 白名单和限速检查。
 2. 将候选统一成单站独立结果：规范 URL、站点 ID、文件 URL、last-modified（若有）、候选类型、过滤理由、SHA、下载与解析状态。分页或完整 sitemap 扫描只应在真正存在 lastmod 游标时按游标增量；无游标站使用有界重扫，依靠幂等身份去重。
 3. 建立 local Hub/source adapters，拆开抓取、存原件、Markdown、双语生成/导入、分类/日期缺口、AI 候选与 JSON 日报输出，每阶段写可续跑回执。先 parameterize 现有生成/导入 simple-runner，避免耦合固定历史操作路径。
 4. 建立国内与海外两个增量 serving adapters。明确 upsert identity、文章/正文创建、缺口和删除处理；每目标独立验收文章、metadata、chunks、KB/Ready 和 native acknowledgement，任何一边失败不得以另一边成功代替。

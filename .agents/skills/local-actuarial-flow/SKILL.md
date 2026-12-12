@@ -1,11 +1,11 @@
 ---
 name: local-actuarial-flow
-description: 规划和核查本仓库 32 个精算资料监控项的每日轮换、Hub 入库、双语分类、回执与两站同步。供本机和服务器核查原站发布日期、网页变化及周报的新发布与历史补录。
+description: 规划和核查本仓库 31 个精算资料监控项的每日轮换、Hub 入库、双语分类、回执与两站同步。供本机和服务器核查原站发布日期、网页变化及周报的新发布与历史补录。
 ---
 
 # 本机精算资料采集流程
 
-先读 [本机运行指南](references/runtime.zh-CN.md) 和 [工作流与改造边界](references/workflow.zh-CN.md)；修复单项来源时读 [32 项目录](references/sites.zh-CN.md)，实现或读取回执时读 [每日回执、失败队列与日报合同](references/receipts.zh-CN.md)。独立调查公开来源页面或附件时，按 [web-listening 探索工具说明](references/web-listening-exploration.zh-CN.md) 使用隔离版本；其证据不等于每日采集成功。
+先读 [本机运行指南](references/runtime.zh-CN.md) 和 [工作流与改造边界](references/workflow.zh-CN.md)；修复单项来源时读 [监控目录](references/sites.zh-CN.md)，实现或读取回执时读 [每日回执、失败队列与日报合同](references/receipts.zh-CN.md)。独立调查公开来源页面或附件时，按 [web-listening 探索工具说明](references/web-listening-exploration.zh-CN.md) 使用隔离版本；其证据不等于每日采集成功。
 
 ## 网页和周报的时效核查
 
@@ -18,7 +18,7 @@ description: 规划和核查本仓库 32 个精算资料监控项的每日轮换
 
 ## 离线 helper
 
-`scripts/local_flow.py` 仅读取最终 v2 JSON 回执、给出每日轮换计划、日报和最多两项研究建议。它不访问网站、运行采集器、写 Hub/两站，也不写 case ledger 或启用 Scheduler。基线是美东每日 06:00 固定六项；失败重试最多另加两个不同监控项。连续七个自然日计划覆盖 32 个监控项，但计划覆盖不证明实际执行或成功。当前轮转执行全部 32 项的栏目观察。IABA、EAA 和 Istituto 保留独立位置。旧日计划和回执继续按当时的结构监测或暂停展示。
+`scripts/local_flow.py` 仅读取最终 v2 JSON 回执、给出每日轮换计划、日报和最多两项研究建议。它不访问网站、运行采集器、写 Hub/两站，也不写 case ledger 或启用 Scheduler。基线是美东每日 06:00 固定六项；失败重试最多另加两个不同监控项。2026-12-13 起每日轮换覆盖 31 个活动监控项，每七天排遍一次。IABA 和 EAA 继续采集，Istituto 旧站退出轮换和重试。计划覆盖不证明采集成功。旧日计划和回执继续按当时的结构监测或暂停展示。
 
 ```powershell
 python .agents/skills/local-actuarial-flow/scripts/local_flow.py plan --date 2026-10-25 --receipts reports/local-automation-state/receipts --json

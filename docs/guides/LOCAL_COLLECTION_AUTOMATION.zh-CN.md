@@ -1,8 +1,8 @@
 # 本机资料轮换采集与日报规划
 
-新增的 `$local-actuarial-flow` skill 汇总 32 个监控项（入口 hostname 去重 29 个）的脚本审计、每日轮换和美东日报合同。目标是美东每日 06:00 排六个固定 baseline，最多另排两个 distinct 失败补采；任何连续七天的计划 baseline 均覆盖全部 32 项。美东 09:00 报告前一自然日，逐站标出真实成功、partial、failed、not_run 或 hold，并列最近七日计划与实际覆盖。IABA/EAA 是结构检查 `monitor_only`；Istituto 保留轮换位置但 `hold`。这些是离线计划，不运行采集、不接 Hub/线上两站，也不创建或启用 Scheduler。历史 `reports/` 操作脚本只在忽略的本机报告目录中，未跟踪进新 clone；skill references 说明可复用边界和待实现接点。
+自 2026-12-13 起，31 个监控项对应 29 张公开来源卡。美东每日 06:00 轮换六项，最多另排两个不同站点补采。七天计划覆盖全部活动项。每日 09:00 核对前一天的实际回执。IABA 跟踪季刊、年会和专业活动，EAA 继续采集培训和会议。意大利研究所旧站退出轮换、重试和公开列表，原始记录留存。意大利精算师协会继续单独采集。部署后需同步切换本机冻结采集与日报版本，验证新预检字段 all_active_registry_actions_match_offline_contract 和 all_active_site_skills_have_source_cards。
 
-全链路建议、每站风险/改造建议、JSON 回执合同与当前阻塞见 [skill](../../.agents/skills/local-actuarial-flow/SKILL.md) 及其 references。最近的站点入口 probe 只测各站一个入口：30 个收到响应，IFoA 的已配置 `www` 入口 503 但规范无 `www` 入口可达，Istituto 返回 placeholder/demo。单个入口响应不代表附件、正文或覆盖完整。
+全链路建议、每站风险/改造建议、JSON 回执合同与当前阻塞见 [skill](../../.agents/skills/local-actuarial-flow/SKILL.md) 及其 references。历史站点入口 probe 只测各站一个入口：30 个收到响应，IFoA 的已配置 `www` 入口 503 但规范无 `www` 入口可达，Istituto 返回 placeholder/demo。单个入口响应不代表附件、正文或覆盖完整。
 
 两站服务器 2026-10-25 的只读配置显示 `Scheduled Collection=false`；本机 Docker 未启动，无法连接 local Hub。必须先完成 source/Hub adapters、固定历史路径的双语 runner 参数化、按任一规范 AI 类别注释而非单类/关键词筛选，以及国内/海外独立增量发布和 Ready 验收，才可评估真实启用。旧 `replace_articles.py` 是清空式替换，禁止用于周期更新；旧全局噪音规则也会误删 25 类范围内教育/考试/会议资料。详见 skill references。
 

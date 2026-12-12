@@ -56,6 +56,9 @@ SITES = (
 )
 ROTATION_ANCHOR = date(2026, 10, 25)
 CATALOG_START = date(2026, 12, 2)
+# SITES retains historical IDs for receipt validation and pre-retirement reports.
+RETIREMENT_DATE = date(2026, 12, 13)
+ACTIVE_SITES = tuple(site for site in SITES if site != "istituto-italiano-degli-attuari")
 BASELINE_SIZE = 6
 MAX_EXTRA_RETRIES = 2
 HELD_SITES = {"istituto-italiano-degli-attuari"}
@@ -748,9 +751,19 @@ def _action(site: str, day: date | None = None) -> str:
     return "collect"
 
 
+def scheduled_sites(day: date) -> tuple[str, ...]:
+    return ACTIVE_SITES if day >= RETIREMENT_DATE else SITES
+
+
+def rotation_anchor(day: date) -> date:
+    # Dec 12 began at IAA. Continue with the next six without shifting the EAA slot.
+    return RETIREMENT_DATE - timedelta(days=1) if day >= RETIREMENT_DATE else ROTATION_ANCHOR
+
+
 def baseline_sites(day: date) -> list[str]:
-    offset = ((day - ROTATION_ANCHOR).days * BASELINE_SIZE) % len(SITES)
-    return [SITES[(offset + i) % len(SITES)] for i in range(BASELINE_SIZE)]
+    sites = scheduled_sites(day)
+    offset = ((day - rotation_anchor(day)).days * BASELINE_SIZE) % len(sites)
+    return [sites[(offset + i) % len(sites)] for i in range(BASELINE_SIZE)]
 
 
 def _stage_failures(receipt: dict[str, Any]) -> list[dict[str, Any]]:
@@ -904,7 +917,7 @@ def _retry_candidate_sites(receipts: dict[tuple[str, str], dict[str, Any]], day:
     failed_sites = {case["site_id"] for case in active.values()}
     for site in failed_sites:
         receipt = latest.get(site)
-        if _action(site, day) == "hold" or receipt is None:
+        if site not in scheduled_sites(day) or _action(site, day) == "hold" or receipt is None:
             continue
         ranked.append((receipt["date_local"], SITES.index(site)))
     sites = [SITES[index] for _, index in sorted(ranked)]
@@ -937,7 +950,7 @@ def make_plan(
         "date_local": day.isoformat(),
         "timezone": "America/New_York",
         "scheduled_local_at": local_at.isoformat(timespec="minutes"),
-        "rotation_anchor_date": ROTATION_ANCHOR.isoformat(),
+        "rotation_anchor_date": rotation_anchor(day).isoformat(),
         "baseline_size": BASELINE_SIZE,
         "max_extra_retries": MAX_EXTRA_RETRIES,
         "baseline_sites": baseline,
@@ -948,7 +961,7 @@ def make_plan(
         "monitor_only_sites": sorted(
             site for site in baseline if _action(site, day) == "monitor_only"
         ),
-        "seven_day_baseline_coverage_claim": "Any consecutive seven local dates cover all 32 site IDs in the deterministic six-position rotation; this is scheduled coverage, not successful collection.",
+        "seven_day_baseline_coverage_claim": f"Any consecutive seven local dates cover all {len(scheduled_sites(day))} site IDs in the deterministic six-position rotation; this is scheduled coverage, not successful collection.",
         "executes_collection": False,
         "writes_hub_or_servers": False,
         "writes_case_ledger": False,
@@ -1154,6 +1167,8 @@ def _research_queue(
 ) -> list[dict[str, Any]]:
     pending = []
     for case_id, case in active.items():
+        if case["site_id"] not in scheduled_sites(day):
+            continue
         old = ledger.get(case_id, {})
         researched_fingerprint = old.get("last_researched_fingerprint")
         if researched_fingerprint is None and old.get("last_researched_date"):
@@ -1219,7 +1234,7 @@ def _site_row(
 def make_status(day: date, receipts: dict[tuple[str, str], dict[str, Any]]) -> dict[str, Any]:
     plan = make_plan(day, receipts)
     actual = _date_receipts(receipts, day)
-    rows = [_site_row(site, day, plan, actual) for site in SITES]
+    rows = [_site_row(site, day, plan, actual) for site in scheduled_sites(day)]
     baseline_set = set(plan["baseline_sites"])
     extra_set = set(plan["extra_retry_sites"])
     outside = sorted(site for site in actual if site not in baseline_set and site not in extra_set)
@@ -2533,7 +2548,7 @@ def _daily_material_intake(
                 pending_by_site.get(site, ()),
                 missing_ledger=site in sites_without_ledger,
             )
-            for site in SITES
+            for site in scheduled_sites(day)
         },
     }
 
@@ -2591,6 +2606,7 @@ def make_report(
     research_queue = _research_queue(active_cases, ledger, day)
     rows = status["rows"]
     window = [_window_day(day - timedelta(days=i), receipts) for i in reversed(range(7))]
+    expected = set(scheduled_sites(day))
     planned_unique = sorted({site for item in window for site in item["planned_sites"]})
     actual_unique = sorted({site for item in window for site in item["attempted_sites"]})
     collection_actual_unique = sorted(
@@ -2642,12 +2658,14 @@ def make_report(
             "actual_unique_count_7d": len(actual_unique),
             "actual_collection_unique_sites_7d": collection_actual_unique,
             "actual_collection_unique_count_7d": len(collection_actual_unique),
-            "seven_day_scheduled_coverage_complete": len(planned_unique) == len(SITES),
-            "seven_day_actual_coverage_complete": len(actual_unique)
-            == len(SITES) - (len(HELD_SITES) if day < CATALOG_START else 0),
+            "seven_day_scheduled_coverage_complete": expected.issubset(planned_unique),
+            "seven_day_actual_coverage_complete": (
+                expected - HELD_SITES if day < CATALOG_START else expected
+            ).issubset(actual_unique),
             "actual_coverage_excludes_hold_sites": day < CATALOG_START,
-            "seven_day_actual_collection_coverage_complete": len(collection_actual_unique)
-            == len(SITES) - (len(MONITOR_ONLY_SITES | HELD_SITES) if day < CATALOG_START else 0),
+            "seven_day_actual_collection_coverage_complete": (
+                expected - (MONITOR_ONLY_SITES | HELD_SITES) if day < CATALOG_START else expected
+            ).issubset(collection_actual_unique),
             "missing_receipt_is_not_source_failure": True,
             "budget_exceptions": status["budget_exceptions"],
         },

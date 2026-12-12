@@ -58,6 +58,7 @@ SOA_AI_ENTRY_LINKS = (
 SOA_AI_OLD_TOPIC_URL = "https://www.soa.org/research/topics/artificial-intelligence-topic-landing/"
 
 
+RETIRED_PORTAL_KEYS = frozenset({"istituto-historical-site"})
 SOURCE_PORTALS = (
     SourcePortal(
         "soa-research-topics",
@@ -390,12 +391,12 @@ SOURCE_PORTALS = (
         "https://www.blackactuaries.org/",
         ("iaba",),
         ("https://www.blackactuaries.org/",),
-        "官方入口与年会资料",
-        "Official Site and Annual Meeting Materials",
+        "季刊、年会与专业活动",
+        "Quarterly Journal, Annual Meeting and Professional Events",
         "国际黑人精算师协会（IABA）",
         "International Association of Black Actuaries (IABA)",
-        "IABA 官网与可核实归属的公开年会资料。采集记录列出发现、补件和实际入库日。",
-        "IABA's official site and attributable public annual meeting materials. Run logs show discoveries, supplements and actual intake dates.",
+        "IABA 季刊《Voices of IABA》、公开年会资料及专业活动。",
+        "Voices of IABA, public annual meeting materials and professional events.",
     ),
     SourcePortal(
         "eaa-official-site",
@@ -408,18 +409,6 @@ SOURCE_PORTALS = (
         "European Actuarial Academy (EAA)",
         "EAA 公开课程、讲稿、议程及会议材料。采集记录列出栏目变化和实际入库日。",
         "Public EAA courses, presentations, programs and conference materials. Run logs show catalog changes and actual intake dates.",
-    ),
-    SourcePortal(
-        "istituto-historical-site",
-        "http://www.italian-actuaries.org/",
-        ("istituto-italiano-degli-attuari",),
-        ("http://www.italian-actuaries.org/",),
-        "历史入口（待核实）",
-        "Historical Site (Pending Verification)",
-        "意大利精算师研究所",
-        "Istituto Italiano degli Attuari",
-        "意大利精算师研究所旧站。轮换记录保留占位页、目录恢复和未入库原因。",
-        "Historical Italian Actuarial Institute site. Rotation logs record placeholder pages, directory recovery and reasons for zero intake.",
     ),
     SourcePortal(
         "colombia-official-site",
