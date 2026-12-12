@@ -345,6 +345,12 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
         mime = el.get("type", "")
         pdf_declared, pdf_filename = _pdf_declaration(el)
         pdf_declared = pdf_declared or bool(soa_title) or _pdf_action(el, target, label)
+        download_name = el.get("download") if el.tag == "a" else None
+        opaque_download = (
+            (download_name is not None or (el.tag == "button" and el.get("data-download-url")))
+            and not Path(urlsplit(target).path).suffix
+            and (not Path(download_name or "").suffix or _DOCUMENT.search(download_name))
+        )
         publisher_cta = (
             el.tag == "a"
             and valid_page
@@ -386,6 +392,7 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
                 ),
                 **({"publisher_primary": True} if publisher_primary else {}),
                 **({"soa_report_card": True} if soa_title else {}),
+                **({"opaque_download": True} if opaque_download else {}),
                 **({"pdf_declared": True} if pdf_declared else {}),
                 **({"download_filename": pdf_filename} if pdf_filename else {}),
             }
@@ -597,9 +604,11 @@ def _attachment_role(link, page_language):
 
 def report_download_candidate(link, page_language):
     """Prioritize the page's own files without promoting them to primary bodies."""
-    return (link.get("pdf_declared") or _DOCUMENT.search(link["target_url"])) and _attachment_role(
-        link, page_language
-    ) in {None, "attachment", "translation"}
+    return (
+        link.get("pdf_declared")
+        or link.get("opaque_download")
+        or _DOCUMENT.search(link["target_url"])
+    ) and _attachment_role(link, page_language) in {None, "attachment", "translation"}
 
 
 def report_primary_candidate(link, page_title, page_language):
@@ -943,7 +952,7 @@ def _candidate_links(
                 **{
                     key: val
                     for key, val in anchor.items()
-                    if key not in {"anchor_language", "declared_document"}
+                    if key not in {"anchor_language", "declared_document", "opaque_download"}
                 },
                 **({"pdf_language": pdf_language} if pdf_language else {}),
                 **({"anchor_language": anchor_language} if language_conflict else {}),

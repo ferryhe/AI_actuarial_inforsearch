@@ -1003,6 +1003,55 @@ def test_soa_official_download_cards_distinguish_cover_titles_and_exclude_relate
     )[3]
 
 
+@pytest.mark.parametrize(
+    "control",
+    [
+        '<a href="{url}" download>Download</a>',
+        '<button data-download-url="{url}">Download</button>',
+    ],
+    ids=["download-attribute", "download-button"],
+)
+def test_new_page_captures_opaque_download_as_a_general_file(publisher, control):
+    origin, replies, sent, work, new_state, capture, _, article = publisher
+    intro, pdf = REPORTS + "page/", REPORTS + "asset?id=7"
+    raw = (
+        article(intro, pdf)[2]
+        .replace(f'<link rel="canonical" href="{origin}{intro}">'.encode(), b"")
+        .replace(
+            f'<a href="{pdf}">Download the full report</a>'.encode(),
+            (
+                control.format(url=pdf)
+                + f'<a href="{REPORTS}ordinary">Download</a>'
+                + control.format(url=f"{REPORTS}archive.zip")
+                + f'<a href="{REPORTS}archive" download="data.zip">Download</a>'
+                + f'<nav>{control.format(url=REPORTS + "navigation")}</nav>'
+                + control.format(url="https://outside.test/asset")
+                + control.format(url="/member-only/asset")
+            ).encode(),
+        )
+    )
+    replies[intro] = [(200, "text/html", raw)]
+    replies[pdf] = [
+        (200, "text/html", b"<html>Login required</html>"),
+        (200, "application/octet-stream", pdf_with_date("November 30, 2026")),
+    ]
+    state = new_state([work(intro, "changed", "page")])
+    result = capture(state)
+    assert sent == ["/robots.txt", intro, pdf]
+    assert len(result["errors"]) == 1
+    assert [row["detected_kind"] for row in result["downloads"]] == ["html"]
+    frontier = state["sites"][SITE]["catalog_frontier"]
+    [retry] = frontier["retry_queue"]
+    assert retry["kind"] == "document" and not retry.get("expected_pdf")
+    frontier.update(queue=[retry], cursor=0, visited=[], retry_queue=[], completed_frontier=False)
+    [document] = capture(state)["downloads"]
+    assert sent.count(pdf) == 2
+    assert document["detected_kind"] == "pdf"
+    metadata = document["discovery_metadata"]
+    assert metadata["catalog_page_download"] and not metadata.get("catalog_primary_body")
+    assert document["catalog_version_sources"][0]["parent_url"] == origin + intro
+
+
 def test_new_page_downloads_survive_html_response_and_catalog_rebuild(publisher, monkeypatch):
     origin, replies, sent, work, new_state, capture, state_path, article = publisher
     intro, pdf, later = (REPORTS + name for name in ("page/", "asset?id=7", "later/"))
