@@ -1016,9 +1016,12 @@ def test_soa_official_download_cards_distinguish_cover_titles_and_exclude_relate
     [("November 30, 2026", "changed"), ("November 30, 2025", "history")],
     ids=["new-page", "historical-page"],
 )
-def test_page_download_stays_a_general_file_after_catalog_rebuild(publisher, control, date, lane):
+@pytest.mark.parametrize("endpoint", ["asset", "download.php", "Download.aspx"])
+def test_page_download_stays_a_general_file_after_catalog_rebuild(
+    publisher, control, date, lane, endpoint
+):
     origin, replies, sent, work, new_state, capture, state_path, article = publisher
-    intro, pdf = REPORTS + "page/", REPORTS + "asset?id=7"
+    intro, pdf = REPORTS + "page/", f"{REPORTS}{endpoint}?id=7"
     raw = (
         article(intro, pdf, date)[2]
         .replace(f'<link rel="canonical" href="{origin}{intro}">'.encode(), b"")
@@ -1026,7 +1029,7 @@ def test_page_download_stays_a_general_file_after_catalog_rebuild(publisher, con
             f'<a href="{pdf}">Download the full report</a>'.encode(),
             (
                 control.format(url=pdf)
-                + f'<a href="{REPORTS}ordinary">Download</a>'
+                + f'<a href="{REPORTS}ordinary.php?id=9">Download</a>'
                 + control.format(url=f"{REPORTS}archive.zip")
                 + f'<a href="{REPORTS}archive" download="data.zip">Download</a>'
                 + f'<nav>{control.format(url=REPORTS + "navigation")}</nav>'
@@ -1076,6 +1079,43 @@ def test_page_download_stays_a_general_file_after_catalog_rebuild(publisher, con
     assert source["parent_url"] == origin + intro
     assert source["parent_sha256"] == hashlib.sha256(raw).hexdigest()
     assert not runtime._pending_capture_frontier(frontier)
+
+
+@pytest.mark.parametrize(
+    "label, other_label, report_first",
+    [
+        ("Download the full report", "Appendix PDF", True),
+        ("Download PDF", "Appendix PDF", False),
+        ("Download the full report", "Download the full paper", False),
+    ],
+    ids=["explicit-report", "generic-pdf", "ambiguous-reports"],
+)
+def test_uncanonical_page_download_order(publisher, label, other_label, report_first):
+    origin, replies, sent, work, new_state, capture, _, article = publisher
+    intro, report, other = (REPORTS + name for name in ("page/", "document?id=1", "document?id=2"))
+    raw = (
+        article(intro, report)[2]
+        .replace(f'<link rel="canonical" href="{origin}{intro}">'.encode(), b"")
+        .replace(
+            f'<a href="{report}">Download the full report</a>'.encode(),
+            (
+                f'<button data-pdf-url="{other}">{other_label}</button>'
+                f'<button data-pdf-url="{report}">{label}</button>'
+            ).encode(),
+        )
+    )
+    replies[intro] = [(200, "text/html", raw)]
+    pdf = pdf_with_date("November 30, 2026")
+    for url in (report, other):
+        replies[url] = [(200, "application/pdf", pdf)]
+    result = capture(new_state([work(intro, "changed", "page")]))
+    assert sent == ["/robots.txt", intro, *([report, other] if report_first else [other, report])]
+    page, *downloads = result["downloads"]
+    assert page["detected_kind"] == "html"
+    assert len(downloads) == 2
+    for document in downloads:
+        assert document["detected_kind"] == "pdf"
+        assert not document["discovery_metadata"].get("catalog_primary_body")
 
 
 def test_new_page_downloads_survive_html_response_and_catalog_rebuild(publisher, monkeypatch):

@@ -3611,6 +3611,7 @@ def _capture(
                 file_titles = {}
                 primary_titles = {}
                 page_downloads = set()
+                preferred_downloads = set()
                 hints = item.get("report_pdf_hints") or {}
                 hinted = (
                     set(hints["urls"])
@@ -3687,9 +3688,14 @@ def _capture(
                                     or re.search(r"\bpdf\b", link["anchor"], re.I)
                                 )
                             )
-                            if primary and valid_page and page_priority["lane"] == "changed":
-                                primary_titles[target] = page_title
-                                pdf_titles[target] = page_title
+                            if primary and page_priority["lane"] == "changed":
+                                if valid_page:
+                                    primary_titles[target] = page_title
+                                    pdf_titles[target] = page_title
+                                elif report_primary_candidate(
+                                    link, page_title, page_language, explicit_report=True
+                                ):
+                                    preferred_downloads.add(target)
                             if intake_day and not (
                                 link.get("pdf_declared") or link.get("publisher_primary") or primary
                             ):
@@ -3871,6 +3877,12 @@ def _capture(
                             }
                         )
                         queued_urls.add(candidate)
+                preferred_downloads &= queued_attachments
+                if len(preferred_downloads) == 1:
+                    for index in range(cursor + 1, len(queue)):
+                        if queue[index]["url"] in preferred_downloads:
+                            queue.insert(cursor + 1, queue.pop(index))
+                            break
                 # Direct publication pages are useful source records; nav/list pages are not.
                 if (
                     int(item.get("depth") or 0) > 0

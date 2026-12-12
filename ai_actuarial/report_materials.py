@@ -22,6 +22,11 @@ from .source_portals import canonical_collection_host
 from .source_registry import PENDING_KEY, resolve_source, source_sql
 
 _DOCUMENT = re.compile(r"\.(?:pdf|docx?|pptx?|xlsx?|rtf|txt)(?:$|[/?&#])|dl_file\.php", re.I)
+_DOWNLOAD_ROUTE_SUFFIXES = {"", ".asp", ".aspx", ".cfm", ".cgi", ".jsp", ".php"}
+_REPORT_ANCHOR = re.compile(
+    r"(?:(?:download|read|view) (?:the )?(?:full )?|full )" r"(?:report|paper)(?:\s*\(?pdf\)?)?",
+    re.I,
+)
 _PDF = re.compile(r"\bpdf\b", re.I)
 _PDF_FILENAME = re.compile(r"[^/\\]+\.pdf", re.I)
 _DIALOGUE_MONTH = re.compile(
@@ -348,7 +353,7 @@ def parse_report_links(raw, page_url, *, normalize_url=None, pdf_downloads_only=
         download_name = el.get("download") if el.tag == "a" else None
         opaque_download = (
             (download_name is not None or (el.tag == "button" and el.get("data-download-url")))
-            and not Path(urlsplit(target).path).suffix
+            and Path(urlsplit(target).path).suffix.lower() in _DOWNLOAD_ROUTE_SUFFIXES
             and (not Path(download_name or "").suffix or _DOCUMENT.search(download_name))
         )
         publisher_cta = (
@@ -578,10 +583,9 @@ def _primary_anchor(link, title):
     return (
         link.get("publisher_primary")
         or _title(link["anchor"]) == _title(title)
+        or _REPORT_ANCHOR.fullmatch(link["anchor"])
         or re.fullmatch(
-            r"(?:(?:download|read|view) (?:the )?(?:full )?|full )"
-            r"(?:report|paper)(?:\s*\(?pdf\)?)?"
-            r"|(?:download|open|view|read) pdf(?: (?:file|document))?|下载(?:报告|全文)?\s*pdf|pdf\s*下载",
+            r"(?:download|open|view|read) pdf(?: (?:file|document))?|下载(?:报告|全文)?\s*pdf|pdf\s*下载",
             link["anchor"],
             re.I,
         )
@@ -611,11 +615,15 @@ def report_download_candidate(link, page_language):
     ) and _attachment_role(link, page_language) in {None, "attachment", "translation"}
 
 
-def report_primary_candidate(link, page_title, page_language):
+def report_primary_candidate(link, page_title, page_language, *, explicit_report=False):
     return (
         link["declared_document"]
         and not _attachment_role(link, page_language)
-        and bool(_primary_anchor(link, page_title))
+        and bool(
+            _REPORT_ANCHOR.fullmatch(link["anchor"])
+            if explicit_report
+            else _primary_anchor(link, page_title)
+        )
     )
 
 
