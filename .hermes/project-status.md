@@ -1,3 +1,9 @@
+## 2026-12-12 新网页的下载队列与同机构 PDF 复核
+
+- AI_actuarial_inforsearch / codex/page-pdf-recovery，基于 41d74f12。新页面的正文优先，其次处理页面自带文件，保留原请求预算、历史配额、来源限制和重试记录。识别静态下载按钮和无后缀 PDF 控件。缺少 canonical 时允许采集显式文件，正文归属仍按原件证据确认。
+- 采集后在 Hub 按已核实的机构检索相近标题，排除年份冲突，读取并核对原件。候选列在本机文章的 report_pdf_suggestions 和采集回执中。网页内已有同一地址时可发起版本复查，只有标题相似时不自动合并。未补采历史或切换线上运行副本。
+- 修改 local_collection_runtime.py、report_materials.py 和三个对应测试文件。本机 Black、isort、Ruff 和差异检查通过。独立测试模拟磁盘余量后通过 79 项，另 21 项缺 POSTGRES_TEST_URL，新增数据库集成用例也需由 CI 验证。后续在测试库运行 python -m pytest tests/test_report_materials.py tests/test_collection_catalog.py tests/test_collection_priority_recovery.py。原检出状态文件和四个未跟踪目录保留。
+
 ## 2026-12-11 来源动态与周报阅读汇总
 
 - AI_actuarial_inforsearch `codex/source-collection-summaries` 把每日汇总放进原来源动态。默认日期来自公开更新，日期和来源浏览共用原入口。入库清单按美东日期和当前精确版本的首次入库分组，保留原发日期证据和已核实的基线后标记。

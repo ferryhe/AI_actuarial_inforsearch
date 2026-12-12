@@ -1001,3 +1001,88 @@ def test_soa_official_download_cards_distinguish_cover_titles_and_exclude_relate
     assert not materials.parse_report_links(
         html.replace(b"www.soa.org", b"foreign.test"), fake_host, pdf_downloads_only=True
     )[3]
+
+
+def test_new_page_downloads_survive_html_response_and_catalog_rebuild(publisher, monkeypatch):
+    origin, replies, sent, work, new_state, capture, state_path, article = publisher
+    intro, pdf, later = (REPORTS + name for name in ("page/", "asset?id=7", "later/"))
+    raw = (
+        article(intro, pdf)[2]
+        .replace(f'<link rel="canonical" href="{origin}{intro}">'.encode(), b"")
+        .replace(
+            f'<a href="{pdf}">Download the full report</a>'.encode(),
+            (
+                f'<button data-pdf-url="{pdf}">Download PDF</button>'
+                f'<a href="{pdf}" aria-label="Open PDF Document"></a>'
+                '<button data-pdf-url="https://outside.test/private">Download PDF</button>'
+                '<button data-pdf-url="/member-only/report">Download PDF</button>'
+                '<nav><button data-pdf-url="/nav">Download PDF</button></nav>'
+            ).encode(),
+        )
+    )
+    replies[intro] = [(200, "text/html", raw)]
+    replies[later] = [(200, "text/html", b"<main>No additional documents</main>")]
+    replies[pdf] = [
+        (200, "application/pdf", b"<html>Login required</html>"),
+        (200, "application/pdf", pdf_with_date("November 30, 2026")),
+    ]
+    state = new_state([work(intro, "changed", "page"), work(later, "changed", "page")])
+    first = capture(state)
+    assert sent == ["/robots.txt", intro, pdf, later]
+    assert len(first["errors"]) == 1
+    assert [row["detected_kind"] for row in first["downloads"]] == ["html"]
+    state = runtime._load_state(state_path)
+    frontier = state["sites"][SITE]["catalog_frontier"]
+    [retry] = frontier["retry_queue"]
+    meta = retry["discovery_metadata"]
+    assert meta["catalog_page_download"] and not meta.get("catalog_primary_body")
+    assert meta["catalog_attachment_sources"][0]["parent_sha256"] == hashlib.sha256(raw).hexdigest()
+    # A listing may describe the very same opaque URL as a page on the following day.
+    monkeypatch.setattr(runtime, "catalog_candidates", lambda *_: [work(pdf, "history", "page")])
+    monkeypatch.setattr(runtime, "catalog_revalidation", lambda *_: None)
+    pending = runtime._catalog_frontier({}, frontier, {}, "2026-12-03")
+    [job] = pending
+    assert job["kind"] == "document" and job["expected_pdf"] and job["attempts"] == 1
+    assert job["discovery_metadata"]["catalog_lane"] == "changed"
+    frontier.update(queue=pending, cursor=0, visited=[], retry_queue=[], completed_frontier=False)
+    [body] = capture(state)["downloads"]
+    assert body["detected_kind"] == "pdf" and sent.count(pdf) == 2
+    assert body["catalog_version_sources"][0]["parent_url"] == origin + intro
+    assert not runtime._pending_capture_frontier(frontier)
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_title_match_rechecks_only_a_still_linked_version(publisher, monkeypatch, changed):
+    origin, replies, sent, work, new_state, capture, _, article = publisher
+    intro, pdf = REPORTS + "intro/", REPORTS + "opaque?id=2"
+    raw = article(intro, pdf)[2].replace(b"Download the full report", TITLE.encode())
+    replies[intro] = [(200, "text/html", raw), (200, "text/html", raw + (b" " if changed else b""))]
+    replies[pdf] = [(200, "application/pdf", pdf_with_date("November 30, 2026"))]
+    state = new_state([work(intro, "changed", "page")])
+    [page] = capture(state)["downloads"]
+    match = {"url": origin + pdf, "version_id": 23, "score": 0.96}
+    monkeypatch.setattr(
+        runtime,
+        "observe_report_page",
+        lambda *a, **k: {
+            "page_status": "verified",
+            "pdf_suggestions": [match],
+            "links": [
+                {
+                    "target_url": origin + pdf,
+                    "status": "pending",
+                    "role": "unclassified",
+                    "page_title": TITLE,
+                    "target_version_id": None,
+                    "reason": "version_unproven",
+                }
+            ],
+        },
+    )
+    runtime._persist_report_observations(state, {"data_root": "."}, None, SITE)
+    assert page["report_pdf_suggestions"] == [match]
+    frontier = state["sites"][SITE]["catalog_frontier"]
+    frontier.update(queue=[], visited=[], cursor=0, retry_queue=[], completed_frontier=False)
+    capture(state)
+    assert sent.count(intro) == 2
+    assert sent.count(pdf) == (0 if changed else 1)

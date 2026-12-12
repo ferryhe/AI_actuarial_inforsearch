@@ -5416,8 +5416,10 @@ def test_large_legacy_frontier_promotes_the_tail_body_and_still_advances_history
         history_reserve=5,
     )
     assert seen[:2] == [page, pdf] and seen.count(pdf) == 1
-    assert extra not in seen
-    assert seen[2:7] == history[:5]
+    assert seen[2] == extra and seen.count(extra) == 1
+    assert queue[2]["discovery_metadata"]["catalog_page_download"]
+    assert not queue[2]["discovery_metadata"].get("catalog_primary_body")
+    assert seen[3:8] == history[:5]
     assert crawler.site_attempts == 30
     assert run["collection_progress"]["history"]["finished"] > 0
     promoted = queue[1]
