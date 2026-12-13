@@ -3822,3 +3822,383 @@ def test_page_without_confirmed_body_suggests_verified_publisher_pdfs(tmp_path, 
     assert {candidate["version_id"] for candidate in suggestions} == expected - {
         pdf["content_version_id"]
     }
+
+
+def _soa_rule_page(*, ordinary="", after_cards="", card_files=("report.pdf",)):
+    page = "https://www.soa.org/resources/research-reports/2026/replay/"
+    pdf_root = "/globalassets/assets/files/resources/research-report/2026/"
+    paragraphs = (
+        "The research estimates realistic outcomes using a range of assumptions.",
+        "The results explain which modeling decisions affect the conclusions.",
+    )
+    cards = "".join(
+        '<div role="listitem"><a role="button" aria-label="Open PDF Document" '
+        f'class="soa-individualcontent-downloads-item" href="{pdf_root}{filename}">'
+        f'<h6 class="soa-individualcontent-downloads-itemtitle">{TITLE}</h6></a></div>'
+        for filename in card_files
+    )
+    raw = (
+        f'<html lang="en"><head><link rel="canonical" href="{page}"></head><body>'
+        '<main class="soa-individualcontent-main"><article class="soa-individualcontent-article">'
+        f"<h1>{TITLE}</h1><p>{paragraphs[0]}</p><p>{paragraphs[1]}</p>"
+        f'{ordinary.replace("PDF_ROOT", pdf_root)}'
+        '<aside class="soa-individualcontent-aside"><div class="soa-individualcontent-sidecard">'
+        '<h4>Download Materials</h4><div class="soa-individualcontent-downloads" role="list">'
+        f"{cards}</div></div></aside>{after_cards}</article></main></body></html>"
+    ).encode()
+    return raw, page, "\n\n".join((TITLE, *paragraphs))
+
+
+def test_soa_rule_replay_compares_physical_links_and_preserves_current_results(monkeypatch):
+    from ai_actuarial import report_materials as materials
+
+    def unexpected_io(*_args, **_kwargs):
+        pytest.fail("rule comparison must not fetch or connect to Hub")
+
+    monkeypatch.setattr(hub, "_connect", unexpected_io)
+    monkeypatch.setattr("socket.create_connection", unexpected_io)
+    raw, page, _ = _soa_rule_page(
+        ordinary='<h2>References</h2><a href="PDF_ROOTreport.pdf">Related report</a>',
+        after_cards='<a href="/education/">Ordinary page link</a>',
+        card_files=("report.pdf", "alternative.pdf"),
+    )
+    rule = materials.SOA_DOWNLOAD_CARD_RULE
+    off, enabled, observe = ({rule: mode} for mode in ("off", "enabled", "observe"))
+    original = materials.parse_report_links(raw, page)
+    assert original == materials.parse_report_links(raw, page, report_rules={})
+    assert original == materials.parse_report_links(raw, page, report_rules=enabled)
+    assert original == materials.parse_report_links(raw, page, report_rules=observe)
+    assert [(link["position"], link["path"]) for link in original[3]] == [
+        (1, "/html/body/main/article/a[1]"),
+        (2, "/html/body/main/article/aside/div/div/div[1]/a"),
+        (3, "/html/body/main/article/aside/div/div/div[2]/a"),
+        (4, "/html/body/main/article/a[2]"),
+    ]
+    baseline = materials.parse_report_links(raw, page, report_rules=off)
+    assert baseline[3] == [original[3][0], original[3][-1]]
+    report = materials.compare_report_rules(raw, page, baseline_rules=off, candidate_rules=observe)
+    assert report == materials.compare_report_rules(
+        raw, page, baseline_rules=off, candidate_rules=observe
+    )
+    assert report["page_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert [(item["kind"], item["after"]["position"]) for item in report["changes"]] == [
+        ("added", 2),
+        ("added", 3),
+    ]
+    assert all(item["after_role"] == "primary" for item in report["changes"])
+    assert len(report["conflicts"]) == 1
+    assert len(report["conflicts"][0]["target_urls"]) == 2
+    assert not report["errors"]
+    reverse = materials.compare_report_rules(raw, page, baseline_rules=enabled, candidate_rules=off)
+    assert [(item["kind"], item["before"]["position"]) for item in reverse["changes"]] == [
+        ("removed", 2),
+        ("removed", 3),
+    ]
+    repeated_url, _, _ = _soa_rule_page(card_files=("report.pdf", "report.pdf"))
+    replay = materials.compare_report_rules(
+        repeated_url, page, baseline_rules=off, candidate_rules=observe
+    )
+    assert len(replay["changes"]) == 2 and not replay["conflicts"]
+
+
+def test_soa_rule_exception_keeps_ordinary_links_and_observation_keeps_html_decision(monkeypatch):
+    from ai_actuarial import report_materials as materials
+
+    raw, page, markdown = _soa_rule_page(ordinary='<a href="/education/">Ordinary page link</a>')
+    rule = materials.SOA_DOWNLOAD_CARD_RULE
+    off, enabled, observe = ({rule: mode} for mode in ("off", "enabled", "observe"))
+    baseline = materials.parse_report_links(raw, page)
+    ordinary = materials.parse_report_links(raw, page, report_rules=off)
+    assert materials.catalog_standalone_html_body(raw, page, markdown, report_rules=off)
+    assert not materials.catalog_standalone_html_body(raw, page, markdown)
+
+    def broken_rule(*_args):
+        raise RuntimeError("sample observer failure")
+
+    monkeypatch.setattr(materials, "soa_download_card_evidence", broken_rule)
+    errors = []
+    assert ordinary == materials.parse_report_links(
+        raw, page, report_rules=enabled, rule_errors=errors
+    )
+    [error] = errors
+    assert (error["rule"], error["error_type"], error["page_url"], error["page_sha256"]) == (
+        rule,
+        "RuntimeError",
+        page,
+        hashlib.sha256(raw).hexdigest(),
+    )
+    assert error["links"] == [baseline[3][1]]
+    assert baseline == materials.parse_report_links(raw, page, report_rules=observe)
+    assert not materials.catalog_standalone_html_body(raw, page, markdown, report_rules=observe)
+    assert not materials.catalog_standalone_html_body(raw, page, markdown, report_rules=enabled)
+    report = materials.compare_report_rules(raw, page, baseline_rules=off, candidate_rules=observe)
+    assert report["errors"] == [{"side": "candidate", **errors[0]}]
+    assert not report["changes"] and not report["conflicts"]
+    reverse = materials.compare_report_rules(raw, page, candidate_rules=observe)
+    assert not reverse["changes"] and reverse["errors"] == report["errors"]
+    with pytest.raises(ValueError, match="Unknown report rule"):
+        materials.parse_report_links(raw, page, report_rules={"soa-download-cards@2": "enabled"})
+    with pytest.raises(ValueError, match="Unknown report rule mode"):
+        materials.parse_report_links(raw, page, report_rules={rule: "silent"})
+    with pytest.raises(ValueError, match="Report rules must map"):
+        materials.parse_report_links(b"", page, report_rules="enabled")
+    missing_card, _, _ = _soa_rule_page(card_files=())
+    assert materials.catalog_standalone_html_body(
+        missing_card, page, markdown, report_rules=enabled
+    )
+
+    foreign_page = page.replace("www.soa.org", "example.org")
+    foreign_raw = raw.replace(b"www.soa.org", b"example.org")
+    errors.clear()
+    assert materials.parse_report_links(
+        foreign_raw, foreign_page, report_rules=enabled, rule_errors=errors
+    ) == materials.parse_report_links(foreign_raw, foreign_page)
+    assert not errors
+
+
+def test_soa_rule_replay_detects_a_role_change_on_an_existing_physical_link(monkeypatch):
+    from ai_actuarial import report_materials as materials
+
+    raw, page, _ = _soa_rule_page(
+        ordinary='<h2>References</h2><a href="PDF_ROOTreport.pdf">Referenced report</a>'
+    )
+    rule = materials.SOA_DOWNLOAD_CARD_RULE
+
+    def promote_existing_anchor(regions, _page, _base):
+        return {regions[0].xpath(".//article/a")[0]: TITLE}
+
+    monkeypatch.setattr(materials, "soa_download_card_evidence", promote_existing_anchor)
+    report = materials.compare_report_rules(
+        raw, page, baseline_rules={rule: "off"}, candidate_rules={rule: "observe"}
+    )
+    (change,) = report["changes"]
+    assert change["kind"] == "role_changed"
+    assert (change["before_role"], change["after_role"]) == ("related", "primary")
+    assert change["before"]["position"] == change["after"]["position"] == 1
+    assert change["before"]["path"] == change["after"]["path"]
+    assert change["before"]["target_url"] == change["after"]["target_url"]
+    assert not report["conflicts"]
+
+
+def test_soa_historical_rule_preview_and_failure_leave_existing_evidence_pending(
+    tmp_path, monkeypatch
+):
+    from ai_actuarial import report_materials as materials
+
+    raw, page, _ = _soa_rule_page(
+        ordinary=(
+            f'<a href="{PDF}">{TITLE}</a>' f'<h2>References</h2><a href="{PDF}">Related report</a>'
+        )
+    )
+    rule = materials.SOA_DOWNLOAD_CARD_RULE
+    db = _database(tmp_path, "rule-replay")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    saved_page = _ingest(db, tmp_path, page, raw)
+    saved_body = _ingest(db, tmp_path, PDF, _pdf(b"verified ordinary document"))
+    source = _source(page, saved_page)
+    fetched = {PDF: {"status": "fetched", **_source(PDF, saved_body)}}
+    off, enabled, observe = ({rule: mode} for mode in ("off", "enabled", "observe"))
+    off_preview = materials.backfill_materials(tmp_path, **opts, report_rules=off)
+    assert all(not edge.get("soa_report_card") for edge in off_preview["missing"])
+    default = materials.backfill_materials(tmp_path, **opts)
+    assert default == materials.backfill_materials(tmp_path, **opts, report_rules=enabled)
+    assert default == materials.backfill_materials(
+        tmp_path, **opts, report_rules=observe, apply=True
+    )
+    assert any(edge.get("soa_report_card") for edge in default["missing"])
+    assert not materials.observe_report_page(
+        tmp_path, source, fetched, **opts, report_rules=observe, live=True
+    )["changed"]
+    assert not materials.material_projection_page(0, **opts)
+
+    def broken_rule(*_args):
+        raise RuntimeError("sample observer failure")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(materials, "soa_download_card_evidence", broken_rule)
+        failed = materials.observe_report_page(
+            tmp_path, source, fetched, **opts, report_rules=enabled
+        )
+    [error] = failed["rule_errors"]
+    assert (error["rule"], error["error_type"]) == (rule, "RuntimeError")
+    assert [link["position"] for link in error["links"]] == [3]
+    assert [
+        (edge["position"], edge["role"], edge["status"], edge["reason"]) for edge in failed["links"]
+    ] == [
+        (1, "unclassified", "pending", "awaiting_candidate_evidence"),
+        (2, "related", "confirmed", "verified_source_and_target"),
+        (3, "unclassified", "pending", "rule_evidence_unavailable"),
+    ]
+    assert not failed["changed"]
+    assert not materials.material_projection_page(0, **opts)
+    saved = materials.observe_report_page(tmp_path, source, fetched, **opts, apply=True)
+    assert saved["changed"]
+    events = materials.material_projection_page(0, **opts)
+    repeated = materials.observe_report_page(
+        tmp_path, source, fetched, **opts, report_rules=enabled, apply=True
+    )
+    assert not repeated["changed"] and repeated["links"] == saved["links"]
+    assert materials.material_projection_page(0, **opts) == events
+
+
+@pytest.mark.parametrize(
+    "card_kind, proof_status, excluded_reason",
+    [
+        ("html", "fetched", "returned_html"),
+        ("office", "fetched", "declared_pdf_mismatch"),
+        ("html", "wrong_hash", None),
+        ("office", "wrong_hash", None),
+        ("office", "source_recheck_required", None),
+        ("pdf", "fetched", None),
+        ("mismatched_title", "fetched", "pdf_title_mismatch"),
+        ("mismatched_title", "wrong_hash", None),
+        ("mismatched_title", "source_recheck_required", None),
+        ("different_language", "fetched", "pdf_language_mismatch"),
+        ("conflicting_language", "fetched", None),
+        ("missing_metadata", "fetched", None),
+        ("missing_cover", "fetched", None),
+        ("unreadable_pdf", "fetched", None),
+    ],
+)
+def test_soa_failed_card_only_competes_without_conclusive_target_evidence(
+    tmp_path, monkeypatch, card_kind, proof_status, excluded_reason
+):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    raw, page, _ = _soa_rule_page(ordinary=f'<a href="{PDF}">{TITLE}</a>')
+    if card_kind == "conflicting_language":
+        raw = raw.replace(
+            b'aria-label="Open PDF Document"', b'aria-label="Open PDF Document" hreflang="en"'
+        )
+    target = materials.parse_report_links(raw, page)[3][1]["target_url"]
+    db = _database(tmp_path, "rule-target-evidence")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    pdf = _source(PDF, _ingest(db, tmp_path, PDF, _pdf(b"independent PDF")))
+    other_title = "A Different Report on Solvency"
+    card_raw = {
+        "html": b"<html><body>Publisher response</body></html>",
+        "office": b"PK\x03\x04incorrect embedded Word document",
+        "pdf": _cover(TITLE, TITLE),
+        "mismatched_title": _cover(other_title, other_title),
+        "different_language": _cover(TITLE, TITLE, language="es"),
+        "conflicting_language": _cover(TITLE, TITLE, language="es"),
+        "missing_metadata": _cover("", other_title),
+        "missing_cover": _cover(other_title),
+        "unreadable_pdf": b"%PDF-1.7\nunreadable PDF bytes",
+    }[card_kind]
+    card = _source(target, _ingest(db, tmp_path, target, card_raw))
+    if proof_status == "wrong_hash":
+        card["sha256"] = "0" * 64
+    fetches = {
+        PDF: {"status": "fetched", **pdf},
+        target: {
+            "status": proof_status if proof_status == "source_recheck_required" else "fetched",
+            **card,
+        },
+    }
+
+    def broken_rule(*_args):
+        raise RuntimeError("failed rule on a distinct card")
+
+    monkeypatch.setattr(materials, "soa_download_card_evidence", broken_rule)
+    enabled = {materials.SOA_DOWNLOAD_CARD_RULE: "enabled"}
+    result = materials.observe_report_page(
+        tmp_path,
+        source,
+        fetches,
+        **opts,
+        report_rules=enabled,
+        capture_finished=False,
+    )
+    ordinary, failed_card = result["links"]
+    if excluded_reason:
+        assert (ordinary["role"], ordinary["status"]) == ("primary", "confirmed")
+        assert failed_card["reason"] == excluded_reason
+        assert failed_card["target_sha256"] == card["sha256"]
+        applied = materials.observe_report_page(
+            tmp_path,
+            source,
+            fetches,
+            **opts,
+            report_rules=enabled,
+            apply=True,
+            capture_finished=False,
+        )
+        assert applied["changed"]
+        [event] = materials.material_projection_page(0, **opts)
+        assert [link["target_url"] for link in event["links"]] == [PDF]
+    else:
+        assert (ordinary["role"], ordinary["status"], ordinary["reason"]) == (
+            "unclassified",
+            "pending",
+            "awaiting_candidate_evidence",
+        )
+        assert failed_card["reason"] == "rule_evidence_unavailable"
+        assert not materials.material_projection_page(0, **opts)
+    assert (failed_card["role"], failed_card["status"]) == ("unclassified", "pending")
+    assert [link["target_url"] for link in result["rule_errors"][0]["links"]] == [target]
+
+
+@pytest.mark.parametrize("same_introduction", [True, False])
+def test_soa_rule_failure_on_older_introduction_preserves_the_original_material(
+    tmp_path, monkeypatch, same_introduction
+):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    raw, page, _ = _soa_rule_page()
+    revision = (
+        "Publisher contact details updated."
+        if same_introduction
+        else "The current research describes a substantively different model."
+    )
+    updated = raw.replace(b"</article>", f"<p>{revision}</p></article>".encode())
+    [link] = materials.parse_report_links(raw, page)[3]
+    target = link["target_url"]
+    db = _database(tmp_path, "rule-introduction")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    old = _ingest(db, tmp_path, page, raw)
+    assert materials.observe_report_page(tmp_path, _source(page, old), {}, **opts, live=True)[
+        "changed"
+    ]
+    original = materials.material_projection_page(0, **opts)
+    current = _source(page, _ingest(db, tmp_path, page, updated))
+    body = _ingest(db, tmp_path, target, _cover(TITLE, TITLE))
+    fetches = {target: {"status": "fetched", **_source(target, body)}}
+    enabled = {materials.SOA_DOWNLOAD_CARD_RULE: "enabled"}
+    original_rule = materials.soa_download_card_evidence
+
+    def old_page_failure(regions, page_url, base):
+        if revision not in regions[0].text_content():
+            raise RuntimeError("sample old introduction failure")
+        return original_rule(regions, page_url, base)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(materials, "soa_download_card_evidence", old_page_failure)
+        pending = materials.observe_report_page(
+            tmp_path, current, fetches, **opts, report_rules=enabled, apply=True
+        )
+    assert pending["rule_errors"][0]["page_sha256"] == old["raw_sha256"]
+    if not same_introduction:
+        assert pending["changed"] and pending["links"][0]["role"] == "primary"
+        [event] = materials.material_projection_page(original[-1]["revision"], **opts)
+        assert {member["material_id"] for member in event["members"]} == {
+            body["content_version_id"]
+        }
+        return
+
+    assert not pending["changed"]
+    assert pending["links"][0]["reason"] == "rule_evidence_unavailable"
+    assert materials.material_projection_page(0, **opts) == original
+
+    applied = materials.observe_report_page(
+        tmp_path, current, fetches, **opts, report_rules=enabled, apply=True
+    )
+    assert applied["links"][0]["role"] == "primary"
+    [event] = materials.material_projection_page(original[-1]["revision"], **opts)
+    assert {member["material_id"] for member in event["members"]} == {old["content_version_id"]}
