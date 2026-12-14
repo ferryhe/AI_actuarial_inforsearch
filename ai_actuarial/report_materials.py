@@ -1449,6 +1449,7 @@ def observe_report_page(
                 return links, positions, cover_proven
 
             evidence = None
+            soa_cover_proven = False
             if cover_page and fetches and not valid_page:
                 # The alternate page identity must earn a month-cover proof before it
                 # can affect the existing relationship and competition checks.
