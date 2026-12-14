@@ -606,13 +606,6 @@ class _BudgetCrawler(Crawler):
             )
             or (self._reading_robots and url == "https://static1.squarespace.com/robots.txt")
         ):
-            if (
-                site.site_id == "aaa"
-                and self.catalog_request_kind == "article"
-                and not self._reading_robots
-                and self._next_redirect == url
-            ):
-                raise _ExternalReference(url)
             raise RuntimeErrorSafe("HTTP destination is outside the approved site skill")
         if self._reading_robots:
             return
@@ -641,8 +634,21 @@ class _BudgetCrawler(Crawler):
             raise RuntimeErrorSafe(f"publisher robots.txt disallows {url}")
 
     def _redirect_target(self, url: str, status: int, headers: dict[str, str]) -> str | None:
-        self._next_redirect = super()._redirect_target(url, status, headers)
-        return self._next_redirect
+        target = super()._redirect_target(url, status, headers)
+        # Identify external references before resolving even the first external host.
+        if (
+            target
+            and self.catalog_site
+            and self.catalog_site.site_id == "aaa"
+            and self.catalog_request_kind == "article"
+            and not self._reading_robots
+            and urlsplit(target).scheme in {"http", "https"}
+            and urlsplit(target).hostname
+            and not _allowed_host(target, self.catalog_site)
+        ):
+            raise _ExternalReference(target)
+        self._next_redirect = target
+        return target
 
     def _account_http(self, url: str) -> None:
         if self.site_attempts >= (
@@ -3312,10 +3318,6 @@ def _capture(
                 ensure_capacity(path=str(data_root), operation="local_document_download")
                 cached = metadata.get("catalog_original")
                 if page_pdf:
-                    if not _site_candidate_allowed(
-                        site, final_url, str(item.get("title") or ""), metadata
-                    ):
-                        raise RuntimeErrorSafe("PDF redirect matched a source exclusion")
                     cached = None
                     raw = body
                     size = len(raw)
@@ -3437,6 +3439,18 @@ def _capture(
                     article["processing_due"] = True
                 downloads.append(article)
                 completed_lane = record_priority(state["articles"][key], item, raw)
+                if page_pdf and url != article_url:
+                    _remember_catalog_version_source(
+                        article,
+                        {
+                            **(metadata.get("catalog_scope_origin") or {}),
+                            "parent_url": url,
+                            "version_hint": digest,
+                            "kind": "file",
+                            "title": record["title"],
+                        },
+                        site.site_id,
+                    )
                 attachment_sources = metadata.get("catalog_attachment_sources") or []
                 if metadata.get("catalog_attachment_source"):
                     attachment_sources = [
@@ -8540,6 +8554,25 @@ def _catalog_run_summary(
     }
 
 
+def _current_portal_stops(run):
+    """Keep pending URLs without projecting an old error as a fresh failure."""
+    stops = run.get("collection_stops", [])
+    events = run.get("collection_failures")
+    progress = run.get("collection_progress")
+    if events is None:
+        if not progress:
+            return stops
+        return [
+            row if progress.get(row.get("lane"), {}).get("failed", 1) else {**row, "error": None}
+            for row in stops
+        ]
+    current = {row["url"]: row for row in events}
+    return [
+        *current.values(),
+        *({**row, "error": None} for row in stops if row["url"] not in current),
+    ]
+
+
 def _queue_source_catalog_runs(state, directory, runs):
     flow = _load_flow_module()
     receipts = _load_receipts(directory)
@@ -8587,7 +8620,7 @@ def _queue_source_catalog_runs(state, directory, runs):
             budget_reached = (
                 bool(run.get("request_limit")) and run.get("request_count") == run["request_limit"]
             )
-            stops = run.get("collection_stops", [])
+            stops = _current_portal_stops(run)
 
             def portal_for(row):
                 parents = (
@@ -8901,14 +8934,15 @@ def _retire_cas_grants_link(inventory, capture_state, current_sources):
     old = "https://www.casact.org/news/research-grants"
     candidate = inventory.get("candidates", {}).get(old)
     if not candidate or candidate.get("generation") != "legacy" or candidate["state"] != "queued":
-        return
+        return set()
     grant_scope = scope_key(CAS_GRANTS)
-    if not any(
-        src.get("scope_id") == grant_scope
-        for origins in current_sources.values()
-        for src in origins
-    ):
-        return
+    grants = {
+        url
+        for url, origins in current_sources.items()
+        if any(src.get("scope_id") == grant_scope for src in origins)
+    }
+    if not grants:
+        return set()
     candidate.update(state="not_collectable", replaced_by=CAS_GRANTS.url)
     # The active cursor is rebuilt immediately afterwards. Keep its consumed prefix intact.
     cursor = capture_state.get("cursor", 0)
@@ -8918,6 +8952,7 @@ def _retire_cas_grants_link(inventory, capture_state, current_sources):
         capture_state["retry_queue"] = [
             row for row in capture_state["retry_queue"] if row["url"] != old
         ]
+    return grants
 
 
 def _save_catalog_progress(
@@ -8963,7 +8998,7 @@ def _save_catalog_progress(
             candidate["attempts"] = row.get("attempts", 1)
 
 
-def _catalog_frontier(inventory, capture_state, current_sources, date_text):
+def _catalog_frontier(inventory, capture_state, current_sources, date_text, *, replacement_urls=()):
     pending = {
         _queue_identity(row): row
         for row in _pending_capture_frontier(capture_state)
@@ -9021,7 +9056,14 @@ def _catalog_frontier(inventory, capture_state, current_sources, date_text):
         or (row.get("discovery_metadata") or {}).get("catalog_page_download")
         or not (row.get("discovery_metadata") or {}).get("catalog_revalidation_date")
     )
-    frontier.sort(key=lambda item: pending_order.get(_queue_identity(item), len(pending_order)))
+    # Process replacement entries once near the front of their original lane.
+    # Preserve the reserved retry, publication date rules and the history budget.
+    frontier.sort(
+        key=lambda item: (
+            item["url"] not in replacement_urls,
+            pending_order.get(_queue_identity(item), len(pending_order)),
+        )
+    )
     if revalidation := catalog_revalidation(inventory, current_sources, date_text):
         if all(row["url"] != revalidation["url"] for row in frontier):
             frontier.append(revalidation)
@@ -9979,8 +10021,11 @@ def _run_site(
                 if _is_soa_bulletin_directory(url):
                     candidate["state"] = "shared_catalog"
         current_sources = catalog_current_sources(inventory, catalog_observation["scopes"])
-        if site_id == "cas":
+        replacement_urls = (
             _retire_cas_grants_link(inventory, capture_state, current_sources)
+            if site_id == "cas"
+            else ()
+        )
         reused_history = _reuse_catalog_history(
             site_id, state, inventory, current_sources=current_sources
         )
@@ -9989,7 +10034,9 @@ def _run_site(
                 finished=history_position["finished"] + len(reused_history),
                 after=reused_history[-1]["url"],
             )
-        initial_frontier = _catalog_frontier(inventory, capture_state, current_sources, date_text)
+        initial_frontier = _catalog_frontier(
+            inventory, capture_state, current_sources, date_text, replacement_urls=replacement_urls
+        )
         remaining = request_limit - crawler.site_attempts
         history_floors = [
             row["budget_request_floor"]

@@ -1378,6 +1378,35 @@ class CollectionOutcomeTests(unittest.TestCase):
         self.assertIn("历史错误待复核", flow._collection_outcome_text(result, "zh")[0])
         self.assertIn("Prior errors", flow._collection_outcome_text(result, "en")[0])
 
+    def test_same_day_failure_left_in_retry_queue_is_not_also_historical(self):
+        event = {"url": "https://example.org/a", "error": "HTTP Error 404", "lane": "history"}
+        first = {
+            "run_id": "1",
+            "collection_progress": {"history": {"failed": 1}, "changed": {"failed": 0}},
+            "collection_failures": [event],
+            "collection_stops": [event],
+        }
+        second = {
+            "run_id": "2",
+            "collection_progress": {"history": {"failed": 0}, "changed": {"failed": 0}},
+            "collection_failures": [],
+            "collection_stops": [event],
+        }
+        receipt = {
+            "site_id": "cas",
+            "catalog_runs": [first, second],
+            "stages": {"downloaded": {"error": "https://example.org/a: HTTP Error 404"}},
+        }
+        outcome = flow._collection_outcomes([receipt])
+        self.assertEqual(outcome["known_failures"], 1)
+        self.assertEqual(outcome["pending_error_sample"], [])
+        del first["collection_failures"]
+        outcome = flow._collection_outcomes([receipt])
+        self.assertEqual(outcome["by_reason"], {"unattributed": 1})
+        self.assertEqual(outcome["pending_error_sample"][0]["timing"], "unknown")
+        second["collection_stops"] = []
+        self.assertEqual(flow._collection_outcomes([receipt])["pending_error_sample"], [])
+
     def test_legacy_stops_are_not_a_failure_log(self):
         old = {"url": "https://example.org/a", "error": "HTTP Error 404", "lane": "history"}
         run = {"run_id": "a", "collection_stops": [old]}

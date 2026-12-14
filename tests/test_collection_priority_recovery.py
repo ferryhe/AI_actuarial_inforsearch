@@ -1289,8 +1289,9 @@ def test_cas_grant_scope_retires_only_legacy_link_after_observed_publications():
     runtime._retire_cas_grants_link(inventory, frontier, {})
     assert candidate["state"] == "queued" and len(frontier["retry_queue"]) == 1
     sources = {row["url"]: [{"scope_id": runtime.scope_key(scope)}] for row in entries}
-    for _ in range(2):
-        runtime._retire_cas_grants_link(inventory, frontier, sources)
+    grants = runtime._retire_cas_grants_link(inventory, frontier, sources)
+    assert grants == set(sources)
+    assert not runtime._retire_cas_grants_link(inventory, frontier, sources)
     assert candidate["state"] == "not_collectable" and candidate["replaced_by"] == scope.url
     assert candidate["last_error"] == "HTTP Error 404"
     assert frontier == {"queue": [{"url": old}, {"url": "keep"}], "cursor": 1, "retry_queue": []}
@@ -1303,6 +1304,13 @@ def test_aaa_history_external_redirect_never_dispatched_or_requeued(publisher, m
     state = new_state([row])
     site = runtime.Site("aaa", "collect", (origin + "/catalog/",), ("publisher.test",), 0)
     original = runtime._capture
+    resolve = base.resolve_safe_http_url
+
+    def only_source(url):
+        assert urlsplit(url).hostname == "publisher.test"
+        return resolve(url)
+
+    monkeypatch.setattr(base, "resolve_safe_http_url", only_source)
 
     def as_aaa(_site, state, client, *args, **kwargs):
         client.catalog_site = site
@@ -1316,3 +1324,56 @@ def test_aaa_history_external_redirect_never_dispatched_or_requeued(publisher, m
     inventory = {"candidates": {row["url"]: {"state": "queued"}}}
     runtime._save_catalog_progress(inventory, state["sites"][SITE]["catalog_frontier"])
     assert inventory["candidates"][row["url"]]["state"] == "not_collectable"
+
+
+def test_cas_replacement_enters_history_ahead_of_older_backlog(monkeypatch):
+    def page(url):
+        return {
+            "kind": "page",
+            "depth": 1,
+            "url": url,
+            "discovery_metadata": {"catalog_lane": "history"},
+        }
+
+    prior = page("https://www.casact.org/article/archive")
+    grant = page("https://www.casact.org/article/2027-grants")
+    monkeypatch.setattr(runtime, "catalog_candidates", lambda *_: [prior, grant])
+    monkeypatch.setattr(runtime, "catalog_revalidation", lambda *_: None)
+    queue = runtime._catalog_frontier(
+        {}, {"queue": [prior]}, {}, "2026-12-14", replacement_urls={grant["url"]}
+    )
+    runtime._prioritize_pending_documents(runtime.SITES["cas"], queue, 0)
+    assert queue == [grant, prior]
+    assert runtime._catalog_work_lane(queue[0]) == "history"
+
+
+def test_page_redirect_reuses_stored_pdf_and_retains_each_source(publisher):
+    origin, replies, sent, work, new_state, capture, *_ = publisher
+    pdf = pdf_with_date("November 30, 2026")
+    replies["/actual.pdf"] = [(200, "application/pdf", pdf)] * 2
+    pages = ["/a/", "/b/"]
+    for page in pages:
+        replies[page] = [(302, "", "/actual.pdf")]
+    state = new_state([work(page, "history", "page") for page in pages])
+    assert not capture(state)["errors"]
+    (article,) = state["articles"].values()
+    assert article["source_page_url"] == origin + pages[0]
+    assert {row["parent_url"] for row in article["catalog_version_sources"]} == {
+        origin + p for p in pages
+    }
+    assert all(
+        row["version_hint"] == article["raw_sha256"] for row in article["catalog_version_sources"]
+    )
+
+
+def test_source_card_ignores_prior_error_and_includes_unsampled_current_event():
+    old = {"url": "https://example.org/old", "lane": "history", "error": "HTTP Error 404"}
+    event = {"url": "https://example.org/new", "lane": "changed", "error": "HTTP Error 403"}
+    run = {
+        "collection_stops": [old],
+        "collection_progress": {"history": {"failed": 0}, "changed": {"failed": 1}},
+    }
+    assert runtime._current_portal_stops(run)[0]["error"] is None
+    run["collection_failures"] = [event]
+    assert runtime._current_portal_stops(run) == [event, {**old, "error": None}]
+    assert old["error"] == "HTTP Error 404"

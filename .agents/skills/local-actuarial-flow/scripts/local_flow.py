@@ -643,6 +643,26 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
                 raise FlowError(
                     f"{source}: catalog budget breakdown does not match its request total"
                 )
+            if (
+                "collection_failures" in run or "external_references" in run
+            ) and "collection_progress" not in run:
+                raise FlowError(f"{source}: collection events require progress counts")
+            for field in ("collection_stops", "external_references"):
+                rows = run.get(field, [])
+                if not isinstance(rows, list) or any(
+                    not isinstance(row, dict)
+                    or not isinstance(row.get("url"), str)
+                    or (field == "external_references" and not isinstance(row.get("host"), str))
+                    or (
+                        field == "collection_stops"
+                        and (
+                            row.get("lane") not in ("changed", "history")
+                            or (row.get("error") is not None and not isinstance(row["error"], str))
+                        )
+                    )
+                    for row in rows
+                ):
+                    raise FlowError(f"{source}: invalid {field}")
             if "collection_progress" in run:
                 progress = run["collection_progress"]
                 if not isinstance(progress, dict) or set(progress) != {"changed", "history"}:
@@ -2594,9 +2614,12 @@ def _collection_outcomes(receipts):
     pending = {}
     external = []
     failed = unknown = 0
+    attributed = set()
+    uncertain = set()
     for receipt in receipts:
         site = receipt["site_id"]
-        for run in receipt.get("catalog_runs", []):
+        runs = receipt.get("catalog_runs", [])
+        for run in runs:
             key = site, run["run_id"]
             if key in seen or run.get("observation_only"):
                 continue
@@ -2605,7 +2628,10 @@ def _collection_outcomes(receipts):
             events = run.get("collection_failures")
             stops = [s for s in run.get("collection_stops", []) if s.get("error")]
             pending[site] = []
-            external.extend({"site_id": site, **row} for row in run.get("external_references", []))
+            external.extend(
+                {"site_id": site, "run_id": run["run_id"], "url": row["url"], "host": row["host"]}
+                for row in run.get("external_references", [])
+            )
             total = sum(p["failed"] for p in progress.values()) if progress else None
             rounds.append({"site_id": site, "run_id": run["run_id"], "failed": total})
             if total is None:
@@ -2618,28 +2644,36 @@ def _collection_outcomes(receipts):
                 current = []
                 if count and events is not None:
                     current = [event for event in events if event["lane"] == lane]
-                elif count and len(sample) == count and len(stops) < 8:
+                elif (
+                    count
+                    and run is runs[-1]
+                    and receipt.get("attempt_count", len(runs)) == len(runs)
+                    and len(sample) == count
+                    and len(stops) < 8
+                ):
                     # Legacy receipts have no event list. Require corroboration from
                     # the download stage, which only retains the last few errors.
                     stage_error = receipt.get("stages", {}).get("downloaded", {}).get("error") or ""
-                    if all(row["error"] in stage_error for row in sample) and any(
+                    if all(row["error"] in stage_error for row in sample) and sum(
                         row["url"] in stage_error for row in sample
-                    ):
+                    ) >= min(count, 3):
                         current = sample
                 if count and len(current) == count:
                     breakdown.update(_failure_kind(row["error"]) for row in current)
                 elif count:
                     breakdown["unattributed"] += count
-                current_urls = {row["url"] for row in current}
+                attributed.update((site, row["url"]) for row in current)
+                if count is None or (count and not current):
+                    uncertain.update((site, row["url"]) for row in sample)
                 for row in sample:
-                    if row["url"] not in current_urls:
+                    if (site, row["url"]) not in attributed:
                         pending[site].append(
                             {
                                 "site_id": site,
                                 "url": row["url"],
                                 "error": row["error"],
                                 "timing": (
-                                    "prior" if count == 0 or events is not None else "unknown"
+                                    "unknown" if (site, row["url"]) in uncertain else "prior"
                                 ),
                             }
                         )
@@ -2649,7 +2683,12 @@ def _collection_outcomes(receipts):
         "unknown_rounds": unknown,
         "by_reason": dict(breakdown),
         "skipped_external_references": external,
-        "pending_error_sample": [row for rows in pending.values() for row in rows],
+        "pending_error_sample": [
+            row
+            for rows in pending.values()
+            for row in rows
+            if (row["site_id"], row["url"]) not in attributed
+        ],
     }
 
 
@@ -4441,6 +4480,9 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                         f"Retries {retries}, pending {retry_left}.",
                     )
                 )
+                for ref in run.get("external_references", []):
+                    label = _text(language, "站外引用，已跳过", "Skipped external reference")
+                    lines.append(f"  - {label} · {ref['url']} → {ref['host']}")
                 if after := (run.get("history_cursor") or {}).get("after"):
                     label = _text(language, "历史游标", "History cursor")
                     lines.append(f"  - {label} `{after}`")
