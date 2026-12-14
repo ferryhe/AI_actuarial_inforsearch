@@ -34,6 +34,14 @@
 
 来源入口动态沿用 v2 的 `evidence`，逐卡给出 `Source portal <portal_key> <date>: digest_count=1; capture_id=<Hub id>; china=succeeded; overseas=pending.` 等真实同步状态。`digest_count=1` 表示该卡该日的一条聚合动态，不是文章或新增文件数量；`already_current` 是该端无需重发，`pending`/缺配置仍待同步。同日其他尝试/监控项的证据聚合到同一条动态，Hub v6 仍保留每次不可变证据与 SHA。完整目录比较与有界采集摘要须分清，不能把部分预算覆盖当作全站比较。没有成功观察时记录本次 `digest_count=0`，既有 pending 重试另报；IABA/EAA monitor-only 与 Istituto hold 不合成采集动态。卡片状态独立于文章 ACK/Ready，不关闭文章失败 case。
 
+### 区分本日失败、站外引用和历史待办
+
+同一站点同一天可以有多次采集。按站点和 `run_id` 去重，分别汇总 `collection_progress.changed.failed` 和 `collection_progress.history.failed`，保留续跑。缺计数的轮次单列为待核。新回执的 `collection_failures` 逐次记录网址、通道和错误，数量必须与对应通道一致。`external_references` 只记录站内来源和外站域名，既不算下载成功，也不算采集失败。
+
+JSON 的 `collection_outcomes` 给出每轮计数、当天已知失败次数及原因、跳过的站外引用、最后一轮仍待复核的错误样本。中英文简报沿用同一结果。`collection_stops` 最多列八条待办，可能含旧错误。旧回执只用最终下载阶段佐证相应的最后一轮，证据不足时保留失败次数，原因待核。同日已确认的失败即使续跑仍在排队，也不重复列入历史错误。纯预算暂停、目录异常及转换失败分别列示。
+
+人工核对已存原件时，先核实规范来源和 SHA-256。手工提供的同版文件单列复用证据，保留原链接的访问限制。内容库和两端关联状态分别以实际回读为准，不重复累计新增。
+
 ### 可选真实运行指标
 
 运行时可在 v2 回执新增可选的顶层 `telemetry`。旧回执没有该字段时，各指标是未知，不能换算成零。示例：

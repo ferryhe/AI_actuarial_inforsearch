@@ -44,6 +44,11 @@ FRANCE_DOCUMENT_LINK = (
     r"(?=(?:[^&#]*&)*doc_id=0*(?:[2-9]|[1-9][0-9]+)(?:&|$))"
 )
 
+CAS_GRANTS = Scope(
+    "https://www.casact.org/taxonomy/term/53",
+    r"^/article/[^/]*grant[^/]*/?$",
+)
+
 # Locale applies to the catalog. A translated edition retains its own unverified identity.
 SITE_SKILLS: dict[str, tuple[str, tuple[Scope, ...]]] = {
     "iaa": ("en,fr", (Scope("https://actuaries.org/publications/papers/", r"^/paper/[^/]+/?$"),)),
@@ -118,7 +123,12 @@ SITE_SKILLS: dict[str, tuple[str, tuple[Scope, ...]]] = {
                 "https://www.casact.org/publications-research",
                 r"^/article/(?:[^/]*(?:research|analysis|primer|actuarial-review)[^/]*)/?$",
             ),
-            Scope("https://forum.casact.org/sitemap.xml", r"^/article/[^/]+/?$", format="sitemap"),
+            CAS_GRANTS,
+            Scope(
+                "https://forum.casact.org/sitemap.xml",
+                r"^/article/[^/]+/?$",
+                format="sitemap",
+            ),
         ),
     ),
     "aaa": (

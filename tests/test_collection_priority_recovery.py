@@ -1225,3 +1225,157 @@ def test_title_match_rechecks_only_a_still_linked_version(publisher, monkeypatch
     capture(state)
     assert sent.count(intro) == 2
     assert sent.count(pdf) == (0 if changed else 1)
+
+
+@pytest.mark.parametrize("redirect", [True, False])
+def test_page_serving_pdf_uses_the_original_response_once(publisher, redirect):
+    origin, replies, sent, work, new_state, capture, *_ = publisher
+    page = "/article/"
+    final = "/actual.pdf" if redirect else page
+    if redirect:
+        replies[page] = [(302, "", final)]
+    pdf = pdf_with_date("November 30, 2026") + b"<![z7["
+    replies[final] = [(200, "text/html", pdf)]
+    state = new_state([work(page, "history", "page")])
+    result = capture(state)
+    assert result["errors"] == []
+    assert sent == ["/robots.txt", page] + ([final] if redirect else [])
+    assert result["request_count"] == len(sent)
+    assert result["telemetry"]["files_by_type"] == {"html": 0, "pdf": 1, "other": 0}
+    assert result["telemetry"]["pages_visited"] == 0
+    (article,) = result["downloads"]
+    assert article["url"] == origin + final
+    if redirect:
+        assert article["source_page_url"] == origin + page
+    assert article["raw_sha256"] == hashlib.sha256(pdf).hexdigest()
+    assert article["detected_kind"] == "pdf"
+    # The PDF cover dates this work within 30 days, moving completion to priority.
+    assert result["collection_progress"]["changed"]["finished"] == 1
+    assert not result["frontier_remaining"]
+
+
+@pytest.mark.parametrize("bad_type", ["application/pdf", "text/html"])
+def test_page_redirect_to_fake_pdf_is_rejected(publisher, bad_type):
+    _origin, replies, _, work, new_state, capture, *_ = publisher
+    replies["/article/"] = [(302, "", "/fake.pdf")]
+    replies["/fake.pdf"] = [(200, bad_type, b"<html>Please sign in</html>")]
+    state = new_state([work("/article/", "changed", "page")])
+    result = capture(state)
+    assert not result["downloads"]
+    assert result["collection_progress"]["changed"]["failed"] == 1
+    assert "non-PDF" in result["collection_failures"][0]["error"]
+    assert result["frontier_remaining"] == 1
+
+
+def test_cas_grant_scope_retires_only_legacy_link_after_observed_publications():
+    scope = runtime.CAS_GRANTS
+    assert scope in runtime.SITE_SKILLS["cas"][1]
+    old = "https://www.casact.org/news/research-grants"
+    page = b"""<main>
+      <a href="/article/cas-and-soa-announce-2027-individual-grants-competition">2027</a>
+      <a href="/article/correction-list-2026-individual-research-grant-recipients">Correction</a>
+      <a href="/article/casualty-actuarial-society-announces-2026-individual-grant-recipients">2026</a>
+      <a href="/article/other">Other</a>
+      <a href="https://elsewhere.test/article/grants">External</a></main>"""
+    entries, _ = runtime.parse_catalog_page(scope, scope.url, page, {}, runtime._canonical_url)
+    assert len(entries) == 3
+    candidate = {"generation": "legacy", "state": "queued", "last_error": "HTTP Error 404"}
+    inventory = {"candidates": {old: candidate}}
+    frontier = {
+        "queue": [{"url": old}, {"url": "keep"}, {"url": old}],
+        "cursor": 1,
+        "retry_queue": [{"url": old}],
+    }
+    runtime._retire_cas_grants_link(inventory, frontier, {})
+    assert candidate["state"] == "queued" and len(frontier["retry_queue"]) == 1
+    sources = {row["url"]: [{"scope_id": runtime.scope_key(scope)}] for row in entries}
+    grants = runtime._retire_cas_grants_link(inventory, frontier, sources)
+    assert grants == set(sources)
+    assert not runtime._retire_cas_grants_link(inventory, frontier, sources)
+    assert candidate["state"] == "not_collectable" and candidate["replaced_by"] == scope.url
+    assert candidate["last_error"] == "HTTP Error 404"
+    assert frontier == {"queue": [{"url": old}, {"url": "keep"}], "cursor": 1, "retry_queue": []}
+
+
+def test_aaa_history_external_redirect_never_dispatched_or_requeued(publisher, monkeypatch):
+    origin, replies, sent, work, new_state, capture, *_ = publisher
+    replies["/history/"] = [(302, "", "https://other.test/story")]
+    row = work("/history/", "history", "page")
+    state = new_state([row])
+    site = runtime.Site("aaa", "collect", (origin + "/catalog/",), ("publisher.test",), 0)
+    original = runtime._capture
+    resolve = base.resolve_safe_http_url
+
+    def only_source(url):
+        assert urlsplit(url).hostname == "publisher.test"
+        return resolve(url)
+
+    monkeypatch.setattr(base, "resolve_safe_http_url", only_source)
+
+    def as_aaa(_site, state, client, *args, **kwargs):
+        client.catalog_site = site
+        return original(site, state, client, *args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_capture", as_aaa)
+    result = capture(state)
+    assert sent == ["/robots.txt", "/history/"]
+    assert not result["errors"] and not result["downloads"] and not result["frontier_remaining"]
+    assert result["external_references"] == [{"url": row["url"], "host": "other.test"}]
+    inventory = {"candidates": {row["url"]: {"state": "queued"}}}
+    runtime._save_catalog_progress(inventory, state["sites"][SITE]["catalog_frontier"])
+    assert inventory["candidates"][row["url"]]["state"] == "not_collectable"
+
+
+def test_cas_replacement_enters_history_ahead_of_older_backlog(monkeypatch):
+    def page(url):
+        return {
+            "kind": "page",
+            "depth": 1,
+            "url": url,
+            "discovery_metadata": {"catalog_lane": "history"},
+        }
+
+    prior = page("https://www.casact.org/article/archive")
+    grant = page("https://www.casact.org/article/2027-grants")
+    monkeypatch.setattr(runtime, "catalog_candidates", lambda *_: [prior, grant])
+    monkeypatch.setattr(runtime, "catalog_revalidation", lambda *_: None)
+    queue = runtime._catalog_frontier(
+        {}, {"queue": [prior]}, {}, "2026-12-14", replacement_urls={grant["url"]}
+    )
+    runtime._prioritize_pending_documents(runtime.SITES["cas"], queue, 0)
+    assert queue == [grant, prior]
+    assert runtime._catalog_work_lane(queue[0]) == "history"
+
+
+def test_page_redirect_reuses_stored_pdf_and_retains_each_source(publisher):
+    origin, replies, sent, work, new_state, capture, *_ = publisher
+    pdf = pdf_with_date("November 30, 2026")
+    replies["/actual.pdf"] = [(200, "application/pdf", pdf)] * 2
+    pages = ["/a/", "/b/"]
+    for page in pages:
+        replies[page] = [(302, "", "/actual.pdf")]
+    state = new_state([work(page, "history", "page") for page in pages])
+    assert not capture(state)["errors"]
+    (article,) = state["articles"].values()
+    assert article["source_page_url"] == origin + pages[0]
+    assert {row["parent_url"] for row in article["catalog_version_sources"]} == {
+        origin + p for p in pages
+    }
+    assert all(
+        row["version_hint"] == article["raw_sha256"] for row in article["catalog_version_sources"]
+    )
+
+
+def test_source_card_ignores_prior_error_and_includes_unsampled_current_event():
+    old = {"url": "https://example.org/old", "lane": "history", "error": "HTTP Error 404"}
+    event = {"url": "https://example.org/new", "lane": "changed", "error": "HTTP Error 403"}
+    run = {
+        "collection_stops": [old],
+        "collection_progress": {"history": {"failed": 0}, "changed": {"failed": 1}},
+    }
+    assert runtime._current_portal_stops(run) == [old]
+    run["collection_failures"] = []
+    assert runtime._current_portal_stops(run) == [{**old, "error": None}]
+    run["collection_failures"] = [event]
+    assert runtime._current_portal_stops(run) == [event, {**old, "error": None}]
+    assert old["error"] == "HTTP Error 404"

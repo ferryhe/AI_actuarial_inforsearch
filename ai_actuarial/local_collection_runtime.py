@@ -55,7 +55,12 @@ from ai_actuarial.collection_catalog import (
     scope_key,
     stage_catalog_candidates,
 )
-from ai_actuarial.collection_site_skills import IABA_FILES, SITE_SKILLS, SOA_BULLETIN
+from ai_actuarial.collection_site_skills import (
+    CAS_GRANTS,
+    IABA_FILES,
+    SITE_SKILLS,
+    SOA_BULLETIN,
+)
 from ai_actuarial.collectors.web_page import WebPageCollector
 from ai_actuarial.content_hub import (
     apply_content_hub_schema,
@@ -548,6 +553,14 @@ class RequestBudgetExceeded(RuntimeErrorSafe):
     pass
 
 
+class _ExternalReference(RuntimeErrorSafe):
+    """An AAA article points to a third party. The request was not sent."""
+
+    def __init__(self, url: str):
+        super().__init__("HTTP destination is outside the approved site skill")
+        self.host = urlsplit(url).hostname
+
+
 class _BudgetCrawler(Crawler):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -621,8 +634,21 @@ class _BudgetCrawler(Crawler):
             raise RuntimeErrorSafe(f"publisher robots.txt disallows {url}")
 
     def _redirect_target(self, url: str, status: int, headers: dict[str, str]) -> str | None:
-        self._next_redirect = super()._redirect_target(url, status, headers)
-        return self._next_redirect
+        target = super()._redirect_target(url, status, headers)
+        # Identify external references before resolving even the first external host.
+        if (
+            target
+            and self.catalog_site
+            and self.catalog_site.site_id == "aaa"
+            and self.catalog_request_kind == "article"
+            and not self._reading_robots
+            and urlsplit(target).scheme in {"http", "https"}
+            and urlsplit(target).hostname
+            and not _allowed_host(target, self.catalog_site)
+        ):
+            raise _ExternalReference(target)
+        self._next_redirect = target
+        return target
 
     def _account_http(self, url: str) -> None:
         if self.site_attempts >= (
@@ -2988,6 +3014,8 @@ def _capture(
         for lane in ("changed", "history")
     }
     history_turn = False
+    collection_failures = []
+    external_references = []
     downloaded_pdfs = {}
 
     def finish_work(item, lane):
@@ -3255,12 +3283,46 @@ def _capture(
             if material_round is not None:
                 capture_order = material_round.get("capture_order", 0) + 1
                 material_round["capture_order"] = capture_order
-            if item.get("kind") == "document":
+            # An article permalink may serve a PDF directly or redirect to one.
+            # Reuse this response so redirects, robots checks and budget count only once.
+            page_pdf = False
+            if item.get("kind") == "page":
+                if preserve_budget:
+                    crawler.catalog_request_kind = "article"
+                try:
+                    body, headers, final_url = crawler._request(
+                        url, timeout=40, delay_seconds=site.delay
+                    )
+                except _ExternalReference as exc:
+                    if not intake_day or site.site_id != "aaa" or not item.get("depth"):
+                        raise
+                    item.update(outcome="external_reference", external_host=exc.host)
+                    external_references.append({"url": url, "host": exc.host})
+                    visited.add(work_key)
+                    cursor += 1
+                    site_state["cursor"] = cursor
+                    site_state["visited"] = sorted(visited)
+                    continue
+                page_pdf = body.startswith(PDF_HEADER)
+                if not _allowed_host(final_url, site):
+                    raise RuntimeErrorSafe("source page redirect left the approved host list")
+                if not page_pdf and (
+                    headers.get("content-type", "").partition(";")[0].strip().lower()
+                    == "application/pdf"
+                    or urlsplit(final_url).path.lower().endswith(".pdf")
+                ):
+                    raise RuntimeErrorSafe("declared PDF link returned a non-PDF response")
+            if item.get("kind") == "document" or page_pdf:
                 from ai_actuarial.capacity import ensure_capacity
 
                 ensure_capacity(path=str(data_root), operation="local_document_download")
                 cached = metadata.get("catalog_original")
-                if cached:
+                if page_pdf:
+                    cached = None
+                    raw = body
+                    size = len(raw)
+                    digest = hashlib.sha256(raw).hexdigest()
+                elif cached:
                     raw = Path(cached["cached_original"]).read_bytes()
                     digest = cached["version_hint"]
                     size, headers, final_url = len(raw), {}, url
@@ -3334,10 +3396,13 @@ def _capture(
                         else "document link returned a non-document response"
                     )
                 artifact = _persist_cas(data_root, raw, digest)
+                source_page = (
+                    url if page_pdf and url != article_url else str(item.get("referrer") or "")
+                )
                 record = {
                     "site_id": site.site_id,
                     "url": _canonical_url(article_url),
-                    "source_page_url": str(item.get("referrer") or ""),
+                    "source_page_url": source_page,
                     "title": str(
                         item.get("title") or Path(urlsplit(final_url).path).name or site.site_id
                     ),
@@ -3349,7 +3414,7 @@ def _capture(
                     "artifact_path": str(artifact),
                     "detected_kind": kind,
                     "original_format": original_format,
-                    "source_page": str(item.get("referrer") or ""),
+                    "source_page": source_page,
                     "discovery_metadata": item.get("discovery_metadata") or {},
                 }
                 if material_round is not None:
@@ -3374,6 +3439,18 @@ def _capture(
                     article["processing_due"] = True
                 downloads.append(article)
                 completed_lane = record_priority(state["articles"][key], item, raw)
+                if page_pdf and url != article_url:
+                    _remember_catalog_version_source(
+                        article,
+                        {
+                            **(metadata.get("catalog_scope_origin") or {}),
+                            "parent_url": url,
+                            "version_hint": digest,
+                            "kind": "file",
+                            "title": record["title"],
+                        },
+                        site.site_id,
+                    )
                 attachment_sources = metadata.get("catalog_attachment_sources") or []
                 if metadata.get("catalog_attachment_source"):
                     attachment_sources = [
@@ -3463,7 +3540,7 @@ def _capture(
                     timeout=35,
                     delay_seconds=site.delay,
                 )
-            else:
+            elif item.get("kind") != "page":
                 if preserve_budget:
                     crawler.catalog_request_kind = "article"
                 body, headers, final_url = crawler._request(
@@ -4077,6 +4154,15 @@ def _capture(
                 item["attempts"] = int(item.get("attempts") or 0) + 1
             if intake_day:
                 progress[scheduled_lane]["failed"] += 1
+                collection_failures.append(
+                    {
+                        "url": url,
+                        "lane": scheduled_lane,
+                        "error": item["last_error"],
+                        "attempts": item["attempts"],
+                        "parent_url": item.get("referrer"),
+                    }
+                )
             if not intake_day and item.get("attempts", 0) >= 3:
                 visited.add(work_key)
             else:
@@ -4139,7 +4225,15 @@ def _capture(
         "successful_requests": successful_requests,
         "budget_exhausted": bool(site_state.get("partial_reason")),
         "frontier_remaining": frontier_remaining,
-        **({"collection_progress": progress} if intake_day else {}),
+        **(
+            {
+                "collection_progress": progress,
+                "collection_failures": collection_failures,
+                "external_references": external_references,
+            }
+            if intake_day
+            else {}
+        ),
         "telemetry": {
             "request_count": crawler.site_attempts,
             "pages_visited": pages_visited,
@@ -8460,6 +8554,21 @@ def _catalog_run_summary(
     }
 
 
+def _current_portal_stops(run):
+    """Keep pending URLs without projecting an old error as a fresh failure."""
+    stops = run.get("collection_stops", [])
+    events = run.get("collection_failures")
+    if events is None:
+        # Preserve historical public cards on replay. Only the new event list
+        # distinguishes a pending URL from one that failed in this exact run.
+        return stops
+    current = {row["url"]: row for row in events}
+    return [
+        *current.values(),
+        *({**row, "error": None} for row in stops if row["url"] not in current),
+    ]
+
+
 def _queue_source_catalog_runs(state, directory, runs):
     flow = _load_flow_module()
     receipts = _load_receipts(directory)
@@ -8507,7 +8616,7 @@ def _queue_source_catalog_runs(state, directory, runs):
             budget_reached = (
                 bool(run.get("request_limit")) and run.get("request_count") == run["request_limit"]
             )
-            stops = run.get("collection_stops", [])
+            stops = _current_portal_stops(run)
 
             def portal_for(row):
                 parents = (
@@ -8816,6 +8925,32 @@ def _retain_legacy_catalog_work(
     inventory["legacy_frontier_retained"] = True
 
 
+def _retire_cas_grants_link(inventory, capture_state, current_sources):
+    """Retain the failed legacy cursor as evidence once the grant catalog has entries."""
+    old = "https://www.casact.org/news/research-grants"
+    candidate = inventory.get("candidates", {}).get(old)
+    if not candidate or candidate.get("generation") != "legacy" or candidate["state"] != "queued":
+        return set()
+    grant_scope = scope_key(CAS_GRANTS)
+    grants = {
+        url
+        for url, origins in current_sources.items()
+        if any(src.get("scope_id") == grant_scope for src in origins)
+    }
+    if not grants:
+        return set()
+    candidate.update(state="not_collectable", replaced_by=CAS_GRANTS.url)
+    # The active cursor is rebuilt immediately afterwards. Keep its consumed prefix intact.
+    cursor = capture_state.get("cursor", 0)
+    queue = capture_state.get("queue", [])
+    queue[cursor:] = [row for row in queue[cursor:] if row["url"] != old]
+    if "retry_queue" in capture_state:
+        capture_state["retry_queue"] = [
+            row for row in capture_state["retry_queue"] if row["url"] != old
+        ]
+    return grants
+
+
 def _save_catalog_progress(
     inventory: dict[str, Any],
     capture_state: dict[str, Any],
@@ -8845,7 +8980,10 @@ def _save_catalog_progress(
                 )
             if not _catalog_priority_body(row):
                 continue
-        if row.get("catalog_result"):
+        if row.get("outcome") == "external_reference":
+            candidate.update(state="not_collectable", external_host=row["external_host"])
+            candidate.pop("last_error", None)
+        elif row.get("catalog_result"):
             candidate.update(state="captured", article_key=row["catalog_result"])
             candidate.pop("last_error", None)
             candidate.pop("attempts", None)
@@ -8856,7 +8994,7 @@ def _save_catalog_progress(
             candidate["attempts"] = row.get("attempts", 1)
 
 
-def _catalog_frontier(inventory, capture_state, current_sources, date_text):
+def _catalog_frontier(inventory, capture_state, current_sources, date_text, *, replacement_urls=()):
     pending = {
         _queue_identity(row): row
         for row in _pending_capture_frontier(capture_state)
@@ -8914,7 +9052,14 @@ def _catalog_frontier(inventory, capture_state, current_sources, date_text):
         or (row.get("discovery_metadata") or {}).get("catalog_page_download")
         or not (row.get("discovery_metadata") or {}).get("catalog_revalidation_date")
     )
-    frontier.sort(key=lambda item: pending_order.get(_queue_identity(item), len(pending_order)))
+    # Process replacement entries once near the front of their original lane.
+    # Preserve the reserved retry, publication date rules and the history budget.
+    frontier.sort(
+        key=lambda item: (
+            item["url"] not in replacement_urls,
+            pending_order.get(_queue_identity(item), len(pending_order)),
+        )
+    )
     if revalidation := catalog_revalidation(inventory, current_sources, date_text):
         if all(row["url"] != revalidation["url"] for row in frontier):
             frontier.append(revalidation)
@@ -9872,6 +10017,11 @@ def _run_site(
                 if _is_soa_bulletin_directory(url):
                     candidate["state"] = "shared_catalog"
         current_sources = catalog_current_sources(inventory, catalog_observation["scopes"])
+        replacement_urls = (
+            _retire_cas_grants_link(inventory, capture_state, current_sources)
+            if site_id == "cas"
+            else ()
+        )
         reused_history = _reuse_catalog_history(
             site_id, state, inventory, current_sources=current_sources
         )
@@ -9880,7 +10030,9 @@ def _run_site(
                 finished=history_position["finished"] + len(reused_history),
                 after=reused_history[-1]["url"],
             )
-        initial_frontier = _catalog_frontier(inventory, capture_state, current_sources, date_text)
+        initial_frontier = _catalog_frontier(
+            inventory, capture_state, current_sources, date_text, replacement_urls=replacement_urls
+        )
         remaining = request_limit - crawler.site_attempts
         history_floors = [
             row["budget_request_floor"]
@@ -10147,6 +10299,9 @@ def _run_site(
         catalog_run["observation_only"] = False
         if "collection_progress" in captured:
             catalog_run["collection_progress"] = captured["collection_progress"]
+            for field in ("collection_failures", "external_references"):
+                if field in captured:
+                    catalog_run[field] = captured[field]
         try:
             catalog_run["material_events"] = _catalog_material_events(
                 state,
