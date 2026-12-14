@@ -1373,7 +1373,9 @@ def test_source_card_ignores_prior_error_and_includes_unsampled_current_event():
         "collection_stops": [old],
         "collection_progress": {"history": {"failed": 0}, "changed": {"failed": 1}},
     }
-    assert runtime._current_portal_stops(run)[0]["error"] is None
+    assert runtime._current_portal_stops(run) == [old]
+    run["collection_failures"] = []
+    assert runtime._current_portal_stops(run) == [{**old, "error": None}]
     run["collection_failures"] = [event]
     assert runtime._current_portal_stops(run) == [event, {**old, "error": None}]
     assert old["error"] == "HTTP Error 404"

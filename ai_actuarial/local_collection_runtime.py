@@ -8558,14 +8558,10 @@ def _current_portal_stops(run):
     """Keep pending URLs without projecting an old error as a fresh failure."""
     stops = run.get("collection_stops", [])
     events = run.get("collection_failures")
-    progress = run.get("collection_progress")
     if events is None:
-        if not progress:
-            return stops
-        return [
-            row if progress.get(row.get("lane"), {}).get("failed", 1) else {**row, "error": None}
-            for row in stops
-        ]
+        # Preserve historical public cards on replay. Only the new event list
+        # distinguishes a pending URL from one that failed in this exact run.
+        return stops
     current = {row["url"]: row for row in events}
     return [
         *current.values(),
