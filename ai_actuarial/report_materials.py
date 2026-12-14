@@ -200,24 +200,25 @@ def _australian_report_cta(page_url, label):
     )
 
 
-def _soa_report_page(page_url):
+def _soa_report_page(page_url, *, expanded=False):
     page = urlsplit(page_url)
+    report_path = (
+        r"(?:[0-9]{4}/)?(?=[a-z0-9-]*[a-z])[a-z0-9-]+(?:/[a-z0-9-]+)?"
+        if expanded
+        else r"[0-9]{4}/[a-z0-9-]+"
+    )
     return (
         page.scheme == "https"
         and page.netloc in _SOA_HOSTS
-        and re.fullmatch(r"/resources/research-reports/[0-9]{4}/[a-z0-9-]+/?", page.path)
-        is not None
+        and re.fullmatch(rf"/resources/research-reports/{report_path}/?", page.path) is not None
     )
 
 
-def soa_download_card_evidence(regions, page_url, base):
-    """Read the SOA download card labels from a validated page's content regions."""
-    if not _soa_report_page(page_url):
-        return {}
-
+def _soa_download_cards(regions, page_url, base, *, expanded=False):
     def has_class(element, suffix):
         return ("soa-individualcontent-" + suffix) in (element.get("class") or "").split()
 
+    standard_page = _soa_report_page(page_url)
     cards = {}
     for main in regions:
         if main.tag != "main" or not has_class(main, "main"):
@@ -235,7 +236,7 @@ def soa_download_card_evidence(regions, page_url, base):
                 ) not in {"Download Material", "Download Materials"}:
                     continue
                 for anchor in panel.xpath(
-                    "./div[@role='list']/div[@role='listitem']/a[@role='button'][@aria-label='Open PDF Document'][@href]"
+                    "./div[@role='list']/div[@role='listitem']/a[@role='button'][@href]"
                 ):
                     if not has_class(anchor, "downloads-item") or not has_class(
                         anchor.getparent().getparent(), "downloads"
@@ -248,19 +249,46 @@ def soa_download_card_evidence(regions, page_url, base):
                         and has_class(label, "downloads-itemtitle")
                         and target.scheme == "https"
                         and target.netloc in _SOA_HOSTS
-                        and re.fullmatch(
-                            r"/globalassets/assets/files/resources/research-report/.+\.pdf",
+                        and (title := _text(label.text_content()))
+                    ):
+                        file_match = re.fullmatch(
+                            r"/globalassets/assets/files/resources/research-report/.+\.(pdf|xlsx|xlsm|xltx|mp4)",
                             target.path,
                             re.I,
                         )
-                        and (title := _text(label.text_content()))
-                    ):
-                        cards[anchor] = title[:500]
+                        if not file_match:
+                            continue
+                        file_type = file_match[1].lower()
+                        aria_label = anchor.get("aria-label", "")
+                        if (
+                            standard_page
+                            and file_type == "pdf"
+                            and aria_label == "Open PDF Document"
+                        ):
+                            cards[anchor] = {"anchor": title[:500]}
+                        elif expanded and (
+                            not aria_label.strip()
+                            or aria_label == "Open PDF Document"
+                            and file_type == "pdf"
+                            or aria_label == "Open Excel Document"
+                            and file_type in {"xlsx", "xlsm", "xltx"}
+                        ):
+                            cards[anchor] = {
+                                "anchor": title[:500],
+                                "soa_file_type": file_type,
+                                "soa_aria_label": aria_label,
+                                **(
+                                    {"download_restriction": "soa_non_pdf_evidence_only"}
+                                    if file_type != "pdf"
+                                    else {}
+                                ),
+                            }
     return cards
 
 
-# Pin the deployed interpretation so an observed selection cannot change normal parsing.
-_BASELINE_SOA_DOWNLOAD_CARDS = soa_download_card_evidence
+def soa_download_card_evidence(regions, page_url, base):
+    """Read version-selected SOA download card evidence for a validated report page."""
+    return _soa_download_cards(regions, page_url, base, expanded=True)
 
 
 def _soa_card_mode(report_rules):
@@ -366,7 +394,15 @@ def parse_report_links(
     links = []
     soa_cards = {}
     unavailable = None
-    if valid_page and mode != "off" and _soa_report_page(page_url):
+    if (
+        valid_page
+        and mode != "off"
+        and (
+            _soa_report_page(page_url)
+            or mode == "enabled"
+            and _soa_report_page(page_url, expanded=True)
+        )
+    ):
         if mode == "enabled":
             try:
                 soa_cards = soa_download_card_evidence(regions, page_url, base)
@@ -380,9 +416,10 @@ def parse_report_links(
                         "links": [],
                     }
                     rule_errors.append(unavailable)
-                    soa_cards = _BASELINE_SOA_DOWNLOAD_CARDS(regions, page_url, base)
+                    if _soa_report_page(page_url):
+                        soa_cards = _soa_download_cards(regions, page_url, base)
         else:
-            soa_cards = _BASELINE_SOA_DOWNLOAD_CARDS(regions, page_url, base)
+            soa_cards = _soa_download_cards(regions, page_url, base)
     for position, el, section in _body_anchors(
         regions or [doc], full_page=not regions, publisher_cards=soa_cards
     ):
@@ -390,7 +427,8 @@ def parse_report_links(
         if not reference:
             continue
         href, target = reference
-        soa_title = soa_cards.get(el)
+        card = soa_cards.get(el, {})
+        soa_title = card.get("anchor")
         label = (
             soa_title
             or (_text(el.text_content()) or _text(el.get("aria-label") or el.get("title")))[:500]
@@ -399,7 +437,16 @@ def parse_report_links(
             section = "Download Materials"
         mime = el.get("type", "")
         pdf_declared, pdf_filename = _pdf_declaration(el)
-        pdf_declared = pdf_declared or bool(soa_title) or _pdf_action(el, target, label)
+        if card:
+            pdf_declared = not card.get("download_restriction") and (
+                pdf_declared
+                or "soa_file_type" not in card
+                or card["soa_aria_label"] == "Open PDF Document"
+            )
+            if not pdf_declared:
+                pdf_filename = ""
+        else:
+            pdf_declared = pdf_declared or _pdf_action(el, target, label)
         download_name = el.get("download") if el.tag == "a" else None
         opaque_download = (
             (download_name is not None or (el.tag == "button" and el.get("data-download-url")))
@@ -417,7 +464,7 @@ def parse_report_links(
         )
         anchor_language = _attachment_language(el, label)
         publisher_primary = publisher_cta and _australian_report_pdf(target)
-        if soa_title:
+        if soa_title and not card.get("download_restriction"):
             publisher_primary = _soa_title_variant(title, soa_title) and not _attachment_role(
                 {"anchor": label, "section": section, "language": anchor_language or language},
                 language,
@@ -441,6 +488,7 @@ def parse_report_links(
             "declared_document": bool(
                 publisher_cta
                 or pdf_declared
+                or card
                 or _DOCUMENT.search(target)
                 or _PDF.search(f"{label} {mime}")
             ),
@@ -449,6 +497,7 @@ def parse_report_links(
             **({"opaque_download": True} if opaque_download else {}),
             **({"pdf_declared": True} if pdf_declared else {}),
             **({"download_filename": pdf_filename} if pdf_filename else {}),
+            **card,
         }
         if soa_title and unavailable is not None:
             unavailable["links"].append(link)
@@ -521,7 +570,8 @@ def catalog_standalone_html_body(raw, page_url, markdown, *, normalize_url=None,
     if (
         not valid
         or any(error["links"] for error in errors)
-        or any(link["declared_document"] for link in links)
+        # A newly exposed sidebar alone does not disprove an existing standalone HTML body.
+        or any(link["declared_document"] and "soa_file_type" not in link for link in links)
     ):
         return False
     text = _title(markdown)
@@ -717,17 +767,23 @@ def _attachment_role(link, page_language):
         return "compilation_part"
     if re.search(r"related|references?|further reading|相关|参考", label):
         return "related"
-    if re.search(r"\b(?:appendix|supplement|data table|spreadsheet)\b|附录|补充材料", label):
+    if link.get("download_restriction") or re.search(
+        r"\b(?:appendix|supplement|data table|spreadsheet)\b|附录|补充材料", label
+    ):
         return "attachment"
 
 
 def report_download_candidate(link, page_language):
     """Prioritize the page's own files without promoting them to primary bodies."""
     return (
-        link.get("pdf_declared")
-        or link.get("opaque_download")
-        or _DOCUMENT.search(link["target_url"])
-    ) and _attachment_role(link, page_language) in {None, "attachment", "translation"}
+        not link.get("download_restriction")
+        and (
+            link.get("pdf_declared")
+            or link.get("opaque_download")
+            or _DOCUMENT.search(link["target_url"])
+        )
+        and _attachment_role(link, page_language) in {None, "attachment", "translation"}
+    )
 
 
 def is_full_report_download(link, page_language):
@@ -911,12 +967,12 @@ def _earlier_unpaired_introduction(
         rule_errors.extend(errors)
         if not valid or old_title != title or old_language != language:
             continue
-        old_targets = {
-            normalize(link["target_url"])
-            for link in links
-            if _primary_anchor(link, title)
-            and _role(link, title, language, True, None) == "unclassified"
-        }
+        old_targets = set()
+        for link in links:
+            if _primary_anchor(link, title) and not _attachment_role(link, language):
+                target = normalize(link["target_url"])
+                if "soa_file_type" not in link or target in possible_urls:
+                    old_targets.add(target)
         unverified_targets = {
             normalize(link["target_url"])
             for error in errors
@@ -1233,18 +1289,25 @@ def observe_report_page(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"report-materials:{schema}",),
                 )
-            candidates = {
-                item["target_version_id"]
+            confirmed_bodies = [
+                item
                 for item in evidence
                 if item["role"] == "primary" and item["status"] == "confirmed"
-            }
+            ]
+            candidates = {item["target_version_id"] for item in confirmed_bodies}
             expected_title = _title(title)
+            # Extra SOA cards enter the grouping decision only after their body is verified.
             possible = [
                 item
                 for item in evidence
                 if valid_page
                 and len(expected_title) >= 12
                 and item["role"] in {"primary", "unclassified"}
+                and (
+                    "soa_file_type" not in item
+                    or item["role"] == "primary"
+                    and item["status"] == "confirmed"
+                )
                 and _primary_anchor(item, title)
                 and not (
                     item["position"] in unavailable_positions
@@ -1280,11 +1343,47 @@ def observe_report_page(
             paused = not capture_finished and any(
                 item["status"] in {"missing", "unavailable"} for item in possible
             )
+            # Wait before making a new pair while another card's exact evidence is in flight.
+            if not (unresolved or paused) and len(candidates) == 1:
+                normalize = normalize_url or (lambda url: url)
+                proven_urls = {normalize(item["target_url"]) for item in confirmed_bodies}
+                scheduled = {normalize(url) for url in source.get("scheduled_attachments") or ()}
+                competing_card = any(
+                    item.get("soa_file_type") == "pdf"
+                    and item.get("publisher_primary")
+                    and item["role"] == "unclassified"
+                    and (target := normalize(item["target_url"])) not in proven_urls
+                    and (
+                        item["reason"] == "awaiting_hub_version"
+                        and fetches.get(target, {}).get("sha256")
+                        or not capture_finished
+                        and target in scheduled
+                        and item["reason"]
+                        in {
+                            "not_in_hub",
+                            "version_unproven",
+                            "source_recheck_required",
+                            "retrieval_failed",
+                        }
+                    )
+                    for item in evidence
+                )
+                if competing_card:
+                    cursor.execute(
+                        "SELECT 1 FROM report_attachment_evidence "
+                        "WHERE page_version_id = %s AND target_version_id = %s "
+                        "AND payload->>'role' = 'primary' AND payload->>'status' = 'confirmed' LIMIT 1",
+                        (page["version_id"], next(iter(candidates))),
+                    )
+                    unresolved = cursor.fetchone() is None
             missing_historical = not live and any(item["status"] == "missing" for item in possible)
             awaiting_primary = len(candidates) == 1 and (unresolved or paused or missing_historical)
             # A paused discovery may expose a genuinely new page with one missing body.
             # A pending retry or competing attachment cannot reserve that page's key.
             standalone_statuses = {"missing", "unavailable"} if capture_finished else {"missing"}
+            standalone_evidence = possible or (
+                item for item in evidence if "soa_file_type" not in item
+            )
             standalone = (
                 live
                 and not candidates
@@ -1293,7 +1392,7 @@ def observe_report_page(
                 and any(
                     item["status"] in standalone_statuses
                     or (capture_finished and item["reason"] == "retrieval_failed")
-                    for item in (possible or evidence)
+                    for item in standalone_evidence
                 )
             )
             pair = len(candidates) == 1 and not awaiting_primary
@@ -1451,6 +1550,14 @@ def read_report_artifact(root, version_id, raw_sha256, *, database_url=None, sch
 def catalog_material_members(version_ids, database_url, *, schema=hub.HUB_SCHEMA):
     if not version_ids:
         return {}
+    # New SOA cards remain evidence, but only a proven PDF can block standalone intake.
+    grouping_evidence = (
+        "NOT (evidence.payload ? 'soa_file_type') OR "
+        "(evidence.target_version_id IS NOT NULL AND evidence.payload->>'actual_type' = 'pdf' "
+        "AND ((evidence.payload->>'role' = 'primary' AND evidence.payload->>'status' = 'confirmed') "
+        "OR evidence.payload->>'reason' IN "
+        "('conflicting_primary_version', 'awaiting_candidate_evidence')))"
+    )
     with closing(hub._connect(database_url)) as connection, connection.cursor() as cursor:
         hub._require_current_schema(cursor, hub._validate_schema(schema))
         cursor.execute(
@@ -1464,6 +1571,7 @@ def catalog_material_members(version_ids, database_url, *, schema=hub.HUB_SCHEMA
             "WHERE (evidence.target_version_id = current_version.content_version_id OR "
             "(evidence.target_version_id IS NULL AND "
             "evidence.payload->'target_url' = current_version.url_value_json::jsonb)) "
+            f"AND ({grouping_evidence}) "
             "AND (evidence.payload->>'reason' IN ('conflicting_primary_version', "
             "'awaiting_candidate_evidence', 'awaiting_hub_version', 'version_unproven', "
             "'source_recheck_required', 'checksum_mismatch', 'language_conflict') "
@@ -1474,8 +1582,8 @@ def catalog_material_members(version_ids, database_url, *, schema=hub.HUB_SCHEMA
             "AND confirmed.anchor_position = evidence.anchor_position "
             "AND confirmed.target_version_id = current_version.content_version_id "
             "AND confirmed.payload->>'status' = 'confirmed')), "
-            "EXISTS (SELECT 1 FROM report_attachment_evidence outbound "
-            "WHERE outbound.page_version_id = current_version.content_version_id) "
+            "EXISTS (SELECT 1 FROM report_attachment_evidence evidence "
+            f"WHERE evidence.page_version_id = current_version.content_version_id AND ({grouping_evidence})) "
             "FROM content_versions current_version "
             "LEFT JOIN report_material_members member "
             "ON current_version.content_version_id = member.version_id "
