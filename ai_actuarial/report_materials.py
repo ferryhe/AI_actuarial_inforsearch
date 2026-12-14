@@ -398,6 +398,7 @@ def parse_report_links(
     pdf_downloads_only=False,
     report_rules=None,
     rule_errors=None,
+    _allow_soa_cover_identity=False,
 ):
     """Read each physical anchor, including repeated URL/label pairs."""
     rules = _report_rule_modes(report_rules)
@@ -415,7 +416,7 @@ def parse_report_links(
     page_identity = _url(page_url)
     soa_page_url = page_url
     equivalent_soa_page = False
-    if rules.get(SOA_ORDINARY_COVER_RULE) == "enabled":
+    if _allow_soa_cover_identity:
         portless_url = _soa_https_url(page_identity)
         canonical_url = _soa_https_url(normalized).rstrip("/")
         equivalent_soa_page = _soa_report_page(
@@ -978,6 +979,7 @@ def _earlier_unpaired_introduction(
     rule_errors,
     *,
     compare_target_url,
+    soa_cover_proven,
 ):
     if not page["multiple_versions"] or not language:
         return None, False
@@ -1025,6 +1027,7 @@ def _earlier_unpaired_introduction(
             normalize_url=normalize_url,
             report_rules=report_rules,
             rule_errors=errors,
+            _allow_soa_cover_identity=soa_cover_proven,
         )
         rule_errors.extend(errors)
         if not valid or old_title != title or old_language != language:
@@ -1417,30 +1420,58 @@ def observe_report_page(
                 report_rules=rules,
                 rule_errors=rule_errors,
             )
-            unavailable = [link for error in rule_errors for link in error["links"]]
-            if unavailable:
-                anchors = sorted(anchors + unavailable, key=lambda link: link["position"])
-            unavailable_positions = {link["position"] for link in unavailable}
-            evidence, soa_cover_proven = _candidate_links(
-                cursor,
-                root,
-                page,
-                title,
-                language,
-                valid_page,
-                anchors,
-                fetches,
-                normalize_url,
-                unavailable_positions,
-                soa_cover_raw=(
-                    raw
-                    if rules.get(SOA_ORDINARY_COVER_RULE) == "enabled"
-                    and valid_page
-                    and language == "en"
-                    and _soa_report_page(_soa_https_url(page["url"]))
-                    else None
-                ),
+            cover_page = (
+                rules.get(SOA_ORDINARY_COVER_RULE) == "enabled"
+                and language == "en"
+                and _soa_report_page(_soa_https_url(page["url"]))
             )
+
+            def read_candidates(valid, page_anchors, errors):
+                unavailable = [link for error in errors for link in error["links"]]
+                if unavailable:
+                    page_anchors = sorted(
+                        page_anchors + unavailable, key=lambda link: link["position"]
+                    )
+                positions = {link["position"] for link in unavailable}
+                links, cover_proven = _candidate_links(
+                    cursor,
+                    root,
+                    page,
+                    title,
+                    language,
+                    valid,
+                    page_anchors,
+                    fetches,
+                    normalize_url,
+                    positions,
+                    soa_cover_raw=raw if cover_page and valid else None,
+                )
+                return links, positions, cover_proven
+
+            evidence = None
+            if cover_page and fetches and not valid_page:
+                # The alternate page identity must earn a month-cover proof before it
+                # can affect the existing relationship and competition checks.
+                alternate_errors = []
+                _, _, alternate_valid, alternate_anchors = parse_report_links(
+                    raw,
+                    page["url"],
+                    normalize_url=normalize_url,
+                    report_rules=rules,
+                    rule_errors=alternate_errors,
+                    _allow_soa_cover_identity=True,
+                )
+                if alternate_valid:
+                    links, positions, cover_proven = read_candidates(
+                        alternate_valid, alternate_anchors, alternate_errors
+                    )
+                    if cover_proven:
+                        evidence, unavailable_positions, soa_cover_proven = links, positions, True
+                        valid_page, rule_errors = alternate_valid, alternate_errors
+            if evidence is None:
+                evidence, unavailable_positions, soa_cover_proven = read_candidates(
+                    valid_page, anchors, rule_errors
+                )
 
             def find_suggestions():
                 if not live:
@@ -1591,6 +1622,7 @@ def observe_report_page(
                     rules,
                     rule_errors,
                     compare_target_url=compare_target_url,
+                    soa_cover_proven=soa_cover_proven,
                 )
                 if standalone or pair
                 else (None, False)
