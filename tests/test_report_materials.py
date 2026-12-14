@@ -45,7 +45,9 @@ def _schema(db):
     return parse_qs(urlsplit(db).query)["options"][0].split("=")[-1]
 
 
-def _ingest(db, root, url, raw, title=TITLE, markdown="# Markdown evidence"):
+def _ingest(
+    db, root, url, raw, title=TITLE, markdown="# Markdown evidence", content_type="application/pdf"
+):
     return hub.ingest_live_article(
         canonical_url=url,
         source_page_url=PAGE,
@@ -53,7 +55,7 @@ def _ingest(db, root, url, raw, title=TITLE, markdown="# Markdown evidence"):
         title=title,
         raw_bytes=raw,
         markdown=markdown,
-        content_type="application/pdf",
+        content_type=content_type,
         database_url=db,
         data_root=root,
         schema=_schema(db),
@@ -62,6 +64,559 @@ def _ingest(db, root, url, raw, title=TITLE, markdown="# Markdown evidence"):
 
 def _source(url, receipt):
     return {"url": url, "sha256": receipt["raw_sha256"]}
+
+
+@pytest.mark.parametrize(
+    ("case", "observed"),
+    [
+        ("word", "docx"),
+        ("embedded-pdf", "docx"),
+        ("link-only", "docx"),
+        ("bad-encoding", "unknown"),
+        ("bad-main-header", "unknown"),
+        ("fragment", "html"),
+        ("div-fragment", "html"),
+        ("paragraph-fragment", "html"),
+        ("heading-fragment", "html"),
+        ("heading-after-comment", "html"),
+        ("heading-declared-pdf", "html"),
+        ("list-fragment", "html"),
+        ("xhtml-doctype", "html"),
+        ("xhtml-doctype-comments", "html"),
+        ("xhtml-utf16-le", "html"),
+        ("xhtml-utf16-be", "html"),
+        ("utf16-xml-not-html", "unknown"),
+        ("utf16-xml-no-declaration", "unknown"),
+        ("utf16-text-pdf-marker", "unknown"),
+        ("mime-only", "unknown"),
+        ("xml-not-html", "unknown"),
+        ("zip-intact", "zip"),
+        ("zip-bad-member-header", "unknown"),
+        ("zip-truncated", "unknown"),
+        ("zip-declared-html", "zip"),
+    ],
+)
+def test_pdf_declared_non_pdf_original_matches_download_and_archive(
+    tmp_path, monkeypatch, case, observed
+):
+    from codecs import BOM_UTF16_BE, BOM_UTF16_LE
+    from zipfile import BadZipFile, ZipExtFile, ZipFile
+
+    from docx import Document
+
+    from ai_actuarial import capacity
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+
+    fragments = {
+        "fragment": b"<title>Download unavailable</title><p>Retry later.</p>",
+        "div-fragment": b'<div class="download-error"><p>The document is temporarily unavailable.</p></div>',
+        "paragraph-fragment": b"\xef\xbb\xbf\n<P data-id=42>Retry this request later.</P>",
+        "heading-fragment": b"<h1>Service unavailable</h1><hr>",
+        "heading-after-comment": b"<!-- gateway --> \r\n<!-- outage --> <h1>Service unavailable</h1><hr>",
+        "heading-declared-pdf": b"<h1>Service unavailable</h1><hr>",
+        "list-fragment": b"<ul class='errors'><li>Attachment temporarily unavailable</li></ul>",
+        "xhtml-doctype": (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" '
+            b'"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">\n'
+            b'<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Unavailable</title></head>'
+            b"<body><p>Service unavailable</p></body></html>"
+        ),
+        "xhtml-doctype-comments": (
+            b'<?xml version="1.0"?><!-- upstream gateway --><!DOCTYPE html>\n'
+            b'<!-- unavailable --><html xmlns="http://www.w3.org/1999/xhtml">'
+            b"<head><title>Unavailable</title></head><body><p>Please retry</p></body></html>"
+        ),
+        "mime-only": b"Upstream returned no usable content.",
+        "xml-not-html": b'<?xml version="1.0"?><feed><title>Not an HTML response</title></feed>',
+    }
+    xhtml_utf16 = fragments["xhtml-doctype"].replace(b'encoding="UTF-8"', b'encoding="UTF-16"')
+    fragments.update(
+        {
+            "xhtml-utf16-le": BOM_UTF16_LE + xhtml_utf16.decode("ascii").encode("utf-16-le"),
+            "xhtml-utf16-be": BOM_UTF16_BE + xhtml_utf16.decode("ascii").encode("utf-16-be"),
+            "utf16-xml-not-html": BOM_UTF16_BE
+            + '<?xml version="1.0" encoding="UTF-16"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Not HTML</title></feed>'.encode(
+                "utf-16-be"
+            ),
+            "utf16-xml-no-declaration": BOM_UTF16_LE
+            + '<feed xmlns="http://www.w3.org/2005/Atom"><title>Not HTML</title></feed>'.encode(
+                "utf-16-le"
+            ),
+            "utf16-text-pdf-marker": BOM_UTF16_LE
+            + "Response did not contain %PDF-1.7".encode("utf-16-le"),
+        }
+    )
+    if case in fragments:
+        raw = fragments[case]
+        mime = "text/html; charset=utf-8"
+        if "utf16" in case:
+            mime = "application/xhtml+xml; charset=utf-16"
+        elif case == "list-fragment" or case.startswith("xhtml-"):
+            mime = "application/xhtml+xml; charset=utf-8"
+        elif case == "heading-declared-pdf":
+            mime = "application/pdf"
+        elif case == "xml-not-html":
+            mime = "application/xml"
+    elif case.startswith("zip-"):
+        output = io.BytesIO()
+        with ZipFile(output, "w") as archive:
+            archive.writestr("README.txt", "<h1>Notes for this package</h1>")
+            archive.writestr("data.csv", "year,count\n2026,19\n")
+        raw = output.getvalue()
+        mime = "text/html; charset=utf-8" if case == "zip-declared-html" else "application/pdf"
+        if case == "zip-bad-member-header":
+            with ZipFile(output) as archive:
+                offset = archive.getinfo("data.csv").header_offset
+            raw = raw[:offset] + b"\0" * 4 + raw[offset + 4 :]
+            with ZipFile(io.BytesIO(raw)) as archive:
+                with pytest.raises(BadZipFile, match="Bad magic number"):
+                    archive.open("data.csv")
+        elif case == "zip-truncated":
+            raw = raw[:-7]
+    else:
+        output, docx = io.BytesIO(), io.BytesIO()
+        document = Document()
+        document.add_paragraph(TITLE)
+        document.save(docx)
+        with ZipFile(docx) as document_archive, ZipFile(output, "w") as archive:
+            if case == "embedded-pdf":
+                archive.writestr("word/media/embedded.pdf", b"%PDF-1.7\nembedded file")
+            for entry in document_archive.infolist():
+                raw_entry = document_archive.read(entry)
+                if case == "bad-encoding" and entry.filename == "[Content_Types].xml":
+                    raw_entry = raw_entry.replace(b"UTF-8", b"UTF-9")
+                archive.writestr(entry, raw_entry)
+        raw, mime = output.getvalue(), "application/pdf"
+    if case == "bad-main-header":
+        with ZipFile(io.BytesIO(raw)) as archive:
+            offset = archive.getinfo("word/document.xml").header_offset
+        raw = raw[:offset] + b"broken" + raw[offset + len(b"broken") :]
+        with ZipFile(io.BytesIO(raw)) as archive:
+            with pytest.raises(BadZipFile, match="Bad magic number"):
+                archive.open("word/document.xml")
+    if case == "word":
+        read = ZipExtFile.read
+
+        def read_type_marker(stream, *args, **kwargs):
+            assert stream.name != "word/document.xml"
+            return read(stream, *args, **kwargs)
+
+        monkeypatch.setattr(ZipExtFile, "read", read_type_marker)
+    target = PDF
+    if case == "link-only":
+        target = "https://www.soa.org/research/download?id=1"
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    page_raw = _page(links=[(target, TITLE)])
+    if case == "link-only":
+        page_raw = page_raw.replace(b"<a href=", b'<a type="application/pdf" href=')
+    digest = hashlib.sha256(raw).hexdigest()
+
+    class Source:
+        def __init__(self, response=raw, content_type=mime):
+            self.response = response
+            self.content_type = content_type
+
+        def begin_site(self, limit):
+            self.site_budget = limit
+            self.site_attempts = 0
+
+        def _download_file(self, url, path, **_kwargs):
+            self.site_attempts += 1
+            staging = tmp_path / "simulated-download.part"
+            staging.write_bytes(self.response)
+            return (
+                staging,
+                {"content-type": self.content_type},
+                url,
+                hashlib.sha256(self.response).hexdigest(),
+                len(self.response),
+            )
+
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime.json")
+    monkeypatch.setattr(materials, "PdfReader", lambda *_a, **_kw: pytest.fail("sent to PDF"))
+    monkeypatch.setattr("pypdf.PdfReader", lambda *_a, **_kw: pytest.fail("sent to PDF"))
+    state, site_state = {"articles": {}}, {}
+    site = runtime.Site("soa", "download", (PAGE,), ("www.soa.org",))
+    capture = runtime._capture(
+        site,
+        state,
+        Source(),
+        tmp_path,
+        site_state,
+        initial_frontier=[{"url": target, "kind": "document", "expected_pdf": True}],
+    )
+    assert not capture["downloads"]
+    live = state["report_capture_rounds"][site_state["material_round"]]["fetches"][target]
+    assert live["status"] == "response_not_accepted"
+
+    db = _database(tmp_path, "original-format")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    page = _ingest(db, tmp_path, PAGE, page_raw, content_type="text/html")
+    historical = _ingest(db, tmp_path, target, raw, content_type=mime)
+    [live_link] = materials.observe_report_page(
+        tmp_path, _source(PAGE, page), {target: live}, **opts
+    )["links"]
+    [archive_link] = materials.observe_report_page(
+        tmp_path,
+        _source(PAGE, page),
+        {target: {"status": "fetched", **_source(target, historical)}},
+        **opts,
+    )["links"]
+    if case in fragments:
+        round_state = state["report_capture_rounds"][site_state["material_round"]]
+        round_state["pages"][runtime._file_key(PAGE, page["raw_sha256"])] = {
+            **_source(PAGE, page),
+            "capture_order": live["capture_order"] - 1,
+            "scheduled_attachments": [target],
+        }
+
+        def observe(*args, **kwargs):
+            return materials.observe_report_page(*args, **{**kwargs, **opts})
+
+        monkeypatch.setattr(runtime, "observe_report_page", observe)
+        runtime._persist_report_observations(state, {"data_root": tmp_path}, db, "soa")
+        [persisted] = materials.read_report_artifact(
+            tmp_path, page["content_version_id"], page["raw_sha256"], **opts
+        )["links"]
+        waiting = [
+            url
+            for observation in state["report_capture_rounds"].values()
+            for pending in observation.get("waiting", {}).values()
+            for url in pending["targets"]
+        ]
+        # An independently downloaded PDF should only queue a recheck for a genuinely pending link.
+        result = runtime._capture(
+            site,
+            state,
+            Source(_pdf(b"Later PDF body"), "application/pdf"),
+            tmp_path,
+            {},
+            initial_frontier=[{"kind": "document", "url": target, "expected_pdf": True}],
+        )
+        assert len(result["downloads"]) == 1
+        rechecks = runtime._persist_report_observations(state, {"data_root": tmp_path}, db, "soa")
+        queue = []
+        runtime._queue_report_recheck(site, state, queue, 0, set(), set())
+        expected_reason = "returned_html" if observed == "html" else "declared_pdf_mismatch"
+        assert (
+            persisted["reason"],
+            live_link["reason"],
+            archive_link["reason"],
+            waiting,
+            rechecks,
+        ) == (
+            expected_reason,
+            expected_reason,
+            expected_reason,
+            [] if observed == "html" else [target],
+            0 if observed == "html" else 1,
+        )
+        assert [item["url"] for item in queue] == ([] if observed == "html" else [PAGE])
+        assert persisted["observed_sha256"] == digest and persisted["response_url"] == target
+    assert "declared PDF link returned a non-PDF response" in capture["errors"][0]
+    assert live_link["status"] == archive_link["status"] == "unavailable"
+    assert live_link["actual_type"] == archive_link["actual_type"] == observed
+    assert (
+        live_link["original_format"]
+        == archive_link["original_format"]
+        == {
+            "declared_content_type": mime,
+            "declared_extension": "" if case == "link-only" else ".pdf",
+            "observed_type": observed,
+            "conflict_reason": "" if case == "link-only" else "declared_pdf_mismatch",
+        }
+    )
+    assert live_link["observed_sha256"] == archive_link["target_sha256"] == digest
+    assert live_link["response_url"] == archive_link["resolved_url"] == target
+    assert "non-PDF response" in live_link["rejection_error"]
+    expected_reason = "returned_html" if observed == "html" else "declared_pdf_mismatch"
+    assert live_link["reason"] == archive_link["reason"] == expected_reason
+    if case not in fragments and case != "link-only" and observed != "html":
+        with pytest.raises(
+            runtime.RuntimeErrorSafe, match=f"unsupported document bytes \\({observed}\\)"
+        ):
+            runtime._extract_markdown(raw, mime, target, tmp_path)
+
+
+def test_pdf_with_a_short_prefix_reuses_the_existing_archive_gate():
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.original_format import inspect_original
+
+    pdf = _pdf(b"PDF with a short leading prefix")
+    raw = b"publisher prefix\n" + pdf
+    assert materials._kind(raw) == "pdf"
+    assert runtime._detect_kind(raw, "application/pdf", PDF) == "unknown"
+    for source in (pdf, raw):
+        assert inspect_original(source, "text/html; charset=utf-8", PDF)["observed_type"] == "pdf"
+    assert materials._kind(b"<p>The missing file should have started with %PDF-</p>") == "html"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "xlsx-attachment",
+        "rtf-attachment",
+        "declared-pdf-link",
+        "pdf-url",
+        "pdf-href-redirect",
+        "pdf-response-redirect",
+    ],
+)
+def test_attachment_with_pdf_mime_keeps_existing_report_acceptance(tmp_path, monkeypatch, entry):
+    from openpyxl import Workbook
+
+    from ai_actuarial import capacity
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+
+    mime = "application/pdf"
+    url = "https://www.soa.org/research/supplement"
+    if entry == "rtf-attachment":
+        target = f"{url}.rtf"
+        marker = "Rich text with verified supplemental data. " * 4
+        raw = b"{\\rtf1\\ansi " + marker.encode("ascii") + b"}"
+        detected, observed = "text", "unknown"
+    else:
+        target = PDF if entry in {"pdf-url", "pdf-response-redirect"} else f"{url}.xlsx"
+        document = Workbook()
+        marker = "Public spreadsheet with verified supplemental data. " * 4
+        document.active.append([marker])
+        output = io.BytesIO()
+        document.save(output)
+        raw = output.getvalue()
+        detected = observed = "xlsx"
+    requested = {"pdf-href-redirect": PDF, "pdf-response-redirect": f"{url}.xlsx"}.get(
+        entry, target
+    )
+    digest = hashlib.sha256(raw).hexdigest()
+
+    class Source:
+        def begin_site(self, limit):
+            self.site_budget = limit
+            self.site_attempts = 0
+
+        def _download_file(self, url, path, **kwargs):
+            self.site_attempts += 1
+            file = tmp_path / "workbook.part"
+            file.write_bytes(raw)
+            return file, {"content-type": mime}, target, digest, len(raw)
+
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **kwargs: None)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime.json")
+    monkeypatch.setattr(materials, "PdfReader", lambda *args, **kwargs: pytest.fail("sent to PDF"))
+    monkeypatch.setattr("pypdf.PdfReader", lambda *args, **kwargs: pytest.fail("sent to PDF"))
+    state, site_state = {"articles": {}}, {}
+    site = runtime.Site("soa", "download", (PAGE,), ("www.soa.org",))
+    capture = runtime._capture(
+        site,
+        state,
+        Source(),
+        tmp_path,
+        site_state,
+        initial_frontier=[
+            {"url": requested, "kind": "document", "expected_pdf": entry == "declared-pdf-link"}
+        ],
+    )
+    live = state["report_capture_rounds"][site_state["material_round"]]["fetches"][requested]
+    if entry in {"xlsx-attachment", "rtf-attachment", "pdf-href-redirect"}:
+        [article] = capture["downloads"]
+        assert article["detected_kind"] == detected
+        assert marker.strip() in runtime._extract_markdown(raw, mime, target, tmp_path)
+    else:
+        assert not capture["downloads"] and live["status"] == "response_not_accepted"
+
+    db = _database(tmp_path, "supplement-format")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    page_raw = _page(links=[(requested, "Supplement to the report")])
+    if entry == "declared-pdf-link":
+        page_raw = page_raw.replace(b"<a href=", b'<a type="application/pdf" href=')
+    page = _ingest(db, tmp_path, PAGE, page_raw, content_type="text/html")
+    archived = _ingest(db, tmp_path, target, raw, content_type=mime)
+    [live_link] = materials.observe_report_page(
+        tmp_path, _source(PAGE, page), {requested: live}, **opts
+    )["links"]
+    [archive_link] = materials.observe_report_page(
+        tmp_path,
+        _source(PAGE, page),
+        {requested: {"status": "fetched", **_source(target, archived)}},
+        **opts,
+    )["links"]
+    expected = (
+        ("attachment", "confirmed", "verified_source_and_target")
+        if entry in {"xlsx-attachment", "rtf-attachment"}
+        else ("attachment", "unavailable", "declared_pdf_mismatch")
+    )
+    for link in (live_link, archive_link):
+        assert (link["role"], link["status"], link["reason"]) == expected
+        assert link["resolved_url"] == target
+        assert (link["observed_sha256"] or link["target_sha256"]) == digest
+        assert link["original_format"] == {
+            "declared_content_type": mime,
+            "declared_extension": "." + target.rsplit(".", 1)[1],
+            "observed_type": observed,
+            "conflict_reason": "declared_pdf_mismatch",
+        }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "archived-cache",
+        "ordinary-http",
+        "absent",
+        "explicit-octet-stream",
+        "mixed-case",
+        "legacy-article",
+    ],
+)
+def test_pdf_capture_keeps_original_mime_after_hub_ingest(tmp_path, monkeypatch, case):
+    from functools import partial
+
+    from ai_actuarial import capacity
+    from ai_actuarial import collection_catalog as catalog
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+    from tests.test_local_collection_runtime import _generated_text_pdf
+
+    from_cache = case == "archived-cache"
+    missing_header = case in {"absent", "legacy-article"}
+    scope = next(
+        scope
+        for scope in runtime.SITE_SKILLS["iaba"][1]
+        if scope.format == "file" and scope.source_url
+    )
+    if case in {"archived-cache", "ordinary-http"}:
+        site = runtime.SITES["iaba"]
+        url, page_url = scope.url, scope.source_url
+    else:
+        url = "https://www.soa.org/api/attachments/format-fixture"
+        site = runtime.Site("soa", "collect", (PAGE,), ("www.soa.org",))
+        page_url = PAGE
+    mime = {
+        "absent": "",
+        "legacy-article": "",
+        "explicit-octet-stream": "application/octet-stream",
+        "mixed-case": "Application/PDF",
+    }.get(case, "application/pdf")
+    raw = _generated_text_pdf()
+    digest = hashlib.sha256(raw).hexdigest()
+    artifact = tmp_path / digest
+    artifact.write_bytes(raw)
+
+    class NoNetwork:
+        def begin_site(self, budget):
+            self.site_budget = budget
+            self.site_attempts = 0
+
+    class OrdinaryResponse(NoNetwork):
+        def _download_file(self, requested, path, **kwargs):
+            self.site_attempts += 1
+            staging = tmp_path / "ordinary.part"
+            staging.write_bytes(raw)
+            return (
+                staging,
+                {} if missing_header else {"content-type": mime},
+                requested,
+                digest,
+                len(raw),
+            )
+
+    state = {"articles": {}}
+    if from_cache:
+        archived_page = {
+            "url": url,
+            "content_type": mime,
+            "sha256": digest,
+            "artifact_path": str(artifact),
+        }
+        entries, next_pages = runtime._catalog_parse_observation(
+            site, scope, dict(archived_page), raw
+        )
+        archived_page.update(entries=entries, next_pages=next_pages)
+        inventory = {}
+        catalog.finish_scope(inventory, scope, "old", "2026-12-12", entries, [archived_page])
+        state["sites"] = {site.site_id: {"catalog": inventory}}
+        by_scope = runtime._replay_catalog(site.site_id, state, "old")["scopes"]
+        [replayed] = [row for row in by_scope if row["scope_url"] == url]
+        [original] = replayed["file_originals"]
+        assert original["original_format"]["declared_content_type"] == mime
+        frontier = runtime._catalog_frontier(
+            inventory, {}, catalog.catalog_current_sources(inventory), "2026-12-13"
+        )
+        crawler = NoNetwork()
+    else:
+        frontier = [{"url": url, "kind": "document", "title": scope.title}]
+        crawler = OrdinaryResponse()
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime.json")
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **kwargs: None)
+    result = runtime._capture(site, state, crawler, tmp_path, {}, initial_frontier=frontier)
+    assert result["request_count"] == (0 if from_cache else 1)
+    [article] = result["downloads"]
+    legacy_type = "application/octet-stream" if from_cache or missing_header else mime
+    assert article["content_type"] == legacy_type
+    assert article["original_format"]["declared_content_type"] == mime
+    markdown = runtime._convert_article(article, tmp_path)
+    assert "Actuarial public PDF extraction text." in markdown
+    expected_format = article["original_format"]
+    if case == "legacy-article":
+        del article["original_format"]
+        expected_format = {**expected_format, "declared_content_type": legacy_type}
+
+    db = _database(tmp_path, "capture-original-mime")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    monkeypatch.setattr(
+        runtime, "ingest_live_article", partial(hub.ingest_live_article, schema=opts["schema"])
+    )
+    first = runtime._ingest_live_capture(article, {"data_root": tmp_path}, db, raw, markdown)
+    repeat = runtime._ingest_live_capture(article, {"data_root": tmp_path}, db, raw, markdown)
+    assert repeat["already_imported"]
+    assert repeat["source_snapshot_id"] == first["source_snapshot_id"]
+    assert repeat["content_version_id"] == first["content_version_id"]
+    archived = materials.read_report_artifact(tmp_path, first["content_version_id"], digest, **opts)
+    assert (archived["url"], archived["raw_sha256"], archived["raw_bytes"]) == (url, digest, raw)
+    assert archived["original_format"] == expected_format
+
+    page_bytes = _page(url=page_url, links=[(url, "Supplement to the report")])
+    page = _ingest(db, tmp_path, page_url, page_bytes, content_type="text/html")
+    [link] = materials.observe_report_page(
+        tmp_path,
+        _source(page_url, page),
+        {url: {"status": "fetched", **_source(url, first)}},
+        **opts,
+    )["links"]
+    assert (link["resolved_url"], link["target_sha256"], link["actual_type"]) == (
+        url,
+        digest,
+        "pdf",
+    )
+    assert link["original_format"] == expected_format
+    [source] = hub.content_hub_show_url(url, **opts)["source_records"]
+    metadata = source["source_metadata"]
+    assert metadata["content_type"] == legacy_type.lower()
+    assert metadata.get("original_declared_content_type") == (
+        mime if case in {"archived-cache", "absent", "mixed-case"} else None
+    )
+
+    if from_cache:
+        # An older version at the same URL must retain its legacy declaration fallback.
+        old = _ingest(db, tmp_path, url, _pdf(b"Old PDF"), content_type="application/octet-stream")
+        old_artifact = materials.read_report_artifact(
+            tmp_path, old["content_version_id"], old["raw_sha256"], **opts
+        )
+        assert (
+            old_artifact["original_format"]["declared_content_type"] == "application/octet-stream"
+        )
+        still_exact = materials.read_report_artifact(
+            tmp_path, first["content_version_id"], digest, **opts
+        )
+        assert still_exact["original_format"] == expected_format
 
 
 def test_page_anchors_and_pdf_revisions_keep_exact_versions_and_archive(tmp_path):
@@ -964,6 +1519,8 @@ def test_normal_capture_resumes_and_records_every_anchor_without_resending_docum
 ):
     import json
 
+    from docx import Document
+
     from ai_actuarial import capacity
     from ai_actuarial import local_collection_runtime as runtime
     from ai_actuarial import report_materials as materials
@@ -1021,6 +1578,8 @@ def test_normal_capture_resumes_and_records_every_anchor_without_resending_docum
     pdf_raw = _pdf(b"actual collected target")
     retry_wrong_bytes = relative_to_base and element in {"object", "typed_a", "download_a"}
     wrong_type = "docx" if element == "object" else "html"
+    word = io.BytesIO()
+    Document().save(word)
     state = {"articles": {}, "sites": {"soa": {}}}
     state_path = tmp_path / "collection-state.json"
     monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
@@ -1047,7 +1606,7 @@ def test_normal_capture_resumes_and_records_every_anchor_without_resending_docum
                 if wrong_type == "html":
                     raw, mime = b"<html><body>File unavailable</body></html>", "text/html"
                 else:
-                    raw = b"PK\x03\x04incorrect embedded Word document"
+                    raw = word.getvalue()
                     mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
             file.write_bytes(raw)
             return file, {"content-type": mime}, url, hashlib.sha256(raw).hexdigest(), len(raw)
@@ -1110,7 +1669,7 @@ def test_normal_capture_resumes_and_records_every_anchor_without_resending_docum
         rows = materials.read_report_artifact(
             root, page["content_version_id"], page["raw_sha256"], **options
         )["links"]
-        reason = "returned_html" if wrong_type == "html" else "response_not_accepted"
+        reason = "returned_html" if wrong_type == "html" else "declared_pdf_mismatch"
         rejected = [row for row in rows if row["reason"] == reason]
         assert len(rejected) == 2 and {row["actual_type"] for row in rejected} == {wrong_type}
         assert all(
@@ -5262,6 +5821,7 @@ def test_soa_ordinary_cover_month_reads_equal_page_references(year):
         "foreign-page",
         "link",
         "redirect",
+        "cross-year-redirect",
         "response",
         "nonstandard-port",
         "nonofficial",
@@ -5275,6 +5835,8 @@ def test_soa_ordinary_cover_month_requires_verified_source_and_official_target(t
     foreign = SOA_REPORT_PDF.replace("www.soa.org", "reports.example.org")
     target = foreign if case == "link" else SOA_REPORT_PDF
     resolved = foreign if case in {"link", "redirect"} else target
+    if case == "cross-year-redirect":
+        resolved = target.replace("/2026/", "/2025/")
     raw, page, _ = _soa_rule_page(card_files=(), ordinary=f'<a href="{target}">{TITLE}</a>')
     if case == "canonical":
         raw = raw.replace(
@@ -5287,7 +5849,8 @@ def test_soa_ordinary_cover_month_requires_verified_source_and_official_target(t
     opts = {"database_url": db, "schema": _schema(db)}
     hub.apply_content_hub_schema(db, schema=opts["schema"])
     source = _source(page, _ingest(db, tmp_path, page, raw))
-    pdf = _ingest(db, tmp_path, resolved, _cover(TITLE, "January 2026", TITLE))
+    cover_month = "December 2025" if case == "cross-year-redirect" else "January 2026"
+    pdf = _ingest(db, tmp_path, resolved, _cover(TITLE, cover_month, TITLE))
     fetch = {"status": "fetched", **_source(resolved, pdf)}
     if case == "response":
         fetch["response_url"] = foreign
@@ -5306,6 +5869,9 @@ def test_soa_ordinary_cover_month_requires_verified_source_and_official_target(t
         report_rules={materials.SOA_ORDINARY_COVER_RULE: "enabled"},
     )["links"]
     assert (link["role"], link["status"]) == ("unclassified", "pending")
+    if case == "cross-year-redirect":
+        assert link["resolved_url"] == resolved and link["target_sha256"] == pdf["raw_sha256"]
+        assert link["original_format"]["observed_type"] == "pdf"
     assert not any(event["members"] for event in materials.material_projection_page(0, **opts))
 
 

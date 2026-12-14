@@ -78,6 +78,7 @@ from ai_actuarial.content_hub import (
     save_live_enrichment,
 )
 from ai_actuarial.crawler import Crawler
+from ai_actuarial.original_format import OOXML_MIME_TYPES, PDF_HEADER, ZIP_HEADERS, inspect_original
 from ai_actuarial.postgres import DatabaseConfig
 from ai_actuarial.publication_dates import date_decision, extract_original_dates
 from ai_actuarial.report_materials import (
@@ -2157,21 +2158,23 @@ def _extract_search_script_urls(html_body: str, page_url: str) -> list[str]:
     return list(dict.fromkeys(urls))[:3]
 
 
-def _detect_kind(raw: bytes, content_type: str, url: str) -> str:
-    if raw.startswith(b"%PDF-"):
+def _detect_kind(raw: bytes, content_type: str, url: str, *, original_format=None) -> str:
+    if raw.startswith(PDF_HEADER):
         return "pdf"
-    if raw.startswith(b"PK\x03\x04"):
-        ext = Path(urlsplit(url).path).suffix.lower()
-        if ext in {".docx", ".pptx", ".xlsx"}:
-            return ext[1:]
-        ooxml_kind_by_mime = {
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-        }
+    facts = original_format or inspect_original(raw, content_type, url)
+    observed = facts["observed_type"]
+    if raw.startswith(ZIP_HEADERS):
+        declared = facts["declared_extension"][1:]
+        convertible = {"docx", "pptx", "xlsx"}
         mime_type = content_type.partition(";")[0].strip().lower()
-        return ooxml_kind_by_mime.get(mime_type, "zip")
-    if len(raw) > 8 and raw[0:8] == bytes.fromhex("d0cf11e0a1b11ae1"):
+        if declared not in convertible:
+            declared = OOXML_MIME_TYPES.get(mime_type)
+        if declared == "xlsx" and observed in {"xlsm", "xltx", "xltm"}:
+            return "xlsx"
+        if declared in convertible and (observed == declared or observed == "unknown"):
+            return declared
+        return "zip"
+    if len(raw) > 8 and observed == "office_ole":
         return "office_ole"
     lowered_type = content_type.lower()
     if "html" in lowered_type or raw.lstrip().lower().startswith(
@@ -2184,7 +2187,8 @@ def _detect_kind(raw: bytes, content_type: str, url: str) -> str:
 
 
 def _extract_markdown(raw: bytes, content_type: str, url: str, data_root: Path) -> str:
-    kind = _detect_kind(raw, content_type, url)
+    original_format = inspect_original(raw, content_type, url)
+    kind = _detect_kind(raw, content_type, url, original_format=original_format)
     if kind == "pdf":
         from io import BytesIO
 
@@ -2253,8 +2257,9 @@ def _extract_markdown(raw: bytes, content_type: str, url: str, data_root: Path) 
         except Exception as exc:
             raise RuntimeErrorSafe("XLSX text extraction failed") from exc
     else:
+        observed = original_format["observed_type"]
         raise RuntimeErrorSafe(
-            f"unsupported document bytes ({kind}); original remains in local CAS"
+            f"unsupported document bytes ({observed}); original remains in local CAS"
         )
     markdown = markdown.strip()
     if len(markdown) > MAX_MARKDOWN_CHARS:
@@ -3275,12 +3280,16 @@ def _capture(
                     raise RuntimeErrorSafe(
                         "download exceeded size limit or failed streamed digest check"
                     )
-                kind = _detect_kind(raw, headers.get("content-type", ""), final_url)
+                content_type = headers.get("content-type", "")
+                declared_type = (cached.get("content_type") or "") if cached else content_type
+                original_format = inspect_original(raw, declared_type, final_url)
+                kind = _detect_kind(raw, content_type, final_url, original_format=original_format)
                 if material_round is not None:
                     material_round["fetches"][url] = {
                         "status": "response_not_accepted",
                         "capture_order": capture_order,
-                        "actual_type": kind,
+                        "actual_type": original_format["observed_type"],
+                        "original_format": original_format,
                         "url": _canonical_url(final_url),
                         "response_url": final_url,
                         "observed_sha256": digest,
@@ -3298,10 +3307,32 @@ def _capture(
                     raise RuntimeErrorSafe(
                         "document redirect left the approved source host or matched an exclusion"
                     )
-                if (item.get("expected_pdf") or item.get("embedded_pdf")) and kind != "pdf":
-                    raise RuntimeErrorSafe("declared PDF link returned a non-PDF response")
-                if kind not in {"pdf", "docx", "pptx", "xlsx", "office_ole", "text"}:
-                    raise RuntimeErrorSafe("document link returned a non-document response")
+                pdf_rejected = (
+                    item.get("expected_pdf") or item.get("embedded_pdf")
+                ) and kind != "pdf"
+                if pdf_rejected or kind not in {
+                    "pdf",
+                    "docx",
+                    "pptx",
+                    "xlsx",
+                    "office_ole",
+                    "text",
+                }:
+                    if material_round is not None:
+                        observed = original_format["observed_type"]
+                        fetch = material_round["fetches"][url]
+                        if observed == "html":
+                            fetch["rejection_reason"] = "returned_html"
+                        elif observed != "pdf" and (
+                            pdf_rejected
+                            or original_format["conflict_reason"] == "declared_pdf_mismatch"
+                        ):
+                            fetch["rejection_reason"] = "declared_pdf_mismatch"
+                    raise RuntimeErrorSafe(
+                        "declared PDF link returned a non-PDF response"
+                        if pdf_rejected
+                        else "document link returned a non-document response"
+                    )
                 artifact = _persist_cas(data_root, raw, digest)
                 record = {
                     "site_id": site.site_id,
@@ -3317,6 +3348,7 @@ def _capture(
                     "etag": headers.get("etag"),
                     "artifact_path": str(artifact),
                     "detected_kind": kind,
+                    "original_format": original_format,
                     "source_page": str(item.get("referrer") or ""),
                     "discovery_metadata": item.get("discovery_metadata") or {},
                 }
@@ -4038,6 +4070,8 @@ def _capture(
                         "retrieval_error": f"{type(exc).__name__}: {exc}"[:500],
                         "capture_order": capture_order,
                     }
+                elif prior_fetch.get("status") == "response_not_accepted":
+                    prior_fetch["rejection_error"] = f"{type(exc).__name__}: {exc}"[:500]
             if isinstance(item, dict):
                 item["last_error"] = str(exc)[:500]
                 item["attempts"] = int(item.get("attempts") or 0) + 1
@@ -4159,6 +4193,8 @@ def _ingest_live_capture(
     markdown: str | None,
 ) -> dict[str, Any]:
     discovery = article.get("discovery_metadata") or {}
+    content_type = article.get("content_type") or "application/octet-stream"
+    original_type = (article.get("original_format") or {}).get("declared_content_type")
     return ingest_live_article(
         canonical_url=article["url"],
         source_site=article["site_id"],
@@ -4170,7 +4206,7 @@ def _ingest_live_capture(
         title=article.get("title") or article["url"],
         raw_bytes=raw,
         markdown=markdown,
-        content_type=article.get("content_type") or "application/octet-stream",
+        content_type=content_type,
         data_root=config["data_root"],
         database_url=hub,
         metadata={
@@ -4178,6 +4214,12 @@ def _ingest_live_capture(
             "etag": article.get("etag"),
             "detected_kind": article.get("detected_kind"),
             **({"date_hint": discovery["date_hint"]} if discovery.get("date_hint") else {}),
+            **(
+                {"original_declared_content_type": original_type}
+                if isinstance(original_type, str)
+                and original_type != str(content_type).strip().lower()
+                else {}
+            ),
         },
     )
 
@@ -5640,6 +5682,7 @@ def _unpaired_report_fetch(fetch, provenance):
         "actual_type": fetch.get("actual_type"),
         "observed_sha256": fetch["sha256"],
         "provenance": provenance,
+        **({"original_format": fetch["original_format"]} if fetch.get("original_format") else {}),
     }
 
 
@@ -7658,7 +7701,9 @@ def _catalog_caa_entries(
 def _catalog_parse_observation(site: Site, scope: Scope, page, raw):
     url = page["url"]
     if scope.format == "file":
-        if _detect_kind(raw, page["content_type"], url) not in {
+        original_format = inspect_original(raw, page["content_type"], url)
+        page["original_format"] = original_format
+        if _detect_kind(raw, page["content_type"], url, original_format=original_format) not in {
             "pdf",
             "pptx",
             "docx",
@@ -7738,9 +7783,16 @@ def _replay_catalog(site_id: str, state: dict[str, Any], run_id: str | None) -> 
             stop = shared_stop or pending
             page = stop.get("last_response")
             if page:
-                _verified_article_raw_bytes(
+                raw = _verified_article_raw_bytes(
                     {"artifact_path": page["artifact_path"], "raw_sha256": page["sha256"]}
                 )
+                if scope.format == "file":
+                    page = {
+                        **page,
+                        "original_format": inspect_original(
+                            raw, page.get("content_type") or "", page["url"]
+                        ),
+                    }
             scope_report.update(
                 status="pending",
                 resume_url=stop.get("resume_url") or (pending.get("queue") or [scope.url])[0],
@@ -7768,11 +7820,13 @@ def _replay_catalog(site_id: str, state: dict[str, Any], run_id: str | None) -> 
                         "reason": "earlier scope did not verify the publisher's numbered pages",
                     }
             continue
+        file_originals = []
         for page in snapshot["pages"]:
             raw = _verified_article_raw_bytes(
                 {"artifact_path": page["artifact_path"], "raw_sha256": page["sha256"]}
             )
-            observed, next_pages = _catalog_parse_observation(site, scope, page, raw)
+            evidence = dict(page)
+            observed, next_pages = _catalog_parse_observation(site, scope, evidence, raw)
             expected = [
                 {
                     key: value
@@ -7784,6 +7838,10 @@ def _replay_catalog(site_id: str, state: dict[str, Any], run_id: str | None) -> 
             if observed != expected or next_pages != page["next_pages"]:
                 raise RuntimeErrorSafe(
                     f"catalog evidence replay disagreed with snapshot at {page['url']}"
+                )
+            if scope.format == "file":
+                file_originals.append(
+                    {key: evidence[key] for key in ("url", "sha256", "original_format")}
                 )
         stable = compare_entries(
             snapshot["entries"],
@@ -7799,6 +7857,8 @@ def _replay_catalog(site_id: str, state: dict[str, Any], run_id: str | None) -> 
             entries=len(snapshot["entries"]),
             changes=stable,
         )
+        if scope.format == "file":
+            scope_report["file_originals"] = file_originals
     return {
         "schema_version": 1,
         "site_id": site_id,

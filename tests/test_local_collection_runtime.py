@@ -503,10 +503,239 @@ def test_extensionless_ooxml_download_uses_mime_for_capture_and_extraction(
     article = capture["downloads"][0]
     assert article["detected_kind"] == kind
     assert article["content_type"] == content_type
+    assert article["original_format"] == {
+        "declared_content_type": content_type,
+        "declared_extension": "",
+        "observed_type": kind,
+        "conflict_reason": "",
+    }
     assert article["source_page_url"] == referrer
     assert Path(article["artifact_path"]).read_bytes() == raw
     extracted = runtime._extract_markdown(raw, content_type, article["url"], tmp_path / "data")
     assert marker.strip() in extracted
+
+
+@pytest.mark.parametrize(
+    ("file_name", "mime", "observed", "admitted", "conflict"),
+    [
+        ("report.pdf", "application/pdf", "pdf", True, ""),
+        ("download", "application/octet-stream", "pdf", True, ""),
+        ("file.zip", "application/zip", "zip", False, ""),
+        ("file.docx", "application/zip", "zip", False, "declared_type_mismatch"),
+        ("file.pdf", "application/pdf", "zip", False, "declared_pdf_mismatch"),
+        ("file.pdf", "application/pdf", "unknown", False, "declared_pdf_mismatch"),
+        ("file.xlsm", "application/octet-stream", "xlsm", False, ""),
+        ("file.xltx", "application/octet-stream", "xltx", False, ""),
+        ("file.xltm", "application/octet-stream", "xltm", False, ""),
+        (
+            "file.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "xltx",
+            True,
+            "declared_type_mismatch",
+        ),
+        (
+            "file.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "xlsm",
+            True,
+            "declared_type_mismatch",
+        ),
+        ("file.mp4", "video/mp4", "mp4", False, ""),
+        ("file.pdf", "application/pdf", "html", False, "declared_pdf_mismatch"),
+    ],
+)
+def test_document_capture_keeps_original_format_and_admission(
+    file_name, mime, observed, admitted, conflict, tmp_path, monkeypatch
+):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from openpyxl import Workbook
+
+    if observed == "pdf":
+        raw = _generated_text_pdf()
+    elif observed == "mp4":
+        raw = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42"
+    elif observed == "html":
+        raw = b"<!doctype html><html><body>Download unavailable</body></html>"
+    elif observed == "unknown":
+        raw = b"PK\x03\x04truncated container"
+    elif observed == "zip":
+        output = BytesIO()
+        with ZipFile(output, "w") as archive:
+            archive.writestr("notes.txt", "<title>Contents of a generic ZIP</title>")
+        raw = output.getvalue()
+    else:
+        output = BytesIO()
+        workbook = Workbook()
+        workbook.template = observed != "xlsm"
+        marker = "Published workbook can be read by the XLSX extractor. " * 3
+        workbook.active.append([marker])
+        workbook.save(output)
+        if observed != "xltx":
+            synthetic = BytesIO()
+            mime_stub = b"template" if observed == "xltm" else b"sheet"
+            with ZipFile(output) as archive, ZipFile(synthetic, "w") as revised:
+                for name in archive.namelist():
+                    data = archive.read(name)
+                    if name == "[Content_Types].xml":
+                        data = data.replace(
+                            b"application/vnd.openxmlformats-officedocument.spreadsheetml."
+                            + mime_stub
+                            + b".main+xml",
+                            b"application/vnd.ms-excel." + mime_stub + b".macroEnabled.main+xml",
+                        )
+                    revised.writestr(name, data)
+            output = synthetic
+        raw = output.getvalue()
+
+    class Crawler(_FixtureCrawler):
+        def _download_file(self, url, staging_dir, **kwargs):
+            file, _headers, response_url, digest, size = super()._download_file(
+                url, staging_dir, **kwargs
+            )
+            return file, {"content-type": mime}, response_url, digest, size
+
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime.json")
+    url = f"https://documents.example/{file_name}"
+    site = runtime.Site("format-fixture", "collect", (url,), ("documents.example",))
+    state, site_state = {"articles": {}}, {}
+    result = runtime._capture(
+        site,
+        state,
+        Crawler(b"", [raw]),
+        tmp_path,
+        site_state,
+        initial_frontier=[{"kind": "document", "url": url}],
+    )
+    fetch = state["report_capture_rounds"][site_state["material_round"]]["fetches"][url]
+    assert bool(result["downloads"]) is admitted
+    assert fetch["status"] == ("fetched" if admitted else "response_not_accepted")
+    assert fetch["actual_type"] == observed
+    assert fetch["original_format"]["declared_content_type"] == mime
+    assert fetch["original_format"]["conflict_reason"] == conflict
+    assert fetch["observed_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert fetch["response_url"] == url
+    if not admitted:
+        assert "non-document response" in fetch["rejection_error"]
+        if observed == "html":
+            assert fetch["rejection_reason"] == "returned_html"
+        elif conflict == "declared_pdf_mismatch":
+            assert fetch["rejection_reason"] == "declared_pdf_mismatch"
+        else:
+            assert "rejection_reason" not in fetch
+    elif file_name.endswith(".xlsx"):
+        [article] = result["downloads"]
+        assert article["detected_kind"] == "xlsx"
+        assert marker.strip() in runtime._extract_markdown(raw, mime, url, tmp_path)
+
+
+def test_failed_container_inspection_keeps_pdf_rejected_and_supported_office_eligible(
+    tmp_path, monkeypatch
+):
+    from io import BytesIO
+    from zipfile import ZIP_DEFLATED, ZipFile
+    from zlib import error as ZlibError
+
+    from docx import Document
+
+    from ai_actuarial import original_format
+
+    compressed = BytesIO()
+    with ZipFile(compressed, "w", compression=ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", b"unsupported manifest")
+    broken = bytearray(compressed.getvalue())
+    broken[30 + len("[Content_Types].xml")] = 7  # Reserved DEFLATE block type.
+    with ZipFile(BytesIO(broken)) as archive:
+        with pytest.raises(ZlibError):
+            archive.read("[Content_Types].xml")
+    bad_url = "https://documents.example/report.pdf"
+    assert (
+        original_format.inspect_original(bytes(broken), "application/pdf", bad_url)["observed_type"]
+        == "unknown"
+    )
+    with pytest.raises(runtime.RuntimeErrorSafe, match="unsupported document bytes"):
+        runtime._extract_markdown(bytes(broken), "application/pdf", bad_url, tmp_path)
+
+    source = BytesIO()
+    document = Document()
+    marker = (
+        "Supported Office file can still proceed to extraction after an unavailable probe. " * 2
+    )
+    document.add_paragraph(marker)
+    document.save(source)
+    monkeypatch.setattr(original_format, "_MAX_ZIP_ENTRIES", 0)
+    url = "https://documents.example/report.docx"
+    assert (
+        original_format.inspect_original(source.getvalue(), "", url)["observed_type"] == "unknown"
+    )
+    assert marker.strip() in runtime._extract_markdown(source.getvalue(), "", url, tmp_path)
+    with pytest.raises(runtime.RuntimeErrorSafe, match="unsupported document bytes"):
+        runtime._extract_markdown(source.getvalue(), "application/pdf", bad_url, tmp_path)
+
+
+def test_format_evidence_does_not_replace_http_error_or_budget_pause(tmp_path, monkeypatch):
+    class Crawler(_FixtureCrawler):
+        def _download_file(self, url, *_args, **_kwargs):
+            self.site_attempts += 1
+            runtime.Crawler._raise_for_status(url, 404)
+
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime.json")
+    missing, paused = (f"https://documents.example/{path}.pdf" for path in ("missing", "paused"))
+    site = runtime.Site("format-fixture", "collect", (missing,), ("documents.example",))
+    state, site_state = {"articles": {}}, {}
+    result = runtime._capture(
+        site,
+        state,
+        Crawler(b"", []),
+        tmp_path,
+        site_state,
+        request_limit=1,
+        initial_frontier=[{"kind": "document", "url": url} for url in (missing, paused)],
+    )
+    fetches = state["report_capture_rounds"][site_state["material_round"]]["fetches"]
+    assert result["budget_exhausted"] and site_state["cursor"] == 1
+    assert set(fetches) == {missing}
+    assert fetches[missing]["status"] == "retrieval_failed"
+    assert "HTTP Error 404" in fetches[missing]["retrieval_error"]
+    assert "original_format" not in fetches[missing]
+
+
+@pytest.mark.parametrize("off_host", [False, True])
+def test_pdf_conflict_reason_does_not_replace_source_or_pdf_header_gate(
+    tmp_path, monkeypatch, off_host
+):
+    class Crawler(_FixtureCrawler):
+        def _download_file(self, url, staging_dir, **kwargs):
+            staging, headers, final, digest, size = super()._download_file(
+                url, staging_dir, **kwargs
+            )
+            if off_host:
+                final = "https://outside.example/report.pdf"
+            return staging, headers, final, digest, size
+
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime.json")
+    raw = b"PK\x03\x04truncated container" if off_host else b"prefixed\n" + _generated_text_pdf()
+    url = "https://documents.example/report.pdf"
+    site = runtime.Site("format-fixture", "collect", (url,), ("documents.example",))
+    state, site_state = {"articles": {}}, {}
+    result = runtime._capture(
+        site,
+        state,
+        Crawler(b"", [raw]),
+        tmp_path,
+        site_state,
+        initial_frontier=[{"kind": "document", "url": url, "expected_pdf": True}],
+    )
+    fetch = state["report_capture_rounds"][site_state["material_round"]]["fetches"][url]
+    assert not result["downloads"] and fetch["status"] == "response_not_accepted"
+    assert fetch["actual_type"] == ("unknown" if off_host else "pdf")
+    assert "rejection_reason" not in fetch
+    assert ("redirect" if off_host else "non-PDF response") in fetch["rejection_error"]
 
 
 def test_extensionless_generic_zip_keeps_unsupported_type() -> None:
