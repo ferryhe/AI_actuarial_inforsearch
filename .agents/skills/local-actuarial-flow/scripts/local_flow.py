@@ -660,6 +660,23 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
                         )
                     for field, value in counts.items():
                         _nonnegative_int(value, f"collection {field}")
+                if "collection_failures" in run:
+                    failures = run["collection_failures"]
+                    if (
+                        not isinstance(failures, list)
+                        or any(
+                            not isinstance(event, dict)
+                            or event.get("lane") not in ("changed", "history")
+                            or not isinstance(event.get("url"), str)
+                            or not isinstance(event.get("error"), str)
+                            for event in failures
+                        )
+                        or any(
+                            sum(event["lane"] == lane for event in failures) != counts["failed"]
+                            for lane, counts in progress.items()
+                        )
+                    ):
+                        raise FlowError(f"{source}: collection failures must match lane counts")
                 if sum(counts["requests"] for counts in progress.values()) > request_count:
                     raise FlowError(f"{source}: collection lanes exceed the site request total")
                 for field in ("changed_remaining", "retry_remaining"):
@@ -2557,6 +2574,134 @@ def _daily_material_intake(
     }
 
 
+def _failure_kind(error):
+    if "outside the approved site skill" in error:
+        return "outside_scope"
+    if "robots.txt disallows" in error:
+        return "publisher_restriction"
+    if "HTTP Error 404" in error:
+        return "not_found"
+    if "marked section" in error or "non-PDF response" in error or "did not parse" in error:
+        return "format_or_parse"
+    return "other"
+
+
+def _collection_outcomes(receipts):
+    """Count events from the run, never from the bounded sample of outstanding work."""
+    seen = set()
+    rounds = []
+    breakdown = Counter()
+    pending = {}
+    external = []
+    failed = unknown = 0
+    for receipt in receipts:
+        site = receipt["site_id"]
+        for run in receipt.get("catalog_runs", []):
+            key = site, run["run_id"]
+            if key in seen or run.get("observation_only"):
+                continue
+            seen.add(key)
+            progress = run.get("collection_progress")
+            events = run.get("collection_failures")
+            stops = [s for s in run.get("collection_stops", []) if s.get("error")]
+            pending[site] = []
+            external.extend({"site_id": site, **row} for row in run.get("external_references", []))
+            total = sum(p["failed"] for p in progress.values()) if progress else None
+            rounds.append({"site_id": site, "run_id": run["run_id"], "failed": total})
+            if total is None:
+                unknown += 1
+            else:
+                failed += total
+            for lane in ("changed", "history"):
+                sample = [s for s in stops if s["lane"] == lane]
+                count = progress[lane]["failed"] if progress else None
+                current = []
+                if count and events is not None:
+                    current = [event for event in events if event["lane"] == lane]
+                elif count and len(sample) == count and len(stops) < 8:
+                    # Legacy receipts have no event list. Require corroboration from
+                    # the download stage, which only retains the last few errors.
+                    stage_error = receipt.get("stages", {}).get("downloaded", {}).get("error") or ""
+                    if all(row["error"] in stage_error for row in sample) and any(
+                        row["url"] in stage_error for row in sample
+                    ):
+                        current = sample
+                if count and len(current) == count:
+                    breakdown.update(_failure_kind(row["error"]) for row in current)
+                elif count:
+                    breakdown["unattributed"] += count
+                current_urls = {row["url"] for row in current}
+                for row in sample:
+                    if row["url"] not in current_urls:
+                        pending[site].append(
+                            {
+                                "site_id": site,
+                                "url": row["url"],
+                                "error": row["error"],
+                                "timing": (
+                                    "prior" if count == 0 or events is not None else "unknown"
+                                ),
+                            }
+                        )
+    return {
+        "rounds": rounds,
+        "known_failures": failed,
+        "unknown_rounds": unknown,
+        "by_reason": dict(breakdown),
+        "skipped_external_references": external,
+        "pending_error_sample": [row for rows in pending.values() for row in rows],
+    }
+
+
+def _collection_outcome_text(outcomes, language):
+    if not outcomes or not outcomes["rounds"]:
+        return []
+    labels = {
+        "outside_scope": ("站外链接受阻", "outside scope"),
+        "publisher_restriction": ("发布方限制", "publisher restrictions"),
+        "not_found": ("失效链接 404", "HTTP 404"),
+        "format_or_parse": ("文件格式或解析", "format or parse"),
+        "other": ("其他", "other"),
+        "unattributed": ("原因待核", "unattributed"),
+    }
+    details = [
+        f"{_text(language, *labels[kind])} {count}" for kind, count in outcomes["by_reason"].items()
+    ]
+    n = outcomes["known_failures"]
+    unknown = outcomes["unknown_rounds"]
+    parts = [_text(language, f"已核实的采集失败 {n} 次", f"Verified collection failures {n}")]
+    parts.extend(details)
+    if unknown:
+        parts.append(
+            _text(language, f"另有 {unknown} 轮缺少计数", f"{unknown} rounds without counts")
+        )
+    skipped = len(outcomes["skipped_external_references"])
+    if skipped:
+        parts.append(
+            _text(
+                language, f"另跳过站外引用 {skipped} 条", f"External references skipped {skipped}"
+            )
+        )
+    prior = Counter(row["timing"] for row in outcomes["pending_error_sample"])
+    if prior["prior"]:
+        parts.append(
+            _text(
+                language,
+                f"历史错误待复核（抽样）{prior['prior']} 条",
+                f"Prior errors pending review (sample) {prior['prior']}",
+            )
+        )
+    if prior["unknown"]:
+        parts.append(
+            _text(
+                language,
+                f"发生时间待核（抽样）{prior['unknown']} 条",
+                f"Unknown timing (sample) {prior['unknown']}",
+            )
+        )
+    return ["- " + _text(language, "，", ", ").join(parts)]
+
+
 def make_report(
     day: date,
     receipts: dict[tuple[str, str], dict[str, Any]],
@@ -2679,6 +2824,12 @@ def make_report(
         },
         "seven_day_window": window,
         "catalog_week": _catalog_week(day, receipts, followups=catalog_followups),
+        "collection_outcomes": _collection_outcomes(
+            row
+            for row in collection
+            if runtime_output is None
+            or (not runtime_output.get("preview") and row["site_id"] in matched_runtime_sites)
+        ),
         "material_intake": _daily_material_intake(
             day,
             receipts,
@@ -3684,6 +3835,7 @@ def _executive_summary(report: dict[str, Any], language: str = "zh") -> list[str
             f"- Visible output: {useful_output} ({output_scope}).",
         ),
         f"- {_material_intake_text(report.get('material_intake'), language)}",
+        *_collection_outcome_text(report.get("collection_outcomes"), language),
         _text(
             language,
             f"- 阻塞与暂停：{blockers}。监控项另列、不计入来源采集；保留项不执行。",
@@ -4297,7 +4449,8 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                 ]
                 for row in priority_stops[:2]:
                     reason = row.get("error") or _text(language, "待续跑", "Awaiting next run")
-                    lines.append(f"  - {row['url']} · {reason}")
+                    label = _text(language, "待办抽样，最近记录", "Pending sample, last recorded")
+                    lines.append(f"  - {label} · {row['url']} · {reason}")
             for change in (*discoveries, *run["changes"]):
                 title = change.get("title") or change["url"]
                 parent = change.get("parent_url")

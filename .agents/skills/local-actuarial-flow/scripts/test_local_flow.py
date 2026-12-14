@@ -1350,5 +1350,53 @@ class LocalFlowTests(unittest.TestCase):
             self.assertIn("plan", root_help.getvalue())
 
 
+class CollectionOutcomeTests(unittest.TestCase):
+    def test_only_current_failures_count_and_duplicate_runs_do_not_add(self):
+        old = {
+            "url": "https://example.org/a",
+            "error": "unknown status keyword 'z7' in marked section",
+            "lane": "history",
+            "attempts": 1,
+        }
+        blocked = {
+            "url": "https://example.org/b",
+            "error": "publisher robots.txt disallows b",
+            "lane": "changed",
+        }
+        run = {
+            "run_id": "a",
+            "collection_progress": {"history": {"failed": 0}, "changed": {"failed": 1}},
+            "collection_stops": [old, blocked],
+            "collection_failures": [blocked],
+            "external_references": [{"url": "https://example.org/c", "host": "example.net"}],
+        }
+        result = flow._collection_outcomes([{"site_id": "aaa", "catalog_runs": [run, run]}])
+        self.assertEqual(result["known_failures"], 1)
+        self.assertEqual(result["by_reason"], {"publisher_restriction": 1})
+        self.assertEqual(result["pending_error_sample"][0]["timing"], "prior")
+        self.assertEqual(len(result["skipped_external_references"]), 1)
+        self.assertIn("历史错误待复核", flow._collection_outcome_text(result, "zh")[0])
+        self.assertIn("Prior errors", flow._collection_outcome_text(result, "en")[0])
+
+    def test_legacy_stops_are_not_a_failure_log(self):
+        old = {"url": "https://example.org/a", "error": "HTTP Error 404", "lane": "history"}
+        run = {"run_id": "a", "collection_stops": [old]}
+        receipt = {"site_id": "cas", "catalog_runs": [run]}
+        result = flow._collection_outcomes([receipt])
+        self.assertEqual(result["unknown_rounds"], 1)
+        self.assertEqual(result["pending_error_sample"][0]["timing"], "unknown")
+        run["collection_progress"] = {"history": {"failed": 0}, "changed": {"failed": 0}}
+        result = flow._collection_outcomes([receipt])
+        self.assertEqual(result["known_failures"], 0)
+        self.assertEqual(result["pending_error_sample"][0]["timing"], "prior")
+        run["collection_progress"]["history"]["failed"] = 9
+        result = flow._collection_outcomes([receipt])
+        self.assertEqual(result["by_reason"], {"unattributed": 9})
+        self.assertEqual(result["pending_error_sample"][0]["timing"], "unknown")
+        run["collection_progress"]["history"]["failed"] = 1
+        receipt["stages"] = {"downloaded": {"error": "https://example.org/a: HTTP Error 404"}}
+        self.assertEqual(flow._collection_outcomes([receipt])["by_reason"], {"not_found": 1})
+
+
 if __name__ == "__main__":
     unittest.main()
