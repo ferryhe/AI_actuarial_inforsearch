@@ -448,10 +448,18 @@ def catalog_current_sources(inventory, observations=None):
     sources = defaultdict(list)
     for scope_id, run_id in snapshots:
         snapshot = scopes[scope_id]["snapshots"].get(run_id, {})
+        pages = snapshot.get("pages", [])
+        content_types = {
+            (page.get("artifact_path"), page.get("sha256")): page["content_type"]
+            for page in pages
+            if page.get("content_type") and page.get("artifact_path") and page.get("sha256")
+        }
         for row in snapshot.get("entries", []):
+            content_type = content_types.get((row.get("cached_original"), row.get("version_hint")))
             sources[row["url"]].append(
                 {
-                    **catalog_observed_source(row, snapshot.get("pages", [])),
+                    **catalog_observed_source(row, pages),
+                    **({"content_type": content_type} if content_type else {}),
                     "scope_id": scope_id,
                     "run_id": run_id,
                 }

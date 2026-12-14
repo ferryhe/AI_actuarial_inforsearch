@@ -18,6 +18,7 @@ from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
 from . import content_hub as hub
+from .original_format import inspect_original
 from .source_portals import canonical_collection_host
 from .source_registry import PENDING_KEY, resolve_source, source_sql
 
@@ -50,7 +51,6 @@ _ERROR_PAGE = re.compile(
     r"^(404|403|access denied|page not found|just a moment|request rejected|sign in|log in)\b",
     re.I,
 )
-_HTML = re.compile(rb"<(?:!doctype\s+html|html\b|head\b|body\b|main\b|article\b)", re.I)
 SOA_DOWNLOAD_CARD_RULE = "soa-download-cards@1"
 SOA_ORDINARY_COVER_RULE = "soa-ordinary-cover-month@1"
 _SOA_HOSTS = {"www.soa.org", "soa.org"}
@@ -97,15 +97,7 @@ def _title(value):
 
 
 def _kind(raw):
-    if raw is None:
-        return "unavailable"
-    if b"%PDF-" in raw[:1024] and not _HTML.search(raw[:1024].split(b"%PDF-", 1)[0]):
-        return "pdf"
-    if _HTML.search(raw[:8192]):
-        return "html"
-    if raw.startswith((b"PK\x03\x04", bytes.fromhex("d0cf11e0a1b11ae1"))):
-        return "office"
-    return "other"
+    return inspect_original(raw)["observed_type"]
 
 
 def report_link_base(page_url: str, base_href: str | None) -> str:
@@ -709,7 +701,12 @@ def _version(cursor, source):
     cursor.execute(
         "SELECT v.content_version_id AS version_id, b.cas_relpath, b.byte_size, b.availability, "
         "EXISTS (SELECT 1 FROM content_versions other WHERE other.url_identity_sha256 = v.url_identity_sha256 "
-        "AND other.content_version_id <> v.content_version_id) AS multiple_versions "
+        "AND other.content_version_id <> v.content_version_id) AS multiple_versions, "
+        "(SELECT COALESCE(r.source_metadata_json::jsonb->>'original_declared_content_type', "
+        "r.source_metadata_json::jsonb->>'content_type') FROM source_record_map r "
+        "WHERE r.content_version_id = v.content_version_id AND r.source_table = 'files' "
+        "AND r.source_metadata_json::jsonb->>'content_type' IS NOT NULL "
+        "ORDER BY r.source_snapshot_id DESC, r.legacy_pk_json LIMIT 1) AS declared_content_type "
         "FROM content_versions v LEFT JOIN content_blobs b ON b.sha256 = v.blob_sha256 "
         "WHERE v.url_identity_sha256 = %s AND v.raw_sha256 = %s AND v.url_value_json::jsonb = %s",
         (hashlib.sha256(url.encode()).hexdigest(), digest, Json(url)),
@@ -1284,10 +1281,21 @@ def _candidate_links(
         if capture_url not in inspected:
             target = _version(cursor, fetch) if fetch and fetch.get("sha256") else None
             raw, check = _read_raw(root, target)
-            kind = _kind(raw)
+            original_format = (
+                inspect_original(
+                    raw,
+                    (fetch.get("original_format") or {}).get(
+                        "declared_content_type", target["declared_content_type"] or ""
+                    ),
+                    fetch.get("response_url") or target["url"],
+                )
+                if raw is not None
+                else (fetch or {}).get("original_format")
+            )
+            kind = original_format["observed_type"] if raw is not None else "unavailable"
             pdf, pdf_language = _read_report_pdf(raw) if kind == "pdf" else (None, "")
-            inspected[capture_url] = target, check, kind, pdf, pdf_language
-        target, check, kind, pdf, pdf_language = inspected[capture_url]
+            inspected[capture_url] = target, check, kind, pdf, pdf_language, original_format
+        target, check, kind, pdf, pdf_language, original_format = inspected[capture_url]
         if cover_pdfs is not None:
             cover_pdfs[anchor["position"]] = pdf, pdf_language
         status, reason = "pending", "version_unproven"
@@ -1313,24 +1321,33 @@ def _candidate_links(
         elif fetch and fetch["status"] in {"source_recheck_required", "retrieval_failed"}:
             status, reason = "pending", fetch["status"]
         elif fetch and fetch.get("status") != "fetched":
-            status, reason = "unavailable", (
+            status, reason = "unavailable", fetch.get("rejection_reason") or (
                 "returned_html" if fetch.get("actual_type") == "html" else str(fetch["status"])
             )
         elif target and check != "verified":
             status, reason = "unavailable", check
         elif target and kind == "html":
             status, reason = "unavailable", "returned_html"
-        elif target and kind != "pdf" and anchor.get("download_filename"):
+        elif (
+            target
+            and kind != "pdf"
+            and (
+                anchor.get("pdf_declared")
+                or urlsplit(requested).path.lower().endswith(".pdf")
+                or original_format["declared_extension"] == ".pdf"
+            )
+        ):
             status, reason = "unavailable", "declared_pdf_mismatch"
         elif language_conflict:
             status, reason = "pending", "language_conflict"
-        elif target and kind in {"pdf", "office", "other"}:
+        elif target and kind not in {"html", "unavailable"}:
             if role == "unclassified":
                 status, reason = "pending", "role_unproven"
             else:
                 status, reason = "confirmed", "verified_source_and_target"
         if rule_failed:
-            status, reason = "pending", "rule_evidence_unavailable"
+            status = "pending"
+            reason = (fetch or {}).get("rejection_reason") or "rule_evidence_unavailable"
             if check == "verified" and fetch["status"] == "fetched":
                 if kind != "pdf":
                     reason = "returned_html" if kind == "html" else "declared_pdf_mismatch"
@@ -1365,6 +1382,12 @@ def _candidate_links(
                 "response_url": (fetch or {}).get("response_url"),
                 "actual_type": kind if target else (fetch or {}).get("actual_type", "unavailable"),
                 "observed_sha256": (fetch or {}).get("observed_sha256"),
+                **({"original_format": original_format} if original_format else {}),
+                **(
+                    {"rejection_error": fetch["rejection_error"]}
+                    if fetch and fetch.get("rejection_error")
+                    else {}
+                ),
                 **(
                     {"retrieval_error": fetch["retrieval_error"]}
                     if fetch and fetch.get("retrieval_error")
@@ -1752,12 +1775,14 @@ def read_report_artifact(root, version_id, raw_sha256, *, database_url=None, sch
     finally:
         connection.close()
     exact = hub.content_hub_read_version(url, raw_sha256, database_url, schema=schema)
+    original_format = inspect_original(raw, (record or {}).get("declared_content_type") or "", url)
     return {
         **exact,
         "blob_available": raw is not None,
         "raw_bytes": raw,
         "original_status": status,
-        "actual_type": _kind(raw),
+        "actual_type": original_format["observed_type"],
+        "original_format": original_format,
         "links": links,
         **({"date_evidence": dates} if dates else {}),
     }

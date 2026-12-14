@@ -2444,6 +2444,205 @@ def test_iaba_direct_file_hash_belongs_to_the_file_and_parent_is_attribution():
     assert inventory["scopes"][catalog.scope_key(scope)]["snapshots"]["old"]["entries"] == [before]
 
 
+@pytest.mark.parametrize("case", ["registered-pdf", "registered-pdf-word", "docx", "extensionless"])
+def test_existing_catalog_cache_retains_mime_without_changing_replayed_entries(
+    tmp_path, monkeypatch, case
+):
+    import hashlib
+    import io
+    import json
+
+    from docx import Document
+
+    from ai_actuarial import capacity
+    from ai_actuarial import local_collection_runtime as runtime
+    from tests.test_local_collection_runtime import _generated_text_pdf
+
+    if case.startswith("registered-pdf"):
+        site = runtime.SITES["iaba"]
+        scope = next(
+            scope
+            for scope in runtime.SITE_SKILLS["iaba"][1]
+            if scope.format == "file" and scope.source_url
+        )
+        url = scope.url
+    else:
+        url = f"https://documents.example/download{'.docx' if case == 'docx' else '?id=415'}"
+        site = runtime.Site("format-fixture", "collect", (url,), ("documents.example",))
+        scope = catalog.Scope(url, "", format="file", title="Archived research document")
+    if case == "registered-pdf":
+        mime, kind, raw = "application/pdf", "pdf", _generated_text_pdf()
+        marker = "Actuarial public PDF extraction text."
+    else:
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        kind = "docx"
+        stream = io.BytesIO()
+        marker = "Cached actuarial report retains its original admission conditions. " * 3
+        document = Document()
+        document.add_paragraph(marker)
+        document.save(stream)
+        raw = stream.getvalue()
+    artifact = tmp_path / "archived-source"
+    artifact.write_bytes(raw)
+    page = {
+        "url": url,
+        "content_type": mime,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "artifact_path": str(artifact),
+    }
+    previous = {
+        "url": url,
+        "title": scope.title,
+        "kind": "file",
+        "version_hint": page["sha256"],
+        "parent_url": url,
+        "cached_original": page["artifact_path"],
+        **({"attribution_url": scope.source_url} if scope.source_url else {}),
+    }
+    stored = json.loads(json.dumps({**page, "entries": [previous], "next_pages": []}))
+    replay = dict(stored)
+    entries, next_pages = runtime._catalog_parse_observation(site, scope, replay, raw)
+    assert entries == stored["entries"] and next_pages == stored["next_pages"]
+    assert replay["original_format"]["observed_type"] == kind
+
+    inventory = {}
+    catalog.finish_scope(inventory, scope, "old", "2026-12-12", stored["entries"], [stored])
+    frontier = runtime._catalog_frontier(
+        inventory, {}, catalog.catalog_current_sources(inventory), "2026-12-13"
+    )
+    [candidate] = frontier
+    assert candidate["discovery_metadata"]["catalog_original"]["content_type"] == mime
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime.json")
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+
+    class NoNetwork:
+        def begin_site(self, budget):
+            self.site_attempts = 0
+            self.site_budget = budget
+
+    state, site_state = {"articles": {}}, {}
+    result = runtime._capture(
+        site, state, NoNetwork(), tmp_path, site_state, initial_frontier=frontier
+    )
+    assert result["request_count"] == 0
+    fetch = state["report_capture_rounds"][site_state["material_round"]]["fetches"][url]
+    assert fetch["actual_type"] == kind and fetch["original_format"] == replay["original_format"]
+    assert fetch["url"] == fetch["response_url"] == url
+    assert fetch["observed_sha256"] == stored["sha256"]
+    if case in {"registered-pdf", "docx"}:
+        [record] = result["downloads"]
+        assert fetch["status"] == "fetched" and record["content_type"] == "application/octet-stream"
+        assert record["raw_sha256"] == stored["sha256"] and record["url"] == url
+        assert record["original_format"] == replay["original_format"]
+        assert marker.strip() in runtime._convert_article(record, tmp_path)
+    else:
+        assert not result["downloads"] and not state["articles"]
+        assert fetch["status"] == "response_not_accepted"
+        assert "non-document response" in fetch["rejection_error"]
+        if case == "registered-pdf-word":
+            assert fetch["original_format"]["declared_extension"] == ".pdf"
+            assert fetch["rejection_reason"] == "declared_pdf_mismatch"
+        else:
+            assert fetch["original_format"]["declared_extension"] == ""
+            assert "rejection_reason" not in fetch
+    assert stored["entries"] == [previous]
+
+
+@pytest.mark.parametrize("status", ["pending", "verified"])
+def test_replay_catalog_returns_file_original_format_without_editing_archive(
+    tmp_path, capsys, status
+):
+    import hashlib
+    import io
+    import json
+
+    from docx import Document
+
+    from ai_actuarial import local_collection_runtime as runtime
+    from tests.test_report_materials import _pdf
+
+    site = runtime.SITES["iaba"]
+    scope = next(item for item in runtime.SITE_SKILLS["iaba"][1] if item.format == "file")
+    archive = {}
+    if status == "pending":
+        stream = io.BytesIO()
+        Document().save(stream)
+        raw = stream.getvalue()
+        observed = "docx"
+    else:
+        raw = _pdf(b"Offline IABA attachment")
+        observed = "pdf"
+    artifact = tmp_path / "original"
+    artifact.write_bytes(raw)
+    page = {
+        "url": scope.url,
+        "artifact_path": str(artifact),
+        "content_type": "application/pdf",
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    if status == "pending":
+        archive["pending"] = {catalog.scope_key(scope): {"last_response": page}}
+    else:
+        parsed_entries, successors = runtime._catalog_parse_observation(
+            site, scope, dict(page), raw
+        )
+        page.update(entries=parsed_entries, next_pages=successors)
+        catalog.finish_scope(archive, scope, "old", "2026-12-12", parsed_entries, [page])
+    state = tmp_path / "runtime-state.json"
+    state.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "sites": {site.site_id: {"catalog": archive}},
+                "articles": {},
+                "target_acks": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "data_root": str(tmp_path),
+                "state_root": str(tmp_path),
+                "hub_connection_file": str(tmp_path / "unused"),
+                "targets": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    old_state = state.read_bytes()
+    result = runtime.main(
+        ["replay-catalog", "--site", site.site_id, "--config", str(config), "--json"]
+    )
+    assert result == 3  # The other registered scopes have no archived observation.
+    report = json.loads(capsys.readouterr().out)
+    assert report["schema_version"] == 1 and report["http_requests"] == 0
+    [matched] = [row for row in report["scopes"] if row["scope_id"] == catalog.scope_key(scope)]
+    assert matched["status"] == status
+    if status == "pending":
+        assert matched["raw_verified"] is True and matched["resume_url"] == scope.url
+        evidence = matched["evidence"]
+    else:
+        assert matched["entries"] == matched["pages"] == 1 and not matched["changes"]
+        [evidence] = matched["file_originals"]
+    assert evidence["url"] == scope.url and evidence["sha256"] == page["sha256"]
+    assert evidence["original_format"] == {
+        "declared_content_type": "application/pdf",
+        "declared_extension": ".pdf",
+        "observed_type": observed,
+        "conflict_reason": "declared_pdf_mismatch" if status == "pending" else "",
+    }
+    second = runtime.main(
+        ["replay-catalog", "--site", site.site_id, "--config", str(config), "--json"]
+    )
+    assert second == result and json.loads(capsys.readouterr().out) == report
+    assert state.read_bytes() == old_state
+    assert artifact.read_bytes() == raw
+
+
 def test_france_registrations_accept_the_official_high_document_number():
     from ai_actuarial import local_collection_runtime as runtime
 
