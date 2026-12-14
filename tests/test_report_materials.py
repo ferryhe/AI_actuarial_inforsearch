@@ -4352,8 +4352,10 @@ def test_page_without_confirmed_body_suggests_verified_publisher_pdfs(tmp_path, 
             live=True,
             capture_finished=finished,
             pdf_title_cache=cache,
+            report_rules={materials.SOA_LINKED_TITLE_RULE: "enabled"},
             **opts,
         )
+        assert "linked_pdf_suggestions" not in result
         if conflicting:
             assert {edge["target_version_id"] for edge in result["links"]} == expected
             assert {(edge["role"], edge["status"], edge["reason"]) for edge in result["links"]} == {
@@ -6500,3 +6502,339 @@ def test_soa_ordinary_cover_month_does_not_enable_generic_historical_body(tmp_pa
         assert materials.parse_report_links(raw, page, report_rules=rules) == (
             materials.parse_report_links(raw, page)
         )
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_reasons"),
+    [
+        ("weak", {"anchor_title_unproven"}),
+        ("archive", {"anchor_title_unproven", "multiple_linked_files"}),
+        ("confirmed_html", {"anchor_title_unproven"}),
+        ("pending_pdf", {"anchor_title_unproven", "multiple_linked_files"}),
+        ("competition", {"multiple_primary_candidates"}),
+        ("competition_opaque", {"multiple_primary_candidates"}),
+        ("abstract", {"abstract"}),
+        ("translation", {"translation", "language_conflict"}),
+        ("compilation", {"compilation_part"}),
+        ("year", {"title_year_conflict", "metadata_title_mismatch", "cover_title_unproven"}),
+        (
+            "cover_year_empty",
+            {"title_year_conflict", "metadata_title_missing", "cover_title_unproven"},
+        ),
+        ("cover_year_stale", {"title_year_conflict", "cover_title_unproven"}),
+        ("cover_publication_date", {"anchor_title_unproven"}),
+        ("cover_other_title", {"cover_title_unproven"}),
+        ("cover_prose", {"cover_title_unproven"}),
+        ("cover_related", {"cover_title_unproven"}),
+        ("cover_related_year", {"cover_title_unproven"}),
+        ("cover_wrapped", {"anchor_title_unproven"}),
+        ("revision", {"multiple_target_versions"}),
+        ("unlinked", None),
+        ("wrong_hash", None),
+        ("wrong_url", None),
+    ],
+)
+def test_linked_pdf_title_evidence_is_only_in_local_preview(
+    tmp_path, monkeypatch, case, expected_reasons
+):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    title = "Mortality Experience Study for 2025"
+    competing = case in {"competition", "competition_opaque"}
+    label = {
+        "competition": "Full Report",
+        "competition_opaque": "Full Report",
+        "abstract": "Executive Summary",
+        "translation": "Spanish Translation",
+        "compilation": "Essay Collection",
+    }.get(case, "Mortality Experience")
+    other = PDF.replace(".pdf", "-other.pdf")
+    links = [] if case == "unlinked" else [(PDF, label), (PDF, label)]
+    if case == "competition_opaque":
+        other = "https://www.soa.org/research/download?document=2"
+    if competing:
+        links.append((other, "Full Report"))
+    if case == "archive":
+        links.append((PDF.replace(".pdf", "-data.zip"), "Data Download"))
+    if case in {"confirmed_html", "pending_pdf"}:
+        links.append((other, "Open PDF"))
+    db = _database(tmp_path, "linked-title-review")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    intro = _ingest(db, tmp_path, PAGE, _page(links=links, title=title), content_type="text/html")
+    earlier_title = title.replace("2025", "2024")
+    pdf_title = {"year": earlier_title, "cover_year_empty": ""}.get(case, title)
+    cover_title = {
+        "year": earlier_title,
+        "cover_year_empty": earlier_title,
+        "cover_year_stale": earlier_title,
+        "cover_other_title": "Retirement Experience Study for 2024",
+        "cover_prose": f"For more details see the {earlier_title} from last year.",
+    }.get(case, title)
+    cover_date = "February 2024" if case == "cover_publication_date" else "February 2025"
+    cover = {
+        "cover_related": ("Pension Experience Study for 2025", "Related report:", title),
+        "cover_related_year": (
+            "Pension Experience Study for 2025",
+            "Related report:",
+            earlier_title,
+        ),
+        "cover_wrapped": (cover_date, "Mortality Experience", "Study for 2025"),
+    }.get(case, (cover_date, cover_title))
+    expected_title_lines = {
+        "cover_related": [],
+        "cover_related_year": [],
+        "cover_wrapped": [
+            {"line": 2, "text": "Mortality Experience"},
+            {"line": 3, "text": "Study for 2025"},
+        ],
+    }.get(case, [{"line": 2, "text": title}] if cover_title == title else [])
+    language = "es" if case == "translation" else "en"
+    original = _ingest(db, tmp_path, PDF, _cover(pdf_title, *cover, language=language))
+    proof_url = PDF
+    proof_sha = original["raw_sha256"]
+    if case == "revision":
+        _ingest(db, tmp_path, PDF, _cover(title, title, "Revision"))
+    if case == "wrong_hash":
+        proof_sha = "1" * 64
+    if case == "wrong_url":
+        proof_url = other
+        proof_sha = _ingest(db, tmp_path, other, _cover(title, title))["raw_sha256"]
+    source = _source(PAGE, intro)
+    fetches = {PDF: {"status": "fetched", "url": proof_url, "sha256": proof_sha}}
+    if case == "competition_opaque":
+        opaque = _ingest(db, tmp_path, other, _cover(title, title))
+        fetches[other] = {"status": "fetched", **_source(other, opaque)}
+    if case == "confirmed_html":
+        html = _ingest(db, tmp_path, other, _page(url=other, links=[]), content_type="text/html")
+        fetches[other] = {"status": "fetched", **_source(other, html)}
+    baseline = materials.observe_report_page(tmp_path, source, fetches, **opts)
+
+    def publisher_scan(*_args):
+        pytest.fail("linked evidence may use only the exact captured PDF")
+
+    monkeypatch.setattr(materials, "_publisher_pdfs", publisher_scan)
+    mode = {materials.SOA_LINKED_TITLE_RULE: "enabled"}
+    preview = materials.observe_report_page(tmp_path, source, fetches, report_rules=mode, **opts)
+    assert preview == materials.observe_report_page(
+        tmp_path, source, fetches, report_rules=mode, **opts
+    )
+    suggestions = preview.pop("linked_pdf_suggestions", [])
+    assert preview == baseline
+    assert not materials.material_projection_page(0, **opts)
+    if expected_reasons is None:
+        assert not suggestions
+        return
+
+    hint = suggestions[0]
+    assert hint["target_url"] == PDF
+    assert hint["target_sha256"] == original["raw_sha256"]
+    assert hint["target_version_id"] == original["content_version_id"]
+    assert hint["page_version_id"] == intro["content_version_id"]
+    assert hint["file_count"] == (2 if competing or case in {"archive", "pending_pdf"} else 1)
+    assert hint["primary_candidate_count"] == (2 if competing else int(case == "pending_pdf"))
+    if case == "confirmed_html":
+        assert "multiple_linked_files" not in hint["reasons"]
+        assert any(item["reason"] == "returned_html" for item in baseline["links"])
+    if case == "competition_opaque":
+        assert {item["target_url"] for item in suggestions} == {PDF, other}
+        assert all("multiple_primary_candidates" in item["reasons"] for item in suggestions)
+    assert hint["metadata_title"] == pdf_title
+    assert hint["metadata_matches"] == (pdf_title == title)
+    assert hint["pdf_language"] == language
+    assert hint["cover_lines"] == expected_title_lines
+    assert hint["cover_title_matches"] == bool(expected_title_lines)
+    cover_year_conflict = cover_title == earlier_title
+    assert ("title_year_conflict" in hint["reasons"]) == cover_year_conflict
+    assert hint.get("cover_year_conflict_lines", []) == (
+        [{"line": 2, "text": earlier_title}] if cover_year_conflict else []
+    )
+    assert expected_reasons <= set(hint["reasons"])
+
+    proof = {
+        "schema_version": 1,
+        "pages": [
+            {
+                **source,
+                "targets": [
+                    {
+                        "target_url": target,
+                        "resolved_url": capture["url"],
+                        "sha256": capture["sha256"],
+                        "provenance": "offline_fixture",
+                    }
+                    for target, capture in fetches.items()
+                ],
+            }
+        ],
+    }
+    archive = materials.backfill_materials(tmp_path, evidence=proof, **opts)
+    assert archive["linked_pdf_suggestions"] == suggestions
+    off = materials.backfill_materials(
+        tmp_path, evidence=proof, report_rules={materials.SOA_LINKED_TITLE_RULE: "off"}, **opts
+    )
+    observed = materials.backfill_materials(
+        tmp_path,
+        evidence=proof,
+        report_rules={materials.SOA_LINKED_TITLE_RULE: "observe"},
+        apply=True,
+        **opts,
+    )
+    assert observed == archive
+    assert {k: v for k, v in archive.items() if k != "linked_pdf_suggestions"} == off
+    assert not materials.material_projection_page(0, **opts)
+
+
+@pytest.mark.parametrize("other_kind", ["translation", "html", "pending", "english"])
+def test_linked_pdf_competition_reads_verified_files_and_keeps_pending_proof(tmp_path, other_kind):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    second = PDF.replace(".pdf", "-second.pdf")
+    db = _database(tmp_path, "linked-competition")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    page = _ingest(
+        db,
+        tmp_path,
+        PAGE,
+        _page(links=[(PDF, "Full Report"), (second, "Full Report")]),
+        content_type="text/html",
+    )
+    original = _ingest(db, tmp_path, PDF, _cover(TITLE, TITLE))
+    if other_kind == "pending":
+        other = {"raw_sha256": "1" * 64}
+    elif other_kind == "html":
+        other = _ingest(db, tmp_path, second, _page(url=second, links=[]), content_type="text/html")
+    else:
+        language = "es" if other_kind == "translation" else "en"
+        other = _ingest(
+            db, tmp_path, second, _cover(TITLE, TITLE, "Other version", language=language)
+        )
+    fetches = {
+        url: {"status": "fetched", **_source(url, receipt)}
+        for url, receipt in ((PDF, original), (second, other))
+    }
+    source = _source(PAGE, page)
+    baseline = materials.observe_report_page(tmp_path, source, fetches, **opts)
+    preview = materials.observe_report_page(
+        tmp_path, source, fetches, report_rules={materials.SOA_LINKED_TITLE_RULE: "enabled"}, **opts
+    )
+    suggestions = preview.pop("linked_pdf_suggestions", [])
+    assert preview == baseline
+    assert not materials.material_projection_page(0, **opts)
+    if other_kind == "html":
+        assert not suggestions
+    elif other_kind == "translation":
+        [hint] = suggestions
+        assert hint["target_url"] == second
+        assert hint["primary_candidate_count"] == 1
+        assert {"translation", "language_conflict"} <= set(hint["reasons"])
+        assert "multiple_primary_candidates" not in hint["reasons"]
+    else:
+        assert len(suggestions) == (1 if other_kind == "pending" else 2)
+        assert all(hint["primary_candidate_count"] == 2 for hint in suggestions)
+        assert all("multiple_primary_candidates" in hint["reasons"] for hint in suggestions)
+
+
+@pytest.mark.parametrize(
+    ("section", "reason", "with_report"),
+    [
+        ("Executive Summary", "abstract", False),
+        ("Executive Summary", "abstract", True),
+        ("Collection of Essays", "compilation_part", True),
+        ("Appendix", "attachment", True),
+        ("Related Reports", "related", True),
+    ],
+)
+def test_linked_pdf_preview_uses_secondary_section_for_counts_and_hints(
+    tmp_path, section, reason, with_report
+):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    secondary = PDF.replace(".pdf", "-secondary.pdf")
+    db = _database(tmp_path, "linked-secondary-role")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    markup = f'<h2>{section}</h2><p><a href="{secondary}">Download PDF</a></p>'
+    captures = {secondary: _ingest(db, tmp_path, secondary, _cover(TITLE, TITLE, section))}
+    if with_report:
+        markup = f'<h2>Research Report</h2><p><a href="{PDF}">Full Report</a></p>' + markup
+        captures[PDF] = _ingest(db, tmp_path, PDF, _cover(TITLE, TITLE))
+    raw = _page(links=[]).replace(b"</h1>", b"</h1>" + markup.encode())
+    page = _ingest(db, tmp_path, PAGE, raw, content_type="text/html")
+    source = _source(PAGE, page)
+    fetches = {
+        url: {"status": "fetched", **_source(url, receipt)} for url, receipt in captures.items()
+    }
+    baseline = materials.observe_report_page(tmp_path, source, fetches, **opts)
+    preview = materials.observe_report_page(
+        tmp_path, source, fetches, report_rules={materials.SOA_LINKED_TITLE_RULE: "enabled"}, **opts
+    )
+    assert preview == materials.observe_report_page(
+        tmp_path, source, fetches, report_rules={materials.SOA_LINKED_TITLE_RULE: "enabled"}, **opts
+    )
+    hints = preview.pop("linked_pdf_suggestions", [])
+    assert preview == baseline
+    assert not materials.material_projection_page(0, **opts)
+    [hint] = [hint for hint in hints if hint["target_url"] == secondary]
+    assert hint["primary_candidate_count"] == int(with_report)
+    assert hint["file_count"] == len(captures)
+    assert reason in hint["reasons"]
+    assert "multiple_primary_candidates" not in hint["reasons"]
+    assert all("multiple_primary_candidates" not in item["reasons"] for item in hints)
+
+
+@pytest.mark.parametrize(
+    ("cover_lines", "reason"),
+    [
+        (("Executive Summary", TITLE), "abstract"),
+        (("Collection of Essays", TITLE), "compilation_part"),
+        ((TITLE, "Executive Summary"), None),
+        (("Executive Summary of a Different Publication", TITLE), None),
+        (("Executive Summary", "A Different Report for Actuaries", TITLE), None),
+    ],
+)
+def test_linked_pdf_preview_requires_explicit_cover_role_and_adjacent_title(
+    tmp_path, cover_lines, reason
+):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    secondary = PDF.replace(".pdf", "-secondary.pdf")
+    db = _database(tmp_path, "linked-cover-role")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    page = _ingest(
+        db,
+        tmp_path,
+        PAGE,
+        _page(links=[(PDF, "Full Report"), (secondary, "Open PDF")]),
+        content_type="text/html",
+    )
+    captures = {
+        PDF: _ingest(db, tmp_path, PDF, _cover(TITLE, TITLE)),
+        secondary: _ingest(db, tmp_path, secondary, _cover(TITLE, *cover_lines)),
+    }
+    source = _source(PAGE, page)
+    fetches = {url: {"status": "fetched", **_source(url, rec)} for url, rec in captures.items()}
+    baseline = materials.observe_report_page(tmp_path, source, fetches, **opts)
+    preview = materials.observe_report_page(
+        tmp_path, source, fetches, report_rules={materials.SOA_LINKED_TITLE_RULE: "enabled"}, **opts
+    )
+    hints = preview.pop("linked_pdf_suggestions")
+    assert preview == baseline
+    assert not materials.material_projection_page(0, **opts)
+    [hint] = [hint for hint in hints if hint["target_url"] == secondary]
+    assert hint["file_count"] == 2
+    if reason:
+        assert hint["primary_candidate_count"] == 1
+        assert hint["cover_title_matches"]
+        assert reason in hint["reasons"]
+        assert "multiple_primary_candidates" not in hint["reasons"]
+    else:
+        assert hint["primary_candidate_count"] == 2
+        assert "multiple_primary_candidates" in hint["reasons"]
+        assert not {"abstract", "compilation_part"} & set(hint["reasons"])

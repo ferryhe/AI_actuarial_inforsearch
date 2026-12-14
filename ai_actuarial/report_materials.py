@@ -29,6 +29,7 @@ _REPORT_ANCHOR = re.compile(
     re.I,
 )
 _PDF = re.compile(r"\bpdf\b", re.I)
+_TITLE_YEAR = re.compile(r"(?:19|20)[0-9]{2}")
 _PDF_FILENAME = re.compile(r"[^/\\]+\.pdf", re.I)
 _COVER_MONTH = re.compile(
     r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
@@ -53,6 +54,7 @@ _ERROR_PAGE = re.compile(
 )
 SOA_DOWNLOAD_CARD_RULE = "soa-download-cards@1"
 SOA_ORDINARY_COVER_RULE = "soa-ordinary-cover-month@1"
+SOA_LINKED_TITLE_RULE = "soa-linked-title-evidence@1"
 _SOA_HOSTS = {"www.soa.org", "soa.org"}
 _SOA_REPORT_FILE = re.compile(
     r"/globalassets/assets/files/resources/research-report/.+\.(pdf|xlsx|xlsm|xltx|mp4)", re.I
@@ -315,7 +317,7 @@ def _report_rule_modes(report_rules):
     if not isinstance(report_rules, dict):
         raise ValueError("Report rules must map a rule name and version to a mode")
     for rule, mode in report_rules.items():
-        if rule not in (SOA_DOWNLOAD_CARD_RULE, SOA_ORDINARY_COVER_RULE):
+        if rule not in (SOA_DOWNLOAD_CARD_RULE, SOA_ORDINARY_COVER_RULE, SOA_LINKED_TITLE_RULE):
             raise ValueError(f"Unknown report rule: {rule}")
         if mode not in ("enabled", "off", "observe"):
             raise ValueError(f"Unknown report rule mode for {rule}: {mode}")
@@ -651,13 +653,13 @@ def _publisher_pdfs(cursor, publisher):
 
 def _rank_pdf_titles(title, rows):
     expected = _title(title)
-    years = re.findall(r"(?:19|20)[0-9]{2}", expected)
+    years = _TITLE_YEAR.findall(expected)
     ranked = {}
     for row in rows:
         candidate = _title(row["title"] or "")
         if not 0.75 * len(expected) <= len(candidate) <= 1.34 * len(expected):
             continue
-        other_years = re.findall(r"(?:19|20)[0-9]{2}", candidate)
+        other_years = _TITLE_YEAR.findall(candidate)
         if years and other_years and years != other_years:
             continue
         matcher = SequenceMatcher(None, expected, candidate, autojunk=False)
@@ -758,9 +760,10 @@ def _cover_title_prefixes(cover_lines):
         yield cover
 
 
-def _pdf_cover(reader):
+def _pdf_cover(reader, *, raw_title=False):
     try:
-        title = _title((reader.metadata.title or "") if reader.metadata else "")
+        metadata = (reader.metadata.title or "") if reader.metadata else ""
+        title = _text(metadata) if raw_title else _title(metadata)
         lines = [
             _text(line)
             for line in (reader.pages[0].extract_text() or "").splitlines()
@@ -1220,6 +1223,203 @@ def _apply_soa_ordinary_cover(raw, page_url, title, evidence, cover_pdfs, target
     return bool(matched_links)
 
 
+def _linked_title_lines(expected, lines, *, conflicting_year=False):
+    # A heading for related reports ends the current title block.
+    for index, line in enumerate(lines[:14]):
+        if re.fullmatch(r"(?:related reports?|references?)(?::.*)?", line, re.I):
+            lines = lines[:index]
+            break
+    # Review only the cover window used for the verified weak-label samples.
+    year_template = _TITLE_YEAR.sub("#", expected) if conflicting_year else ""
+    for start in range(min(10, len(lines))):
+        normalized = ""
+        for index in range(start, min(start + 5, len(lines))):
+            normalized += _title(lines[index])
+            matches = normalized == expected
+            if conflicting_year:
+                matches = (
+                    normalized != expected and _TITLE_YEAR.sub("#", normalized) == year_template
+                )
+            if matches:
+                return [
+                    {"line": offset + 1, "text": lines[offset]}
+                    for offset in range(start, index + 1)
+                ]
+            if not conflicting_year and not expected.startswith(normalized):
+                break
+    return []
+
+
+def _linked_suggestion_order(item):
+    return (
+        bool(set(item["reasons"]) - {"anchor_title_unproven"}),
+        item["file_count"] != 1,
+        not item["metadata_matches"],
+        not item["cover_title_matches"],
+        -item["title_score"],
+        item["page_url"],
+        item["page_version_id"],
+        item["position"],
+        item["target_version_id"],
+    )
+
+
+def _linked_secondary_role(link, language, expected, lines):
+    if role := _attachment_role(link, language):
+        return role
+    label = f'{link["anchor"]} {link["section"]}'
+    if re.search(r"\b(?:abstract|executive summary|report summary)\b", label, re.I):
+        return "abstract"
+    if re.search(r"\b(?:essay collection|collection of essays)\b", label, re.I):
+        return "compilation_part"
+    if lines:
+        cover_role = {"executive summary": "abstract", "collection of essays": "compilation_part"}
+        if role := cover_role.get(lines[0].casefold()):
+            title_lines = _linked_title_lines(expected, lines[1:6])
+            if title_lines and title_lines[0]["line"] == 1:
+                return role
+
+
+def _linked_pdf_suggestions(title, language, anchors, links, pdfs, normalize_url):
+    expected = _title(title)
+    if not pdfs or len(expected) < 12:
+        return []
+    normalize = normalize_url or (lambda url: url)
+    file_urls = set()
+    primary_urls = set()
+    secondary_roles = {}
+    covers = {}
+    observed = {link["position"]: link for link in links}
+    for anchor in anchors:
+        position = anchor["position"]
+        evidence = observed.get(position, {})
+        actual_type = evidence.get("actual_type")
+        reason = evidence.get("reason")
+        if actual_type == "html" or reason == "returned_html":
+            continue
+        url = normalize(anchor["target_url"])
+        version = evidence.get("target_version_id")
+        declared = anchor["declared_document"]
+        if (
+            declared
+            or anchor.get("opaque_download")
+            or urlsplit(url).path.lower().endswith(".zip")
+            or (version is not None and actual_type not in {"unavailable", "unknown"})
+        ):
+            file_urls.add(url)
+        if position in pdfs and version not in covers:
+            pdf, _ = pdfs[position]
+            covers[version] = (_pdf_cover(pdf, raw_title=True) if pdf is not None else None) or (
+                "",
+                [],
+            )
+        lines = covers[version][1] if position in pdfs else []
+        review_link = {**anchor, "language": evidence.get("pdf_language") or anchor["language"]}
+        if role := _linked_secondary_role(review_link, language, expected, lines):
+            secondary_roles[position] = role
+            continue
+        if reason in {"declared_pdf_mismatch", "language_conflict"}:
+            continue
+        if version is not None and actual_type not in {"pdf", "unavailable"}:
+            continue
+        if (declared or position in pdfs) and _primary_anchor(anchor, title):
+            primary_urls.add(url)
+    expected_years = _TITLE_YEAR.findall(expected)
+    suggestions = []
+    for link in links:
+        position = link["position"]
+        if position not in pdfs:
+            continue
+        if (
+            link["role"] == "primary"
+            and position not in secondary_roles
+            and len(primary_urls) == 1
+            and not link["target_multiple_versions"]
+        ):
+            continue
+        version = link["target_version_id"]
+        _, pdf_language = pdfs[position]
+        metadata, lines = covers[version]
+        cover_lines = _linked_title_lines(expected, lines)
+        year_conflict_lines = (
+            _linked_title_lines(expected, lines, conflicting_year=True)
+            if expected_years and not cover_lines
+            else []
+        )
+        metadata_matches = _title(metadata) == expected
+        reasons = []
+        if not _primary_anchor(link, title):
+            reasons.append("anchor_title_unproven")
+        if len(file_urls) > 1:
+            reasons.append("multiple_linked_files")
+        if len(primary_urls) > 1:
+            reasons.append("multiple_primary_candidates")
+        if link["target_multiple_versions"]:
+            reasons.append("multiple_target_versions")
+        if pdf_language and (
+            (language and language != pdf_language)
+            or (link.get("anchor_language") and link["anchor_language"] != pdf_language)
+        ):
+            reasons.append("language_conflict")
+        if position in secondary_roles:
+            reasons.append(secondary_roles[position])
+        if not metadata_matches:
+            reasons.append("metadata_title_mismatch" if metadata else "metadata_title_missing")
+        if not cover_lines:
+            reasons.append("cover_title_unproven")
+        pdf_years = _TITLE_YEAR.findall(_title(metadata))
+        if year_conflict_lines or (expected_years and pdf_years and expected_years != pdf_years):
+            reasons.append("title_year_conflict")
+        if not reasons:
+            reasons.append(link["reason"])
+        suggestions.append(
+            {
+                **{
+                    key: link[key]
+                    for key in (
+                        "page_url",
+                        "page_sha256",
+                        "page_version_id",
+                        "page_title",
+                        "page_language",
+                        "target_url",
+                        "target_sha256",
+                        "target_version_id",
+                        "target_multiple_versions",
+                        "anchor",
+                        "position",
+                    )
+                },
+                "pdf_language": pdf_language,
+                "metadata_title": metadata,
+                "metadata_matches": metadata_matches,
+                "cover_lines": cover_lines,
+                "cover_title_matches": bool(cover_lines),
+                **(
+                    {"cover_year_conflict_lines": year_conflict_lines}
+                    if year_conflict_lines
+                    else {}
+                ),
+                "file_count": len(file_urls),
+                "primary_candidate_count": len(primary_urls),
+                "reasons": reasons,
+            }
+        )
+    scores = {
+        item["version_id"]: round(item["score"], 4)
+        for item in _rank_pdf_titles(
+            title,
+            [
+                {"version_id": item["target_version_id"], "title": item["metadata_title"]}
+                for item in suggestions
+            ],
+        )
+    }
+    for item in suggestions:
+        item["title_score"] = scores.get(item["target_version_id"], 0.0)
+    return sorted(suggestions, key=_linked_suggestion_order)
+
+
 def _candidate_links(
     cursor,
     root,
@@ -1233,6 +1433,7 @@ def _candidate_links(
     unavailable_positions,
     *,
     soa_cover_raw=None,
+    linked_pdfs=None,
 ):
     candidates = {
         anchor["target_url"]: (
@@ -1296,6 +1497,16 @@ def _candidate_links(
             pdf, pdf_language = _read_report_pdf(raw) if kind == "pdf" else (None, "")
             inspected[capture_url] = target, check, kind, pdf, pdf_language, original_format
         target, check, kind, pdf, pdf_language, original_format = inspected[capture_url]
+        if (
+            linked_pdfs is not None
+            and anchor["position"] not in unavailable_positions
+            and kind == "pdf"
+            and check == "verified"
+            and fetch["status"] == "fetched"
+            and target["url"] in (requested, target_url)
+            and capture_url in (requested, target_url)
+        ):
+            linked_pdfs[anchor["position"]] = (pdf, pdf_language)
         if cover_pdfs is not None:
             cover_pdfs[anchor["position"]] = pdf, pdf_language
         status, reason = "pending", "version_unproven"
@@ -1449,6 +1660,12 @@ def observe_report_page(
                 and _soa_report_page(_soa_https_url(page["url"]))
             )
 
+            review_linked_pdfs = (
+                not (live or apply)
+                and rules.get(SOA_LINKED_TITLE_RULE) in {"enabled", "observe"}
+                and urlsplit(page["url"]).hostname in _SOA_HOSTS
+            )
+
             def read_candidates(valid, page_anchors, errors):
                 unavailable = [link for error in errors for link in error["links"]]
                 if unavailable:
@@ -1456,6 +1673,7 @@ def observe_report_page(
                         page_anchors + unavailable, key=lambda link: link["position"]
                     )
                 positions = {link["position"] for link in unavailable}
+                linked_pdfs = {} if review_linked_pdfs and valid else None
                 links, cover_proven = _candidate_links(
                     cursor,
                     root,
@@ -1468,10 +1686,11 @@ def observe_report_page(
                     normalize_url,
                     positions,
                     soa_cover_raw=raw if cover_page and valid else None,
+                    linked_pdfs=linked_pdfs,
                 )
-                return links, positions, cover_proven
+                return links, positions, cover_proven, linked_pdfs
 
-            evidence = None
+            evidence = linked_pdfs = None
             soa_cover_proven = False
             if cover_page and fetches and not valid_page:
                 # The alternate page identity must earn a month-cover proof before it
@@ -1486,14 +1705,18 @@ def observe_report_page(
                     _allow_soa_cover_identity=True,
                 )
                 if alternate_valid:
-                    links, positions, cover_proven = read_candidates(
+                    links, positions, cover_proven, linked_pdfs = read_candidates(
                         alternate_valid, alternate_anchors, alternate_errors
                     )
                     if cover_proven:
                         evidence, unavailable_positions, soa_cover_proven = links, positions, True
-                        valid_page, rule_errors = alternate_valid, alternate_errors
+                        valid_page, anchors, rule_errors = (
+                            alternate_valid,
+                            alternate_anchors,
+                            alternate_errors,
+                        )
             if evidence is None:
-                evidence, unavailable_positions, soa_cover_proven = read_candidates(
+                evidence, unavailable_positions, soa_cover_proven, linked_pdfs = read_candidates(
                     valid_page, anchors, rule_errors
                 )
 
@@ -1693,10 +1916,16 @@ def observe_report_page(
                         ),
                     )
             if not writing:
+                linked_suggestions = _linked_pdf_suggestions(
+                    title, language, anchors, evidence, linked_pdfs, normalize_url
+                )
                 return {
                     "changed": False,
                     "links": evidence,
                     "page_status": check,
+                    **(
+                        {"linked_pdf_suggestions": linked_suggestions} if linked_suggestions else {}
+                    ),
                     **({"rule_errors": rule_errors} if rule_errors else {}),
                 }
             suggestions = find_suggestions() if confirmed is None else []
@@ -1938,8 +2167,11 @@ def backfill_materials(
     report_rules=None,
 ):
     """Read a stable bounded archive page; preview is the default."""
-    if "observe" in _report_rule_modes(report_rules).values():
+    rules = dict(_report_rule_modes(report_rules))
+    if "observe" in rules.values():
         apply = False
+    if not apply:
+        rules.setdefault(SOA_LINKED_TITLE_RULE, "enabled")
     if after < 0 or not 1 <= limit <= 1000:
         raise ValueError("after-version must be nonnegative and limit must be 1–1000")
     proof = _historical_fetches(evidence)
@@ -1991,8 +2223,10 @@ def backfill_materials(
             database_url=database_url,
             schema=schema,
             apply=apply,
-            report_rules=report_rules,
+            report_rules=rules,
         )
+        if result.get("linked_pdf_suggestions"):
+            output.setdefault("linked_pdf_suggestions", []).extend(result["linked_pdf_suggestions"])
         if result.get("rule_errors"):
             output.setdefault("rule_errors", []).extend(result["rule_errors"])
         output["pages_changed"] += int(result["changed"])
@@ -2034,4 +2268,6 @@ def backfill_materials(
             _unmatched_proof(source, None, requested, capture, reason)
             for requested, capture in proposed.items()
         )
+    if "linked_pdf_suggestions" in output:
+        output["linked_pdf_suggestions"].sort(key=_linked_suggestion_order)
     return output
