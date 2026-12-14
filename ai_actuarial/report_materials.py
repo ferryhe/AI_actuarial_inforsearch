@@ -52,6 +52,7 @@ _ERROR_PAGE = re.compile(
 )
 _HTML = re.compile(rb"<(?:!doctype\s+html|html\b|head\b|body\b|main\b|article\b)", re.I)
 SOA_DOWNLOAD_CARD_RULE = "soa-download-cards@1"
+SOA_ORDINARY_COVER_RULE = "soa-ordinary-cover-month@1"
 _SOA_HOSTS = {"www.soa.org", "soa.org"}
 _SOA_REPORT_FILE = re.compile(
     r"/globalassets/assets/files/resources/research-report/.+\.(pdf|xlsx|xlsm|xltx|mp4)", re.I
@@ -316,16 +317,17 @@ def soa_download_card_evidence(regions, page_url, base):
     return _soa_download_cards(regions, page_url, base, expanded=True)
 
 
-def _soa_card_mode(report_rules):
-    if report_rules is not None:
-        if not isinstance(report_rules, dict):
-            raise ValueError("Report rules must map a rule name and version to a mode")
-        for rule, mode in report_rules.items():
-            if rule != SOA_DOWNLOAD_CARD_RULE:
-                raise ValueError(f"Unknown report rule: {rule}")
-            if mode not in ("enabled", "off", "observe"):
-                raise ValueError(f"Unknown report rule mode for {rule}: {mode}")
-        return report_rules.get(SOA_DOWNLOAD_CARD_RULE)
+def _report_rule_modes(report_rules):
+    if report_rules is None:
+        return {}
+    if not isinstance(report_rules, dict):
+        raise ValueError("Report rules must map a rule name and version to a mode")
+    for rule, mode in report_rules.items():
+        if rule not in (SOA_DOWNLOAD_CARD_RULE, SOA_ORDINARY_COVER_RULE):
+            raise ValueError(f"Unknown report rule: {rule}")
+        if mode not in ("enabled", "off", "observe"):
+            raise ValueError(f"Unknown report rule mode for {rule}: {mode}")
+    return report_rules
 
 
 def _soa_title_variant(heading, card):
@@ -398,7 +400,8 @@ def parse_report_links(
     rule_errors=None,
 ):
     """Read each physical anchor, including repeated URL/label pairs."""
-    mode = _soa_card_mode(report_rules)
+    rules = _report_rule_modes(report_rules)
+    mode = rules.get(SOA_DOWNLOAD_CARD_RULE)
     doc = _report_document(raw)
     if doc is None:
         return "", "", False, []
@@ -412,7 +415,7 @@ def parse_report_links(
     page_identity = _url(page_url)
     soa_page_url = page_url
     equivalent_soa_page = False
-    if mode == "enabled":
+    if rules.get(SOA_ORDINARY_COVER_RULE) == "enabled":
         portless_url = _soa_https_url(page_identity)
         canonical_url = _soa_https_url(normalized).rstrip("/")
         equivalent_soa_page = _soa_report_page(
@@ -557,8 +560,10 @@ def compare_report_rules(
     }
     by_side = []
     for side, rules in (("baseline", baseline_rules), ("candidate", candidate_rules)):
-        if _soa_card_mode(rules) == "observe":
-            rules = {SOA_DOWNLOAD_CARD_RULE: "enabled"}
+        rules = {
+            rule: "enabled" if mode == "observe" else mode
+            for rule, mode in _report_rule_modes(rules).items()
+        }
         errors = []
         title, language, valid, links = parse_report_links(
             raw, page_url, normalize_url=normalize_url, report_rules=rules, rule_errors=errors
@@ -601,9 +606,11 @@ def compare_report_rules(
 
 
 def catalog_standalone_html_body(raw, page_url, markdown, *, normalize_url=None, report_rules=None):
+    rules = _report_rule_modes(report_rules)
+    card_rules = {rule: mode for rule, mode in rules.items() if rule == SOA_DOWNLOAD_CARD_RULE}
     errors = []
     title, _, valid, links = parse_report_links(
-        raw, page_url, normalize_url=normalize_url, report_rules=report_rules, rule_errors=errors
+        raw, page_url, normalize_url=normalize_url, report_rules=card_rules, rule_errors=errors
     )
     if (
         not valid
@@ -1385,9 +1392,11 @@ def observe_report_page(
     report_rules=None,
 ):
     """Inspect an archived page; apply only exact observed target evidence."""
-    mode = _soa_card_mode(report_rules)
-    if mode == "observe":
+    rules = _report_rule_modes(report_rules)
+    if "observe" in rules.values():
         live = apply = False
+    if rules.get(SOA_ORDINARY_COVER_RULE) == "observe":
+        rules = {**rules, SOA_ORDINARY_COVER_RULE: "enabled"}
     connection = hub._connect(database_url)
     try:
         with connection.cursor(cursor_factory=DictCursor) as cursor:
@@ -1405,7 +1414,7 @@ def observe_report_page(
                 raw,
                 page["url"],
                 normalize_url=normalize_url,
-                report_rules=report_rules,
+                report_rules=rules,
                 rule_errors=rule_errors,
             )
             unavailable = [link for error in rule_errors for link in error["links"]]
@@ -1425,7 +1434,7 @@ def observe_report_page(
                 unavailable_positions,
                 soa_cover_raw=(
                     raw
-                    if mode == "enabled"
+                    if rules.get(SOA_ORDINARY_COVER_RULE) == "enabled"
                     and valid_page
                     and language == "en"
                     and _soa_report_page(_soa_https_url(page["url"]))
@@ -1579,7 +1588,7 @@ def observe_report_page(
                     language,
                     possible,
                     normalize_url,
-                    report_rules,
+                    rules,
                     rule_errors,
                     compare_target_url=compare_target_url,
                 )
@@ -1871,7 +1880,7 @@ def backfill_materials(
     report_rules=None,
 ):
     """Read a stable bounded archive page; preview is the default."""
-    if _soa_card_mode(report_rules) == "observe":
+    if "observe" in _report_rule_modes(report_rules).values():
         apply = False
     if after < 0 or not 1 <= limit <= 1000:
         raise ValueError("after-version must be nonnegative and limit must be 1–1000")

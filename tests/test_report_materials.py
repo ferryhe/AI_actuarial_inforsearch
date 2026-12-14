@@ -5086,13 +5086,14 @@ def test_soa_ordinary_cover_month_needs_exact_report_evidence(
     fetches = {SOA_REPORT_PDF: {"status": "fetched", **_source(SOA_REPORT_PDF, saved)}}
 
     def run(mode):
-        rules = None if mode is None else {materials.SOA_DOWNLOAD_CARD_RULE: mode}
+        rules = None if mode is None else {materials.SOA_ORDINARY_COVER_RULE: mode}
         return materials.observe_report_page(tmp_path, source, fetches, **opts, report_rules=rules)
 
     old = run(None)
-    assert run("off") == run("observe") == old
+    assert run("off") == old
     assert old["links"][0]["role"] != "primary"
     actual = run("enabled")
+    assert run("observe") == actual
     assert (actual["links"][0]["role"] == "primary") is confirmed
     if confirmed:
         assert actual["links"][0]["status"] == "confirmed"
@@ -5182,15 +5183,18 @@ def test_soa_ordinary_cover_month_live_and_historical_reuse_existing_introductio
         fetches[SOA_REPORT_PDF]["response_url"] = SOA_REPORT_PDF.replace(
             "www.soa.org", "www.soa.org" + response_port
         )
-    rule = materials.SOA_DOWNLOAD_CARD_RULE
+    rule = materials.SOA_ORDINARY_COVER_RULE
     assert not materials.backfill_materials(tmp_path, **opts, evidence=proof)["matched"]
-    assert not materials.backfill_materials(
-        tmp_path, **opts, evidence=proof, apply=True, report_rules={rule: "observe"}
-    )["matched"]
-    assert materials.material_projection_page(0, **opts) == original
     historical = materials.backfill_materials(
         tmp_path, **opts, evidence=proof, report_rules={rule: "enabled"}
     )
+    assert (
+        materials.backfill_materials(
+            tmp_path, **opts, evidence=proof, apply=True, report_rules={rule: "observe"}
+        )
+        == historical
+    )
+    assert materials.material_projection_page(0, **opts) == original
     live = materials.observe_report_page(
         tmp_path,
         source,
@@ -5299,7 +5303,7 @@ def test_soa_ordinary_cover_month_requires_verified_source_and_official_target(t
         {target: fetch},
         **opts,
         live=True,
-        report_rules={materials.SOA_DOWNLOAD_CARD_RULE: "enabled"},
+        report_rules={materials.SOA_ORDINARY_COVER_RULE: "enabled"},
     )["links"]
     assert (link["role"], link["status"]) == ("unclassified", "pending")
     assert not any(event["members"] for event in materials.material_projection_page(0, **opts))
@@ -5336,7 +5340,7 @@ def test_soa_ordinary_cover_month_waits_for_competing_exact_versions(tmp_path, r
         month = "December 2025" if rival == "older" else "February 2026"
         second = _ingest(db, tmp_path, other, _cover(other_title, month, other_cover))
         fetches[other] = {"status": "fetched", **_source(other, second)}
-    rules = {materials.SOA_DOWNLOAD_CARD_RULE: "enabled"}
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"}
     historical = materials.observe_report_page(
         tmp_path, source, fetches, **opts, report_rules=rules
     )
@@ -5367,7 +5371,7 @@ def test_soa_ordinary_cover_month_keeps_capture_requests_and_receipt(
 
     _, opts = soa_catalog_event
     db = opts["database_url"]
-    rules = {materials.SOA_DOWNLOAD_CARD_RULE: "enabled"} if enabled else None
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"} if enabled else None
     raw, page, markdown = _soa_rule_page(
         card_files=(), ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>'
     )
@@ -5427,7 +5431,10 @@ def test_soa_ordinary_cover_month_checks_competing_expanded_pdf_card(
     if canonical_port:
         declared_page = page.replace("www.soa.org", "www.soa.org" + canonical_port)
         raw = raw.replace(page.encode(), declared_page.encode())
-    rules = {materials.SOA_DOWNLOAD_CARD_RULE: "enabled"}
+    rules = {
+        materials.SOA_ORDINARY_COVER_RULE: "enabled",
+        materials.SOA_DOWNLOAD_CARD_RULE: "enabled",
+    }
     assert len(materials.parse_report_links(raw, page)[3]) == 1
     _, card = materials.parse_report_links(
         raw, page, normalize_url=_canonical_url, report_rules=rules
@@ -5493,7 +5500,7 @@ def test_soa_ordinary_cover_month_competes_with_old_title_proof(tmp_path, previo
         ("confirmed", "primary"),
         ("pending", "unclassified"),
     ]
-    rules = {materials.SOA_DOWNLOAD_CARD_RULE: "enabled"}
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"}
     historical = materials.observe_report_page(
         tmp_path, source, fetches, **opts, report_rules=rules
     )
@@ -5558,7 +5565,7 @@ def test_soa_ordinary_cover_month_reuses_equivalent_exact_capture(tmp_path, case
         for endpoint, receipt in saved.items()
     ]
     proof = {"schema_version": 1, "pages": [{**source, "targets": targets}]}
-    rules = {materials.SOA_DOWNLOAD_CARD_RULE: "enabled"}
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"}
     historical = materials.backfill_materials(tmp_path, **opts, evidence=proof, report_rules=rules)
     if unanchored:
         applied = materials.backfill_materials(
@@ -5710,7 +5717,7 @@ def test_soa_ordinary_cover_month_keeps_earlier_introduction_id(tmp_path, mode, 
             }
         ],
     }
-    rules = {materials.SOA_DOWNLOAD_CARD_RULE: "enabled"}
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"}
 
     assert not materials.backfill_materials(tmp_path, **opts, evidence=proof)["matched"]
     assert all(
@@ -5750,3 +5757,115 @@ def test_soa_ordinary_cover_month_keeps_earlier_introduction_id(tmp_path, mode, 
     assert [members[str(version_id)]["material_id"] for version_id in version_ids] == [
         str(old["content_version_id"])
     ] * 3
+
+
+def test_soa_ordinary_cover_month_and_expanded_cards_can_run_independently(tmp_path):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    cards = materials.SOA_DOWNLOAD_CARD_RULE
+    covers = materials.SOA_ORDINARY_COVER_RULE
+    raw, page, _ = _soa_rule_page(
+        ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>', card_files=("workbook.xlsx",)
+    )
+    db = _database(tmp_path, "soa-independent-rules")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    pdf = _ingest(db, tmp_path, SOA_REPORT_PDF, _cover(TITLE, "January 2026", TITLE))
+    fetch = {"status": "fetched", **_source(SOA_REPORT_PDF, pdf)}
+    fetches = {SOA_REPORT_PDF: fetch}
+    cases = [
+        ({cards: "enabled"}, False, True),
+        (None, False, False),
+        ({cards: "off", covers: "off"}, False, False),
+        ({cards: "enabled", covers: "off"}, False, True),
+        ({covers: "enabled"}, True, False),
+        ({cards: "off", covers: "enabled"}, True, False),
+        ({cards: "enabled", covers: "enabled"}, True, True),
+    ]
+    for rules, primary, workbook in cases:
+        [link, *attachments] = materials.observe_report_page(
+            tmp_path, source, fetches, **opts, report_rules=rules
+        )["links"]
+        assert (link["role"] == "primary") is primary, rules
+        assert bool(attachments) is workbook, rules
+
+    enabled = {cards: "enabled", covers: "enabled"}
+    preview = materials.observe_report_page(tmp_path, source, fetches, **opts, report_rules=enabled)
+    assert (
+        materials.observe_report_page(
+            tmp_path,
+            source,
+            fetches,
+            **opts,
+            live=True,
+            apply=True,
+            report_rules=enabled | {covers: "observe"},
+        )
+        == preview
+    )
+    proof = {
+        "schema_version": 1,
+        "pages": [
+            {
+                **source,
+                "targets": [
+                    {
+                        "target_url": SOA_REPORT_PDF,
+                        "resolved_url": fetch["url"],
+                        "sha256": fetch["sha256"],
+                        "provenance": "normal_discovery",
+                    }
+                ],
+            }
+        ],
+    }
+    assert materials.backfill_materials(
+        tmp_path, **opts, apply=True, evidence=proof, report_rules={covers: "observe"}
+    )["matched"]
+    assert not materials.material_projection_page(0, **opts)
+
+
+def test_soa_ordinary_cover_month_rule_key_validation_and_mixed_comparison():
+    from ai_actuarial import report_materials as materials
+
+    cards = materials.SOA_DOWNLOAD_CARD_RULE
+    covers = materials.SOA_ORDINARY_COVER_RULE
+    raw, page, _ = _soa_rule_page(
+        ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>', card_files=("workbook.xlsx",)
+    )
+    assert materials.parse_report_links(raw, page, report_rules={covers: "off"})
+    with pytest.raises(ValueError, match="Unknown report rule: soa-ordinary-cover-month@2"):
+        materials.parse_report_links(
+            raw, page, report_rules={"soa-ordinary-cover-month@2": "enabled"}
+        )
+    with pytest.raises(ValueError, match="Unknown report rule mode"):
+        materials.parse_report_links(raw, page, report_rules={covers: "silent"})
+
+    candidate = {cards: "observe", covers: "enabled"}
+    report = materials.compare_report_rules(raw, page, candidate_rules=candidate)
+    assert report == materials.compare_report_rules(
+        raw, page, candidate_rules=candidate | {cards: "enabled"}
+    )
+    assert any(change["after"].get("soa_file_type") == "xlsx" for change in report["changes"])
+
+    port = page.replace("www.soa.org", "www.soa.org:443")
+    port_raw = raw.replace(page.encode(), port.encode())
+    report = materials.compare_report_rules(port_raw, page, candidate_rules=candidate)
+    assert report == materials.compare_report_rules(
+        port_raw, page, candidate_rules={cards: "enabled", covers: "enabled"}
+    )
+    assert any(change["after_role"] == "primary" for change in report["changes"])
+
+    standalone, _, markdown = _soa_rule_page(card_files=())
+    standalone = standalone.replace(page.encode(), port.encode())
+    assert materials.parse_report_links(standalone, page, report_rules={covers: "observe"}) == (
+        materials.parse_report_links(standalone, page)
+    )
+    assert not materials.catalog_standalone_html_body(
+        standalone, page, markdown, report_rules={covers: "observe"}
+    )
+    assert not materials.catalog_standalone_html_body(
+        standalone, page, markdown, report_rules={covers: "enabled"}
+    )
