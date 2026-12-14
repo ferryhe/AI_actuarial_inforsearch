@@ -5008,3 +5008,929 @@ def test_expanded_soa_sidecards_leave_one_queued_document_across_resume(soa_capt
     resumed = capture(state, 1)
     assert sent == [page, pdf_url]
     assert [row["url"] for row in resumed["downloads"]] == [pdf_url]
+
+
+SOA_REPORT_PDF = (
+    "https://www.soa.org/globalassets/assets/files/resources/research-report/2026/primer.pdf"
+)
+
+
+@pytest.mark.parametrize(
+    ("head", "prefix", "metadata", "cover", "language", "label", "confirmed"),
+    [
+        ("", ("January 2026",), TITLE, (TITLE,), "en", TITLE, True),
+        ("", ("January 2026",), TITLE, (TITLE[:25], TITLE[26:]), "en", TITLE, True),
+        ("", ("January 2025",), TITLE, (TITLE,), "en", TITLE, False),
+        (
+            "<meta property='article:published_time' content='2025-01-20'>",
+            ("January 2026",),
+            TITLE,
+            (TITLE,),
+            "en",
+            TITLE,
+            False,
+        ),
+        ("", ("12",), TITLE, (TITLE,), "en", TITLE, False),
+        ("", ("January 2026",), "", (TITLE,), "en", TITLE, False),
+        ("", ("January 2026",), f"{TITLE}: A Supplement", (TITLE,), "en", TITLE, False),
+        ("", ("January 2026",), TITLE, (f"{TITLE} Supplement",), "en", TITLE, False),
+        (
+            "",
+            ("January 2026",),
+            TITLE,
+            ("Background and findings", TITLE),
+            "en",
+            TITLE,
+            False,
+        ),
+        ("", ("January 2026",), TITLE, (TITLE,), "es", TITLE, False),
+        ("", ("January 2026",), TITLE, (TITLE,), "", TITLE, False),
+        ("", ("January 2026",), TITLE, (TITLE,), "en", "Report translation", False),
+        ("", ("January 2026",), TITLE, (TITLE,), "en", "Report appendix", False),
+        ("", ("January 2026",), TITLE, (TITLE,), "en", "AI primer", False),
+        ("", (), TITLE, (), "en", TITLE, False),
+    ],
+    ids=[
+        "month",
+        "multiline",
+        "different-cover-year",
+        "conflicting-source-year",
+        "folio",
+        "missing-metadata",
+        "metadata-alias",
+        "similar-cover",
+        "later-mention",
+        "language",
+        "unknown-language",
+        "translation",
+        "appendix",
+        "weak-label",
+        "unreadable",
+    ],
+)
+def test_soa_ordinary_cover_month_needs_exact_report_evidence(
+    tmp_path, head, prefix, metadata, cover, language, label, confirmed
+):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    ordinary = f'<a href="{SOA_REPORT_PDF}">{label}</a>'
+    raw, page, _ = _soa_rule_page(card_files=(), ordinary=ordinary)
+    raw = raw.replace(b"</head>", head.encode() + b"</head>")
+    db = _database(tmp_path, "ordinary-cover")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    pdf = _cover(metadata, *prefix, *cover, language=language) if cover else b"%PDF-1.7\ninvalid"
+    saved = _ingest(db, tmp_path, SOA_REPORT_PDF, pdf)
+    fetches = {SOA_REPORT_PDF: {"status": "fetched", **_source(SOA_REPORT_PDF, saved)}}
+
+    def run(mode):
+        rules = None if mode is None else {materials.SOA_ORDINARY_COVER_RULE: mode}
+        return materials.observe_report_page(tmp_path, source, fetches, **opts, report_rules=rules)
+
+    old = run(None)
+    assert run("off") == old
+    assert old["links"][0]["role"] != "primary"
+    actual = run("enabled")
+    assert run("observe") == actual
+    assert (actual["links"][0]["role"] == "primary") is confirmed
+    if confirmed:
+        assert actual["links"][0]["status"] == "confirmed"
+        assert actual["links"][0]["target_version_id"] == saved["content_version_id"]
+        assert actual["links"][0]["target_sha256"] == saved["raw_sha256"]
+    assert not materials.material_projection_page(0, **opts)
+
+
+@pytest.mark.parametrize(
+    ("after_title", "response_port", "canonical_port", "published", "confirmed"),
+    [
+        ((), "", "", "", True),
+        (("How New Developments Affect the Work of", "Actuaries"), "", "", "", True),
+        ((), ":443", "", "", True),
+        ((), "", ":443", "", True),
+        ((), "", ":443", "2025-01-20", False),
+        ((), "", "", "2025-01-20", False),
+        ((), "", ":444", "", False),
+        (("Technical Appendix",), "", "", "", False),
+        (("Supplementary Material",), "", "", "", False),
+        (("Technical Appendix A - Detailed Results",), "", "", "", False),
+        (("Supplementary Material - Detailed Results",), "", "", "", False),
+        (("Appendix II - Detailed Results",), "", "", "", False),
+        (("Supplement 1: Detailed Results",), "", "", "", False),
+        (("Supplemental Appendix",), "", "", "", False),
+    ],
+    ids=[
+        "month",
+        "ordinary-subtitle",
+        "response-default-port",
+        "canonical-default-port",
+        "canonical-default-port-conflicting-year",
+        "no-port-conflicting-year",
+        "canonical-nonstandard-port",
+        "appendix",
+        "supplement",
+        "appendix-with-description",
+        "supplement-with-description",
+        "roman-appendix",
+        "numbered-supplement",
+        "supplemental-appendix",
+    ],
+)
+def test_soa_ordinary_cover_month_live_and_historical_reuse_existing_introduction(
+    tmp_path, after_title, response_port, canonical_port, published, confirmed
+):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.local_collection_runtime import _canonical_url
+    from tests.test_publication_dates import _cover
+
+    title = "Population Mortality Observations with 2020 Experience"
+    raw, page, _ = _soa_rule_page(card_files=(), ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>')
+    raw = raw.replace(TITLE.encode(), title.encode())
+    if canonical_port:
+        declared_url = page.replace("www.soa.org", "www.soa.org" + canonical_port)
+        raw = raw.replace(page.encode(), declared_url.encode())
+    if published:
+        meta = f'<meta property="article:published_time" content="{published}">'
+        raw = raw.replace(b"</head>", meta.encode() + b"</head>")
+    db = _database(tmp_path, "ordinary-month-parity")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    introduction = _ingest(db, tmp_path, page, raw, title=title)
+    source = _source(page, introduction)
+    assert materials.observe_report_page(
+        tmp_path, source, {}, **opts, live=True, normalize_url=_canonical_url
+    )["changed"]
+    original = materials.material_projection_page(0, **opts)
+    heading = f"{title}:" if after_title else title
+    raw_pdf = _cover(title, "January 2026", heading, *after_title)
+    pdf = _ingest(db, tmp_path, SOA_REPORT_PDF, raw_pdf, title=title)
+    target = {
+        "target_url": SOA_REPORT_PDF,
+        "resolved_url": SOA_REPORT_PDF,
+        "sha256": pdf["raw_sha256"],
+        "provenance": "normal_discovery",
+    }
+    proof = {"schema_version": 1, "pages": [{**source, "targets": [target]}]}
+    fetches = {
+        SOA_REPORT_PDF: {
+            "status": "fetched",
+            **_source(SOA_REPORT_PDF, pdf),
+            "provenance": "normal_discovery",
+        }
+    }
+    if response_port:
+        fetches[SOA_REPORT_PDF]["response_url"] = SOA_REPORT_PDF.replace(
+            "www.soa.org", "www.soa.org" + response_port
+        )
+    rule = materials.SOA_ORDINARY_COVER_RULE
+    assert not materials.backfill_materials(tmp_path, **opts, evidence=proof)["matched"]
+    historical = materials.backfill_materials(
+        tmp_path, **opts, evidence=proof, report_rules={rule: "enabled"}
+    )
+    assert (
+        materials.backfill_materials(
+            tmp_path, **opts, evidence=proof, apply=True, report_rules={rule: "observe"}
+        )
+        == historical
+    )
+    assert materials.material_projection_page(0, **opts) == original
+    live = materials.observe_report_page(
+        tmp_path,
+        source,
+        fetches,
+        **opts,
+        live=True,
+        normalize_url=_canonical_url,
+        report_rules={rule: "enabled"},
+    )
+    [link] = live["links"]
+    assert link["target_sha256"] == pdf["raw_sha256"]
+    assert link["target_version_id"] == pdf["content_version_id"]
+    assert link["response_url"] == fetches[SOA_REPORT_PDF].get("response_url")
+    assert historical["matched" if confirmed else "pending"] == [{**link, "response_url": None}]
+    assert (link["status"], link["role"]) == (
+        ("confirmed", "primary") if confirmed else ("pending", "unclassified")
+    )
+    new_members = [
+        member
+        for event in materials.material_projection_page(original[-1]["revision"], **opts)
+        for member in event["members"]
+    ]
+    assert [member["material_id"] for member in new_members] == (
+        [introduction["content_version_id"]] if confirmed else []
+    )
+    assert not materials.observe_report_page(
+        tmp_path,
+        source,
+        fetches,
+        **opts,
+        live=True,
+        normalize_url=_canonical_url,
+        report_rules={rule: "enabled"},
+    )["changed"]
+
+
+@pytest.mark.parametrize("year", [None, "2025", "2026"])
+def test_soa_ordinary_cover_month_reads_equal_page_references(year):
+    import json
+
+    from ai_actuarial import report_materials as materials
+
+    raw, page, _ = _soa_rule_page(card_files=(), ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>')
+    explicit_port = page.replace("www.soa.org", "www.soa.org:443")
+    raw = raw.replace(page.encode(), explicit_port.encode())
+    metadata = f'<meta property="og:url" content="{page}">'
+    if year:
+        page_date = {
+            "@type": "WebPage",
+            "url": page,
+            "name": TITLE,
+            "datePublished": f"{year}-01-20",
+        }
+        metadata += f'<script type="application/ld+json">{json.dumps(page_date)}</script>'
+    raw = raw.replace(b"</head>", metadata.encode() + b"</head>")
+    assert materials._soa_ordinary_cover_year(raw, page, TITLE) == (
+        None if year == "2025" else "2026"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "canonical",
+        "foreign-page",
+        "link",
+        "redirect",
+        "response",
+        "nonstandard-port",
+        "nonofficial",
+        "sha",
+    ],
+)
+def test_soa_ordinary_cover_month_requires_verified_source_and_official_target(tmp_path, case):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    foreign = SOA_REPORT_PDF.replace("www.soa.org", "reports.example.org")
+    target = foreign if case == "link" else SOA_REPORT_PDF
+    resolved = foreign if case in {"link", "redirect"} else target
+    raw, page, _ = _soa_rule_page(card_files=(), ordinary=f'<a href="{target}">{TITLE}</a>')
+    if case == "canonical":
+        raw = raw.replace(
+            page.encode(), b"https://www.soa.org/resources/research-reports/2026/other/"
+        )
+    if case == "foreign-page":
+        new_page = page.replace("www.soa.org", "reports.example.org")
+        raw, page = raw.replace(page.encode(), new_page.encode()), new_page
+    db = _database(tmp_path, "ordinary-scope")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    pdf = _ingest(db, tmp_path, resolved, _cover(TITLE, "January 2026", TITLE))
+    fetch = {"status": "fetched", **_source(resolved, pdf)}
+    if case == "response":
+        fetch["response_url"] = foreign
+    if case == "nonstandard-port":
+        fetch["response_url"] = SOA_REPORT_PDF.replace("www.soa.org", "www.soa.org:444")
+    if case == "nonofficial":
+        fetch["response_url"] = SOA_REPORT_PDF.replace("/research-report/", "/other/")
+    if case == "sha":
+        fetch["sha256"] = "0" * 64
+    [link] = materials.observe_report_page(
+        tmp_path,
+        source,
+        {target: fetch},
+        **opts,
+        live=True,
+        report_rules={materials.SOA_ORDINARY_COVER_RULE: "enabled"},
+    )["links"]
+    assert (link["role"], link["status"]) == ("unclassified", "pending")
+    assert not any(event["members"] for event in materials.material_projection_page(0, **opts))
+
+
+@pytest.mark.parametrize(
+    "rival", ["missing", "awaiting-sha", "different", "same", "older", "conflict", "aliases"]
+)
+def test_soa_ordinary_cover_month_waits_for_competing_exact_versions(tmp_path, rival):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    other = SOA_REPORT_PDF.replace("primer.pdf", "revised.pdf")
+    alias = SOA_REPORT_PDF.replace("primer.pdf", "also-primer.pdf")
+    ordinary = f'<a href="{SOA_REPORT_PDF}">{TITLE}</a><a href="{other}">{TITLE}</a>'
+    if rival == "aliases":
+        ordinary += f'<a href="{alias}">{TITLE}</a>'
+    raw, page, _ = _soa_rule_page(card_files=(), ordinary=ordinary)
+    db = _database(tmp_path, "ordinary-rival")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    first = _ingest(db, tmp_path, SOA_REPORT_PDF, _cover(TITLE, "January 2026", TITLE))
+    fetches = {SOA_REPORT_PDF: {"status": "fetched", **_source(SOA_REPORT_PDF, first)}}
+    if rival == "aliases":
+        fetches[alias] = fetches[SOA_REPORT_PDF].copy()
+    elif rival == "awaiting-sha":
+        fetches[other] = {"status": "fetched", "url": other, "sha256": "0" * 64}
+    elif rival != "missing":
+        other_title = (
+            "A Different Study of Generative AI" if rival in {"different", "conflict"} else TITLE
+        )
+        other_cover = TITLE if rival == "conflict" else other_title
+        month = "December 2025" if rival == "older" else "February 2026"
+        second = _ingest(db, tmp_path, other, _cover(other_title, month, other_cover))
+        fetches[other] = {"status": "fetched", **_source(other, second)}
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"}
+    historical = materials.observe_report_page(
+        tmp_path, source, fetches, **opts, report_rules=rules
+    )
+    live = materials.observe_report_page(
+        tmp_path, source, fetches, **opts, report_rules=rules, live=True
+    )
+    assert historical["links"] == live["links"]
+    assert {link["target_url"] for link in live["links"] if link["status"] == "confirmed"} == (
+        {SOA_REPORT_PDF} if rival == "different" else set()
+    )
+    assert bool(
+        [
+            row
+            for event in materials.material_projection_page(0, **opts)
+            for row in event["members"]
+            if row["role"] == "body"
+        ]
+    ) == (rival == "different")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_soa_ordinary_cover_month_keeps_capture_requests_and_receipt(
+    tmp_path, monkeypatch, soa_catalog_event, soa_capture, enabled
+):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    _, opts = soa_catalog_event
+    db = opts["database_url"]
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"} if enabled else None
+    raw, page, markdown = _soa_rule_page(
+        card_files=(), ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>'
+    )
+    pdf = _cover(TITLE, "December 2026", TITLE)
+    raw, sent, state, _, capture = soa_capture(raw, page, {SOA_REPORT_PDF: pdf}, report_rules=rules)
+    monkeypatch.setattr(
+        runtime,
+        "observe_report_page",
+        lambda *args, **kwargs: materials.observe_report_page(
+            *args, **(kwargs | opts), report_rules=rules
+        ),
+    )
+    capture(state, 2)
+    assert sent == [page, SOA_REPORT_PDF]
+    saved_page = _ingest(db, tmp_path, page, raw, markdown=markdown)
+    saved_pdf = _ingest(db, tmp_path, SOA_REPORT_PDF, pdf, markdown=markdown)
+    receipt_key = runtime._target_ack_key("overseas", saved_pdf)
+    receipt = {
+        "status": "acknowledged",
+        "first_seen": "2026-12-12T13:00:00Z",
+        "ready_pending": False,
+    }
+    state["target_acks"] = {receipt_key: receipt.copy()}
+
+    def observations():
+        with hub._connect(db) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT content_version_id, imported_at, legacy_metadata_json "
+                "FROM source_file_observations JOIN source_snapshots USING (source_snapshot_id) "
+                "ORDER BY content_version_id, source_snapshot_id"
+            )
+            return cursor.fetchall()
+
+    originals = observations()
+    assert originals and saved_page["content_version_id"] == originals[0][0]
+    runtime._persist_report_observations(state, {"data_root": tmp_path}, db, "soa")
+    assert state["target_acks"] == {receipt_key: receipt}
+    assert observations() == originals
+    assert sent == [page, SOA_REPORT_PDF]
+    version_id = saved_pdf["content_version_id"]
+    membership = materials.catalog_material_members([version_id], db, schema=opts["schema"])
+    assert membership[str(version_id)]["role"] == ("body" if enabled else None)
+    assert membership[str(version_id)]["material_id"] == (str(version_id) if enabled else None)
+
+
+@pytest.mark.parametrize("canonical_port", ["", ":443"])
+@pytest.mark.parametrize("card_proof", ["damaged", "different", "same-title"])
+def test_soa_ordinary_cover_month_checks_competing_expanded_pdf_card(
+    tmp_path, card_proof, canonical_port
+):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.local_collection_runtime import _canonical_url
+    from tests.test_publication_dates import _cover
+
+    raw, page, _ = _soa_rule_page(ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>')
+    raw = raw.replace(b' aria-label="Open PDF Document"', b"")
+    if canonical_port:
+        declared_page = page.replace("www.soa.org", "www.soa.org" + canonical_port)
+        raw = raw.replace(page.encode(), declared_page.encode())
+    rules = {
+        materials.SOA_ORDINARY_COVER_RULE: "enabled",
+        materials.SOA_DOWNLOAD_CARD_RULE: "enabled",
+    }
+    assert len(materials.parse_report_links(raw, page)[3]) == 1
+    _, card = materials.parse_report_links(
+        raw, page, normalize_url=_canonical_url, report_rules=rules
+    )[3]
+    assert card["soa_file_type"] == "pdf" and card["publisher_primary"]
+    card_url = card["target_url"]
+    db = _database(tmp_path, "ordinary-with-card")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    body = _ingest(db, tmp_path, SOA_REPORT_PDF, _cover(TITLE, "January 2026", TITLE))
+    other_title = "A Different Study of Generative AI"
+    card_pdf = {
+        "damaged": b"%PDF-1.7\ninvalid",
+        "different": _cover(other_title, other_title),
+        "same-title": _cover(TITLE, TITLE),
+    }[card_proof]
+    candidate = _ingest(db, tmp_path, card_url, card_pdf)
+    fetches = {
+        SOA_REPORT_PDF: {"status": "fetched", **_source(SOA_REPORT_PDF, body)},
+        card_url: {"status": "fetched", **_source(card_url, candidate)},
+    }
+    historical = materials.observe_report_page(
+        tmp_path, source, fetches, **opts, report_rules=rules
+    )
+    live = materials.observe_report_page(
+        tmp_path,
+        source,
+        fetches,
+        **opts,
+        report_rules=rules,
+        live=True,
+        normalize_url=_canonical_url,
+    )
+    ordinary, other = live["links"]
+    if canonical_port and card_proof == "damaged":
+        assert historical["links"] == [ordinary]
+    else:
+        assert historical["links"] == live["links"]
+    assert (ordinary["status"], ordinary["role"]) == (
+        ("confirmed", "primary") if card_proof == "different" else ("pending", "unclassified")
+    )
+    assert (other["status"], other["role"]) == ("pending", "unclassified")
+    if card_proof == "same-title":
+        assert ordinary["reason"] == other["reason"] == "conflicting_primary_version"
+
+
+@pytest.mark.parametrize("previously_confirmed", [False, True])
+def test_soa_ordinary_cover_month_competes_with_old_title_proof(tmp_path, previously_confirmed):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    standard = SOA_REPORT_PDF.replace("primer.pdf", "standard.pdf")
+    raw, page, _ = _soa_rule_page(
+        card_files=(),
+        ordinary=f'<a href="{standard}">{TITLE}</a><a href="{SOA_REPORT_PDF}">{TITLE}</a>',
+    )
+    db = _database(tmp_path, "ordinary-with-legacy")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    old = _ingest(db, tmp_path, standard, _cover(TITLE, TITLE))
+    month = _ingest(db, tmp_path, SOA_REPORT_PDF, _cover(TITLE, "January 2026", TITLE))
+    fetches = {
+        standard: {"status": "fetched", **_source(standard, old)},
+        SOA_REPORT_PDF: {"status": "fetched", **_source(SOA_REPORT_PDF, month)},
+    }
+    baseline = materials.observe_report_page(
+        tmp_path, source, fetches, **opts, live=previously_confirmed
+    )
+    assert [(link["status"], link["role"]) for link in baseline["links"]] == [
+        ("confirmed", "primary"),
+        ("pending", "unclassified"),
+    ]
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"}
+    historical = materials.observe_report_page(
+        tmp_path, source, fetches, **opts, report_rules=rules
+    )
+    live = materials.observe_report_page(
+        tmp_path, source, fetches, **opts, report_rules=rules, live=True
+    )
+    assert historical["links"] == live["links"]
+    assert [(link["status"], link["reason"]) for link in live["links"]] == [
+        ("pending", "conflicting_primary_version")
+    ] * 2
+    members = materials.catalog_material_members(
+        [old["content_version_id"], month["content_version_id"]], db, schema=opts["schema"]
+    )
+    old_member = members[str(old["content_version_id"])]
+    assert old_member["role"] == ("body" if previously_confirmed else None)
+    assert old_member["material_id"] == (
+        str(old["content_version_id"]) if previously_confirmed else None
+    )
+    assert old_member["relationship_pending"] is not previously_confirmed
+    assert members[str(month["content_version_id"])]["material_id"] is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["one-proof", "two-distinct-shas", "third-unseen", "unanchored-port", "unanchored-plain"],
+)
+def test_soa_ordinary_cover_month_reuses_equivalent_exact_capture(tmp_path, case):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.local_collection_runtime import _canonical_url
+    from tests.test_publication_dates import _cover
+
+    explicit = SOA_REPORT_PDF.replace("www.soa.org", "www.soa.org:443")
+    unknown = SOA_REPORT_PDF.replace("primer.pdf", "unseen.pdf")
+    unanchored = {"unanchored-port": explicit, "unanchored-plain": SOA_REPORT_PDF}.get(case)
+    links = [href for href in (SOA_REPORT_PDF, explicit) if href != unanchored]
+    if case == "third-unseen":
+        links.append(unknown)
+    raw, page, _ = _soa_rule_page(
+        ordinary="".join(f'<a href="{url}">{TITLE}</a>' for url in links), card_files=()
+    )
+    db = _database(tmp_path, "ordinary-aliased-capture")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    first = _ingest(db, tmp_path, SOA_REPORT_PDF, _cover(TITLE, "January 2026", TITLE))
+    saved = {unanchored or SOA_REPORT_PDF: first}
+    if case == "two-distinct-shas":
+        saved[explicit] = _ingest(
+            db, tmp_path, SOA_REPORT_PDF, _cover(TITLE, "February 2026", TITLE)
+        )
+    fetches = {
+        endpoint: {"status": "fetched", **_source(SOA_REPORT_PDF, receipt)}
+        for endpoint, receipt in saved.items()
+    }
+    targets = [
+        {
+            "target_url": endpoint,
+            "resolved_url": SOA_REPORT_PDF,
+            "sha256": receipt["raw_sha256"],
+            "provenance": "normal_discovery",
+        }
+        for endpoint, receipt in saved.items()
+    ]
+    proof = {"schema_version": 1, "pages": [{**source, "targets": targets}]}
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"}
+    historical = materials.backfill_materials(tmp_path, **opts, evidence=proof, report_rules=rules)
+    if unanchored:
+        applied = materials.backfill_materials(
+            tmp_path, **opts, evidence=proof, apply=True, report_rules=rules
+        )
+        for result in (historical, applied):
+            assert not result["matched"]
+            [pending] = [
+                row for row in result["pending"] if row["reason"] == "source_anchor_unmatched"
+            ]
+            assert (pending["target_url"], pending["reason"]) == (
+                unanchored,
+                "source_anchor_unmatched",
+            )
+        version = first["content_version_id"]
+        assert (
+            materials.catalog_material_members([version], db, schema=opts["schema"])[str(version)][
+                "role"
+            ]
+            is None
+        )
+        targets[0]["target_url"] = links[0]
+        historical = materials.backfill_materials(
+            tmp_path, **opts, evidence=proof, report_rules=rules
+        )
+        assert not historical["pending"]
+        fetches = {SOA_REPORT_PDF: fetches[unanchored]}
+    live = materials.observe_report_page(
+        tmp_path,
+        source,
+        fetches,
+        **opts,
+        live=True,
+        normalize_url=_canonical_url,
+        report_rules=rules,
+    )["links"]
+    archived = sorted(
+        historical["matched"] + historical["pending"] + historical["missing"],
+        key=lambda edge: edge["position"],
+    )
+    fields = ("href", "resolved_url", "target_sha256", "target_version_id", "role", "status")
+    observed = [tuple(link[k] for k in fields) for link in live]
+    from_archive = [tuple(link[k] for k in fields) for link in archived]
+    assert observed == from_archive
+    if case == "one-proof" or unanchored:
+        assert [link["target_version_id"] for link in live] == [first["content_version_id"]] * len(
+            links
+        )
+        assert len(historical["matched"]) == len(links)
+    else:
+        assert not historical["matched"]
+        assert not any(link["status"] == "confirmed" for link in live)
+        if case == "two-distinct-shas":
+            assert [edge["target_sha256"] for edge in live] == [
+                receipt["raw_sha256"] for receipt in saved.values()
+            ]
+
+
+@pytest.mark.parametrize(
+    ("subject", "year", "linked"),
+    [
+        ("plain", "2025", True),
+        ("default-port", "2025", True),
+        ("default-port", "2026", True),
+        ("id-and-url", "2025", True),
+        ("other-path", "2025", False),
+        ("other-port", "2025", False),
+        ("other-host", "2025", False),
+    ],
+)
+def test_soa_ordinary_cover_month_reads_only_linked_report_dates(subject, year, linked):
+    import json
+
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.publication_dates import extract_original_dates
+
+    raw, page, _ = _soa_rule_page(card_files=(), ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>')
+    references = {
+        "plain": SOA_REPORT_PDF,
+        "default-port": SOA_REPORT_PDF.replace("www.soa.org", "www.soa.org:443"),
+        "id-and-url": SOA_REPORT_PDF.replace("www.soa.org", "www.soa.org:443"),
+        "other-path": SOA_REPORT_PDF.replace("primer.pdf", "different-report.pdf"),
+        "other-port": SOA_REPORT_PDF.replace("www.soa.org", "www.soa.org:444"),
+        "other-host": SOA_REPORT_PDF.replace("www.soa.org", "different.example.org"),
+    }
+    record = {
+        "@type": "Report",
+        "name": TITLE,
+        "url": references[subject],
+        "datePublished": f"{year}-01-20",
+    }
+    if subject == "id-and-url":
+        record["@id"] = SOA_REPORT_PDF
+    script = f'<script type="application/ld+json">{json.dumps(record)}</script>'
+    raw = raw.replace(b"</head>", script.encode() + b"</head>")
+    assert bool(extract_original_dates(raw, page, TITLE)["evidence"]) == (subject == "plain")
+    dates = extract_original_dates(raw, page, TITLE, normalize_html_url=materials._soa_https_url)
+    if linked:
+        [fact] = dates["evidence"]
+        assert fact["value"] == f"{year}-01-20"
+        assert fact["described_url"] in {record["url"], record.get("@id")}
+    else:
+        assert not dates["evidence"]
+    assert materials._soa_ordinary_cover_year(raw, page, TITLE) == (
+        None if linked and year == "2025" else "2026"
+    )
+
+
+@pytest.mark.parametrize("mode", ["history", "live"])
+@pytest.mark.parametrize("repeat_with_port", [False, True], ids=["single-link", "equivalent-links"])
+def test_soa_ordinary_cover_month_keeps_earlier_introduction_id(tmp_path, mode, repeat_with_port):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.local_collection_runtime import _canonical_url
+    from tests.test_publication_dates import _cover
+
+    urls = [SOA_REPORT_PDF]
+    if repeat_with_port:
+        urls.append(SOA_REPORT_PDF.replace("www.soa.org", "www.soa.org:443"))
+    raw, page, _ = _soa_rule_page(
+        ordinary="".join(f'<a href="{url}">{TITLE}</a>' for url in urls), card_files=()
+    )
+    if repeat_with_port:
+        declared_page = page.replace("www.soa.org", "www.soa.org:443")
+        raw = raw.replace(page.encode(), declared_page.encode())
+    db = _database(tmp_path, "ordinary-alias-prior-intro")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    old = _ingest(db, tmp_path, page, raw)
+    assert materials.observe_report_page(
+        tmp_path, _source(page, old), {}, **opts, normalize_url=_canonical_url, live=True
+    )["changed"]
+
+    revised = raw.replace(b"</head>", b'<meta name="application-name" content="SOA"></head>')
+    current = _ingest(db, tmp_path, page, revised)
+    pdf = _ingest(db, tmp_path, SOA_REPORT_PDF, _cover(TITLE, "January 2026", TITLE))
+    source = _source(page, current)
+    fetch = {"status": "fetched", **_source(SOA_REPORT_PDF, pdf)}
+    fetches = {SOA_REPORT_PDF: fetch}
+    proof = {
+        "schema_version": 1,
+        "pages": [
+            {
+                **source,
+                "targets": [
+                    {
+                        "target_url": SOA_REPORT_PDF,
+                        "resolved_url": fetch["url"],
+                        "sha256": fetch["sha256"],
+                        "provenance": "normal_discovery",
+                    },
+                ],
+            }
+        ],
+    }
+    rules = {materials.SOA_ORDINARY_COVER_RULE: "enabled"}
+
+    assert not materials.backfill_materials(tmp_path, **opts, evidence=proof)["matched"]
+    assert all(
+        link["status"] != "confirmed"
+        for link in materials.observe_report_page(
+            tmp_path, source, fetches, **opts, normalize_url=_canonical_url
+        )["links"]
+    )
+    if mode == "history":
+        edges = materials.backfill_materials(
+            tmp_path,
+            **opts,
+            after=old["content_version_id"],
+            apply=True,
+            evidence=proof,
+            report_rules=rules,
+        )["matched"]
+    else:
+        edges = materials.observe_report_page(
+            tmp_path,
+            source,
+            fetches,
+            **opts,
+            normalize_url=_canonical_url,
+            live=True,
+            report_rules=rules,
+        )["links"]
+    assert [link["href"] for link in edges] == urls
+    assert all(
+        link["status"] == "confirmed"
+        and link["target_sha256"] == pdf["raw_sha256"]
+        and link["resolved_url"] == SOA_REPORT_PDF
+        for link in edges
+    )
+    version_ids = [row["content_version_id"] for row in (old, current, pdf)]
+    members = materials.catalog_material_members(version_ids, db, schema=opts["schema"])
+    assert [members[str(version_id)]["material_id"] for version_id in version_ids] == [
+        str(old["content_version_id"])
+    ] * 3
+
+
+def test_soa_ordinary_cover_month_and_expanded_cards_can_run_independently(tmp_path):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    cards = materials.SOA_DOWNLOAD_CARD_RULE
+    covers = materials.SOA_ORDINARY_COVER_RULE
+    raw, page, _ = _soa_rule_page(
+        ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>', card_files=("workbook.xlsx",)
+    )
+    db = _database(tmp_path, "soa-independent-rules")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    pdf = _ingest(db, tmp_path, SOA_REPORT_PDF, _cover(TITLE, "January 2026", TITLE))
+    fetch = {"status": "fetched", **_source(SOA_REPORT_PDF, pdf)}
+    fetches = {SOA_REPORT_PDF: fetch}
+    cases = [
+        ({cards: "enabled"}, False, True),
+        (None, False, False),
+        ({cards: "off", covers: "off"}, False, False),
+        ({cards: "enabled", covers: "off"}, False, True),
+        ({covers: "enabled"}, True, False),
+        ({cards: "off", covers: "enabled"}, True, False),
+        ({cards: "enabled", covers: "enabled"}, True, True),
+    ]
+    for rules, primary, workbook in cases:
+        [link, *attachments] = materials.observe_report_page(
+            tmp_path, source, fetches, **opts, report_rules=rules
+        )["links"]
+        assert (link["role"] == "primary") is primary, rules
+        assert bool(attachments) is workbook, rules
+
+    enabled = {cards: "enabled", covers: "enabled"}
+    preview = materials.observe_report_page(tmp_path, source, fetches, **opts, report_rules=enabled)
+    assert (
+        materials.observe_report_page(
+            tmp_path,
+            source,
+            fetches,
+            **opts,
+            live=True,
+            apply=True,
+            report_rules=enabled | {covers: "observe"},
+        )
+        == preview
+    )
+    proof = {
+        "schema_version": 1,
+        "pages": [
+            {
+                **source,
+                "targets": [
+                    {
+                        "target_url": SOA_REPORT_PDF,
+                        "resolved_url": fetch["url"],
+                        "sha256": fetch["sha256"],
+                        "provenance": "normal_discovery",
+                    }
+                ],
+            }
+        ],
+    }
+    assert materials.backfill_materials(
+        tmp_path, **opts, apply=True, evidence=proof, report_rules={covers: "observe"}
+    )["matched"]
+    assert not materials.material_projection_page(0, **opts)
+
+
+def test_soa_ordinary_cover_month_rule_key_validation_and_mixed_comparison(monkeypatch):
+    from ai_actuarial import report_materials as materials
+
+    cards = materials.SOA_DOWNLOAD_CARD_RULE
+    covers = materials.SOA_ORDINARY_COVER_RULE
+    raw, page, _ = _soa_rule_page(
+        ordinary=f'<a href="{SOA_REPORT_PDF}">{TITLE}</a>', card_files=("workbook.xlsx",)
+    )
+    assert materials.parse_report_links(raw, page, report_rules={covers: "off"})
+    with pytest.raises(ValueError, match="Unknown report rule: soa-ordinary-cover-month@2"):
+        materials.parse_report_links(
+            raw, page, report_rules={"soa-ordinary-cover-month@2": "enabled"}
+        )
+    with pytest.raises(ValueError, match="Unknown report rule mode"):
+        materials.parse_report_links(raw, page, report_rules={covers: "silent"})
+
+    candidate = {cards: "observe", covers: "enabled"}
+    report = materials.compare_report_rules(raw, page, candidate_rules=candidate)
+    assert report == materials.compare_report_rules(
+        raw, page, candidate_rules=candidate | {cards: "enabled"}
+    )
+    assert any(change["after"].get("soa_file_type") == "xlsx" for change in report["changes"])
+
+    port = page.replace("www.soa.org", "www.soa.org:443")
+    seen = []
+    parse = materials.parse_report_links
+
+    def record_rules(*args, **kwargs):
+        seen.append(kwargs["report_rules"])
+        return parse(*args, **kwargs)
+
+    with monkeypatch.context() as recording:
+        recording.setattr(materials, "parse_report_links", record_rules)
+        materials.compare_report_rules(raw, page, candidate_rules=candidate)
+    assert seen == [{}, {cards: "enabled", covers: "enabled"}]
+
+    standalone, _, markdown = _soa_rule_page(card_files=())
+    standalone = standalone.replace(page.encode(), port.encode())
+    assert materials.parse_report_links(standalone, page, report_rules={covers: "observe"}) == (
+        materials.parse_report_links(standalone, page)
+    )
+    assert not materials.catalog_standalone_html_body(
+        standalone, page, markdown, report_rules={covers: "observe"}
+    )
+    assert not materials.catalog_standalone_html_body(
+        standalone, page, markdown, report_rules={covers: "enabled"}
+    )
+
+
+@pytest.mark.parametrize("legacy_path", [False, True], ids=["official", "outside-cover-rule"])
+def test_soa_ordinary_cover_month_does_not_enable_generic_historical_body(tmp_path, legacy_path):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    target = SOA_REPORT_PDF
+    if legacy_path:
+        target = target.replace("/resources/research-report/", "/research/projects/")
+    raw, page, _ = _soa_rule_page(card_files=(), ordinary=f'<a href="{target}">{TITLE}</a>')
+    port_page = page.replace("www.soa.org", "www.soa.org:443")
+    raw = raw.replace(page.encode(), port_page.encode())
+    db = _database(tmp_path, "soa-generic-cover")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _source(page, _ingest(db, tmp_path, page, raw))
+    pdf = _ingest(db, tmp_path, target, _cover(TITLE, TITLE))
+    proof = {
+        "schema_version": 1,
+        "pages": [
+            {
+                **source,
+                "targets": [
+                    {
+                        "target_url": target,
+                        "resolved_url": target,
+                        "sha256": pdf["raw_sha256"],
+                        "provenance": "normal_discovery",
+                    }
+                ],
+            }
+        ],
+    }
+    cards, covers = materials.SOA_DOWNLOAD_CARD_RULE, materials.SOA_ORDINARY_COVER_RULE
+    baseline = materials.backfill_materials(tmp_path, **opts, evidence=proof)
+    assert not baseline["matched"]
+    assert baseline == materials.backfill_materials(
+        tmp_path, **opts, evidence=proof, report_rules={cards: "enabled"}
+    )
+    for rules in ({covers: "enabled"}, {cards: "enabled", covers: "enabled"}):
+        assert not materials.backfill_materials(
+            tmp_path, **opts, evidence=proof, apply=True, report_rules=rules
+        )["matched"]
+        assert not any(event["members"] for event in materials.material_projection_page(0, **opts))
+        assert materials.parse_report_links(raw, page, report_rules=rules) == (
+            materials.parse_report_links(raw, page)
+        )

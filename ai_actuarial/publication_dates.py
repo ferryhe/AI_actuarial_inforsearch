@@ -368,25 +368,40 @@ def _structured_refs(value, base):
     return refs
 
 
-def _structured_scope(kinds, subjects, pages, page, page_fragments, attachments, *, separate=False):
+def _structured_scope(
+    kinds,
+    subjects,
+    pages,
+    page,
+    page_fragments,
+    attachments,
+    *,
+    page_ref,
+    normalize_html_url=None,
+    separate=False,
+):
     if any(
-        _page_ref(url) != page or (fragment and fragment not in page_fragments)
+        page_ref(url) != page or (fragment and fragment not in page_fragments)
         for url, fragment in pages
     ):
         return None
     if any(not url for url, _ in subjects):
         return None
-    foreign = {url for url, _ in subjects if _page_ref(url) != page}
+    foreign = {url for url, _ in subjects if page_ref(url) != page}
     if "Report" not in kinds:
         return {} if not foreign else None
     if foreign:
+        identities = foreign
+        if normalize_html_url is not None:
+            identities = {normalize_html_url(url) for url in foreign}
+            attachments = {normalize_html_url(url) for url in attachments}
         if (
-            len(foreign) != 1
-            or any(not fragment and _page_ref(url) == page for url, fragment in subjects)
-            or (not pages and not foreign <= attachments)
+            len(identities) != 1
+            or any(not fragment and page_ref(url) == page for url, fragment in subjects)
+            or (not pages and not identities <= attachments)
         ):
             return None
-        return {"scope": "report", "described_url": next(iter(foreign))}
+        return {"scope": "report", "described_url": min(foreign)}
     has_fragment = any(fragment for _, fragment in subjects)
     if separate and subjects and not pages and not has_fragment:
         return {"scope": "report", "subject_unconfirmed": True}
@@ -395,10 +410,10 @@ def _structured_scope(kinds, subjects, pages, page, page_fragments, attachments,
     return {}
 
 
-def _report_subject(identifiers, page, fallback):
+def _report_subject(identifiers, page, fallback, *, page_ref):
     # A shared, unfragmented landing URL cannot distinguish separately described reports.
     identifiers = {
-        (url, fragment) for url, fragment in identifiers if fragment or _page_ref(url) != page
+        (url, fragment) for url, fragment in identifiers if fragment or page_ref(url) != page
     }
     if len(identifiers) == 1:
         url, fragment = next(iter(identifiers))
@@ -459,10 +474,10 @@ def _jsonld_types(item, headline, language):
     return kinds
 
 
-def _jsonld_entries(doc, tree, headline, language, base, page_url):
+def _jsonld_entries(doc, tree, headline, language, base, page_url, *, page_ref):
     items = []
     identity_urls = {}
-    page = _page_ref(page_url)
+    page = page_ref(page_url)
 
     def record(item, path, nested=None):
         ids = _structured_refs(item.get("@id"), base)
@@ -492,9 +507,9 @@ def _jsonld_entries(doc, tree, headline, language, base, page_url):
             "WebPage" not in kinds
             or "Report" in kinds
             or not subjects
-            or any(_page_ref(url) != page for url, _ in subjects)
+            or any(page_ref(url) != page for url, _ in subjects)
             or any(
-                _page_ref(url) != page or (fragment and fragment not in page_fragments)
+                page_ref(url) != page or (fragment and fragment not in page_fragments)
                 for url, fragment in _structured_refs(parent.get("mainEntityOfPage"), base)
             )
         ):
@@ -612,7 +627,19 @@ def _microdata_types(scope):
     return {kind.rstrip("/").rsplit("/", 1)[-1] for kind in scope.get("itemtype", "").split()}
 
 
-def _microdata_scope(scope, heading, headline, language, page, base, page_fragments, attachments):
+def _microdata_scope(
+    scope,
+    heading,
+    headline,
+    language,
+    page,
+    base,
+    page_fragments,
+    attachments,
+    *,
+    page_ref,
+    normalize_html_url=None,
+):
     kinds = _microdata_types(scope)
     if not kinds.issubset(_ARTICLE_TYPES):
         return None
@@ -657,6 +684,8 @@ def _microdata_scope(scope, heading, headline, language, page, base, page_fragme
         page,
         page_fragments,
         attachments,
+        page_ref=page_ref,
+        normalize_html_url=normalize_html_url,
         separate=not on_heading
         or any("WebPage" in _microdata_types(parent) for parent in scope.iterancestors()),
     )
@@ -665,7 +694,10 @@ def _microdata_scope(scope, heading, headline, language, page, base, page_fragme
     if "Report" not in kinds:
         return {"declared_date_subject": True} if kinds and subjects else context
     subject = _report_subject(
-        ids, page, context.get("described_url") or scope.getroottree().getpath(scope)
+        ids,
+        page,
+        context.get("described_url") or scope.getroottree().getpath(scope),
+        page_ref=page_ref,
     )
     return {**context, "report_subject": subject} if context else {"self_report_subject": subject}
 
@@ -694,7 +726,11 @@ def _possible_pdf_body(node, target, headline, language):
     )
 
 
-def _html_evidence(raw, url, title):
+def _html_evidence(raw, url, title, *, normalize_html_url=None):
+    def page_ref(value, base=None):
+        identity = _page_ref(value, base)
+        return normalize_html_url(identity) if normalize_html_url else identity
+
     doc = _report_document(raw)
     if doc is None:
         return "", [], "original_title_or_url_unconfirmed"
@@ -716,9 +752,9 @@ def _html_evidence(raw, url, title):
         None,
     )
     base = report_link_base(url, doc.xpath("string((//base[@href])[1]/@href)"))
-    page_identity = _page_ref(url)
+    page_identity = page_ref(url)
     canonicals = {
-        _page_ref(node.get("href"), base)
+        page_ref(node.get("href"), base)
         for node in doc.xpath("//link[@rel]")
         if "canonical" in node.get("rel", "").casefold().split()
     }
@@ -726,7 +762,7 @@ def _html_evidence(raw, url, title):
     metadata = {}
     for node in head_meta:
         metadata.setdefault(_meta_field(node).casefold(), set()).add(node.get("content"))
-    og_urls = {_page_ref(ref, base) for ref in metadata.get("og:url", ())}
+    og_urls = {page_ref(ref, base) for ref in metadata.get("og:url", ())}
     og_titles = {_title(name) for name in metadata.get("og:title", ())}
     if (
         (canonicals and canonicals != {page_identity})
@@ -746,14 +782,14 @@ def _html_evidence(raw, url, title):
     possible_body = any(
         _possible_pdf_body(node, target, headline, language) for node, target in anchors
     )
-    entries = list(_jsonld_entries(doc, tree, headline, language, base, url))
+    entries = list(_jsonld_entries(doc, tree, headline, language, base, url, page_ref=page_ref))
     webpage_refs = [
         subjects
         for _, _, kinds, _, subjects, _, _ in entries
         if "WebPage" in kinds
         and "Report" not in kinds
         and subjects
-        and all(_page_ref(ref) == page_identity for ref, _ in subjects)
+        and all(page_ref(ref) == page_identity for ref, _ in subjects)
     ]
     page_fragments = {fragment for subjects in webpage_refs for _, fragment in subjects}
     for node in (main_heading, *main_heading.iterancestors()) if main_heading is not None else ():
@@ -761,7 +797,7 @@ def _html_evidence(raw, url, title):
             page_fragments.update(
                 fragment
                 for ref, fragment in _structured_refs(node.get("itemid"), base)
-                if _page_ref(ref) == page_identity
+                if page_ref(ref) == page_identity
             )
     scopes = {}
 
@@ -780,6 +816,8 @@ def _html_evidence(raw, url, title):
                     base,
                     page_fragments,
                     attachments,
+                    page_ref=page_ref,
+                    normalize_html_url=normalize_html_url,
                 )
             if scopes[scope] is None:
                 return None
@@ -816,6 +854,8 @@ def _html_evidence(raw, url, title):
             page_identity,
             page_fragments,
             attachments,
+            page_ref=page_ref,
+            normalize_html_url=normalize_html_url,
             separate=bool(webpage_refs),
         )
         if context is None:
@@ -824,14 +864,18 @@ def _html_evidence(raw, url, title):
             continue
         if context:
             context["report_subject"] = _report_subject(
-                ids, page_identity, context.get("described_url") or path
+                ids, page_identity, context.get("described_url") or path, page_ref=page_ref
             )
             if nested is not None and (nested or not context.get("described_url")):
                 context["subject_unconfirmed"] = True
         elif subjects:
             identified = True
             if "Report" in kinds:
-                context = {"self_report_subject": _report_subject(ids, page_identity, path)}
+                context = {
+                    "self_report_subject": _report_subject(
+                        ids, page_identity, path, page_ref=page_ref
+                    )
+                }
         for prop in ("datePublished", "dateModified"):
             text = item.get(prop)
             if isinstance(text, str):
@@ -839,9 +883,7 @@ def _html_evidence(raw, url, title):
     if not identified:
         return language, [], "original_title_or_url_unconfirmed"
     citation_titles = {_title(name) for name in metadata.get("citation_title", ())}
-    citation_urls = {
-        _page_ref(ref, base) for key in _CITATION_URLS for ref in metadata.get(key, ())
-    }
+    citation_urls = {page_ref(ref, base) for key in _CITATION_URLS for ref in metadata.get(key, ())}
     self_citation = citation_titles == {_title(headline)} and citation_urls <= {page_identity}
     for node in head_meta:
         prop = _meta_field(node)
@@ -1079,11 +1121,13 @@ def _pdf_evidence(raw, title, url):
     return language, evidence, None
 
 
-def extract_original_dates(raw, url, title):
+def extract_original_dates(raw, url, title, *, normalize_html_url=None):
     """Return evidence without deriving a publication date from a directory or capture timestamp."""
     kind = _kind(raw)
     if kind == "html":
-        language, evidence, reason = _html_evidence(raw, url, title)
+        language, evidence, reason = _html_evidence(
+            raw, url, title, normalize_html_url=normalize_html_url
+        )
     elif kind == "pdf":
         language, evidence, reason = _pdf_evidence(raw, title, url)
     else:

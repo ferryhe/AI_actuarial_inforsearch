@@ -29,9 +29,16 @@ _REPORT_ANCHOR = re.compile(
 )
 _PDF = re.compile(r"\bpdf\b", re.I)
 _PDF_FILENAME = re.compile(r"[^/\\]+\.pdf", re.I)
-_DIALOGUE_MONTH = re.compile(
+_COVER_MONTH = re.compile(
     r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
     r" [0-9]{4}",
+    re.I,
+)
+_SOA_COVER_ATTACHMENT = re.compile(
+    r"(?:(?:technical|statistical|data|online) )?"
+    r"(?:(?:supplemental )?appendix|supplement(?:(?:al|ary) materials?)?)"
+    r"(?: (?:[A-Z]|[0-9]+|[IVXLCDM]+))?"
+    r"(?: (?:to|for) .+| ?[.:–—-].*)?",
     re.I,
 )
 _CONTACT_NOTE = re.compile(
@@ -45,7 +52,11 @@ _ERROR_PAGE = re.compile(
 )
 _HTML = re.compile(rb"<(?:!doctype\s+html|html\b|head\b|body\b|main\b|article\b)", re.I)
 SOA_DOWNLOAD_CARD_RULE = "soa-download-cards@1"
+SOA_ORDINARY_COVER_RULE = "soa-ordinary-cover-month@1"
 _SOA_HOSTS = {"www.soa.org", "soa.org"}
+_SOA_REPORT_FILE = re.compile(
+    r"/globalassets/assets/files/resources/research-report/.+\.(pdf|xlsx|xlsm|xltx|mp4)", re.I
+)
 
 
 def _url(value, *, base=None):
@@ -214,6 +225,29 @@ def _soa_report_page(page_url, *, expanded=False):
     )
 
 
+def _soa_https_url(url):
+    target = urlsplit(url)
+    host = target.netloc.lower().removesuffix(":443")
+    if target.scheme == "https" and host in _SOA_HOSTS:
+        return target._replace(netloc=host).geturl()
+    return url
+
+
+def _soa_alternate_https_url(url):
+    portless = _soa_https_url(url)
+    target = urlsplit(portless)
+    if portless == url:
+        return target._replace(netloc=f"{target.netloc}:443").geturl()
+    return portless
+
+
+def _soa_report_file_type(url, *, allow_default_port=False):
+    target = urlsplit(_soa_https_url(url) if allow_default_port else url)
+    if target.scheme == "https" and target.netloc in _SOA_HOSTS:
+        if match := _SOA_REPORT_FILE.fullmatch(target.path):
+            return match[1].lower()
+
+
 def _soa_download_cards(regions, page_url, base, *, expanded=False):
     def has_class(element, suffix):
         return ("soa-individualcontent-" + suffix) in (element.get("class") or "").split()
@@ -243,22 +277,14 @@ def _soa_download_cards(regions, page_url, base, *, expanded=False):
                     ):
                         continue
                     label = anchor.find("h6")
-                    target = urlsplit(_url(anchor.get("href"), base=base))
                     if (
                         label is not None
                         and has_class(label, "downloads-itemtitle")
-                        and target.scheme == "https"
-                        and target.netloc in _SOA_HOSTS
+                        and (
+                            file_type := _soa_report_file_type(_url(anchor.get("href"), base=base))
+                        )
                         and (title := _text(label.text_content()))
                     ):
-                        file_match = re.fullmatch(
-                            r"/globalassets/assets/files/resources/research-report/.+\.(pdf|xlsx|xlsm|xltx|mp4)",
-                            target.path,
-                            re.I,
-                        )
-                        if not file_match:
-                            continue
-                        file_type = file_match[1].lower()
                         aria_label = anchor.get("aria-label", "")
                         if (
                             standard_page
@@ -291,16 +317,17 @@ def soa_download_card_evidence(regions, page_url, base):
     return _soa_download_cards(regions, page_url, base, expanded=True)
 
 
-def _soa_card_mode(report_rules):
-    if report_rules is not None:
-        if not isinstance(report_rules, dict):
-            raise ValueError("Report rules must map a rule name and version to a mode")
-        for rule, mode in report_rules.items():
-            if rule != SOA_DOWNLOAD_CARD_RULE:
-                raise ValueError(f"Unknown report rule: {rule}")
-            if mode not in ("enabled", "off", "observe"):
-                raise ValueError(f"Unknown report rule mode for {rule}: {mode}")
-        return report_rules.get(SOA_DOWNLOAD_CARD_RULE)
+def _report_rule_modes(report_rules):
+    if report_rules is None:
+        return {}
+    if not isinstance(report_rules, dict):
+        raise ValueError("Report rules must map a rule name and version to a mode")
+    for rule, mode in report_rules.items():
+        if rule not in (SOA_DOWNLOAD_CARD_RULE, SOA_ORDINARY_COVER_RULE):
+            raise ValueError(f"Unknown report rule: {rule}")
+        if mode not in ("enabled", "off", "observe"):
+            raise ValueError(f"Unknown report rule mode for {rule}: {mode}")
+    return report_rules
 
 
 def _soa_title_variant(heading, card):
@@ -371,9 +398,11 @@ def parse_report_links(
     pdf_downloads_only=False,
     report_rules=None,
     rule_errors=None,
+    _allow_soa_cover_identity=False,
 ):
     """Read each physical anchor, including repeated URL/label pairs."""
-    mode = _soa_card_mode(report_rules)
+    rules = _report_rule_modes(report_rules)
+    mode = rules.get(SOA_DOWNLOAD_CARD_RULE)
     doc = _report_document(raw)
     if doc is None:
         return "", "", False, []
@@ -385,10 +414,23 @@ def parse_report_links(
     normalized = _url(canonical, base=base) if canonical else ""
     identify_page = normalize_url or _report_page_identity
     page_identity = _url(page_url)
+    soa_page_url = page_url
+    equivalent_soa_page = False
+    if _allow_soa_cover_identity:
+        portless_url = _soa_https_url(page_identity)
+        canonical_url = _soa_https_url(normalized).rstrip("/")
+        equivalent_soa_page = _soa_report_page(
+            portless_url
+        ) and canonical_url == portless_url.rstrip("/")
+        if equivalent_soa_page:
+            soa_page_url = portless_url
     valid_page = (
         _report_html_page_allowed(doc, page_url, title)
         and bool(normalized)
-        and identify_page(normalized).rstrip("/") == identify_page(page_identity).rstrip("/")
+        and (
+            equivalent_soa_page
+            or identify_page(normalized).rstrip("/") == identify_page(page_identity).rstrip("/")
+        )
     )
     tree = doc.getroottree()
     links = []
@@ -398,14 +440,14 @@ def parse_report_links(
         valid_page
         and mode != "off"
         and (
-            _soa_report_page(page_url)
+            _soa_report_page(soa_page_url)
             or mode == "enabled"
-            and _soa_report_page(page_url, expanded=True)
+            and _soa_report_page(soa_page_url, expanded=True)
         )
     ):
         if mode == "enabled":
             try:
-                soa_cards = soa_download_card_evidence(regions, page_url, base)
+                soa_cards = soa_download_card_evidence(regions, soa_page_url, base)
             except Exception as exc:
                 if rule_errors is not None:
                     unavailable = {
@@ -416,10 +458,10 @@ def parse_report_links(
                         "links": [],
                     }
                     rule_errors.append(unavailable)
-                    if _soa_report_page(page_url):
-                        soa_cards = _soa_download_cards(regions, page_url, base)
+                    if _soa_report_page(soa_page_url):
+                        soa_cards = _soa_download_cards(regions, soa_page_url, base)
         else:
-            soa_cards = _soa_download_cards(regions, page_url, base)
+            soa_cards = _soa_download_cards(regions, soa_page_url, base)
     for position, el, section in _body_anchors(
         regions or [doc], full_page=not regions, publisher_cards=soa_cards
     ):
@@ -519,8 +561,10 @@ def compare_report_rules(
     }
     by_side = []
     for side, rules in (("baseline", baseline_rules), ("candidate", candidate_rules)):
-        if _soa_card_mode(rules) == "observe":
-            rules = {SOA_DOWNLOAD_CARD_RULE: "enabled"}
+        rules = {
+            rule: "enabled" if mode == "observe" else mode
+            for rule, mode in _report_rule_modes(rules).items()
+        }
         errors = []
         title, language, valid, links = parse_report_links(
             raw, page_url, normalize_url=normalize_url, report_rules=rules, rule_errors=errors
@@ -563,9 +607,11 @@ def compare_report_rules(
 
 
 def catalog_standalone_html_body(raw, page_url, markdown, *, normalize_url=None, report_rules=None):
+    rules = _report_rule_modes(report_rules)
+    card_rules = {rule: mode for rule, mode in rules.items() if rule == SOA_DOWNLOAD_CARD_RULE}
     errors = []
     title, _, valid, links = parse_report_links(
-        raw, page_url, normalize_url=normalize_url, report_rules=report_rules, rule_errors=errors
+        raw, page_url, normalize_url=normalize_url, report_rules=card_rules, rule_errors=errors
     )
     if (
         not valid
@@ -703,19 +749,36 @@ def _australian_dialogue_cover(metadata_title, expected, lines):
         and metadata_title == expected
         and len(lines) >= 3
         and lines[0].casefold() == "dialogue paper"
-        and _DIALOGUE_MONTH.fullmatch(lines[1])
+        and _COVER_MONTH.fullmatch(lines[1])
         and any("".join(map(_title, lines[2:end])) == expected for end in range(3, 7))
     )
 
 
-def _pdf_title_proof(reader, expected, *, cover_title=None):
+def _cover_title_prefixes(cover_lines):
+    cover = ""
+    for line in cover_lines[:4]:
+        cover += _title(line)
+        yield cover
+
+
+def _pdf_cover(reader):
     try:
         title = _title((reader.metadata.title or "") if reader.metadata else "")
         lines = [
-            _text(line) for line in reader.pages[0].extract_text().splitlines() if _title(line)
+            _text(line)
+            for line in (reader.pages[0].extract_text() or "").splitlines()
+            if _title(line)
         ]
     except (PyPdfError, OSError, ValueError, LookupError, TypeError):
+        return None
+    return title, lines
+
+
+def _pdf_title_proof(reader, expected, *, cover_title=None):
+    cover = _pdf_cover(reader)
+    if cover is None:
         return False
+    title, lines = cover
     if not expected or (title and title != expected):
         return False
     if cover_title is not None and _australian_dialogue_cover(title, expected, lines):
@@ -724,9 +787,7 @@ def _pdf_title_proof(reader, expected, *, cover_title=None):
     if not cover_lines:
         return cover_title is None and title == expected
     # A title may span a few cover lines. A later mention in ordinary prose is not title evidence.
-    cover = ""
-    for end, line in enumerate(cover_lines[:4], start=1):
-        cover += line
+    for end, cover in enumerate(_cover_title_prefixes(lines), start=1):
         if cover == expected:
             return True
         if cover == cover_title and title == expected:
@@ -804,20 +865,15 @@ def _soa_report_cover_matches(reader, page_title, card_title):
     """Return True for a proven cover, False for a title mismatch, or None if unproven."""
     aliases = {_title(title) for title in (page_title, card_title)}
     complete_titles = {_title(title) for title in (page_title, card_title) if ":" in title}
-    try:
-        metadata_title = _title((reader.metadata.title or "") if reader.metadata else "")
-        cover = [
-            _text(line)
-            for line in (reader.pages[0].extract_text() or "").splitlines()
-            if _title(line)
-        ]
-    except (PyPdfError, OSError, ValueError, LookupError, TypeError):
+    evidence = _pdf_cover(reader)
+    if evidence is None:
         return None
+    metadata_title, cover = evidence
     # SOA precedes the title with a folio or a printed month on these covers.
     for _ in range(2):
         if cover and (
             re.fullmatch(r"[0-9]{1,3}", cover[0])
-            or _DIALOGUE_MONTH.fullmatch(_text(cover[0].replace("|", " ")))
+            or _COVER_MONTH.fullmatch(_text(cover[0].replace("|", " ")))
         ):
             cover.pop(0)
         else:
@@ -826,10 +882,7 @@ def _soa_report_cover_matches(reader, page_title, card_title):
         return None
     if metadata_title and metadata_title not in aliases:
         return False
-    if any(
-        _title(" ".join(cover[:width])) in (complete_titles or aliases)
-        for width in range(1, min(len(cover), 4) + 1)
-    ):
+    if any(title in (complete_titles or aliases) for title in _cover_title_prefixes(cover)):
         return True
     return None
 
@@ -914,13 +967,24 @@ def _introduction_core(raw, url):
 
 
 def _earlier_unpaired_introduction(
-    cursor, root, page, raw, title, language, possible, normalize_url, report_rules, rule_errors
+    cursor,
+    root,
+    page,
+    raw,
+    title,
+    language,
+    possible,
+    normalize_url,
+    report_rules,
+    rule_errors,
+    *,
+    compare_target_url,
+    soa_cover_proven,
 ):
     if not page["multiple_versions"] or not language:
         return None, False
-    normalize = normalize_url or (lambda url: url)
     targets = {link["target_url"] for link in possible}
-    possible_urls = set(map(normalize, targets))
+    possible_urls = set(map(compare_target_url, targets))
     if len(possible_urls) != 1:
         return None, False
     cursor.execute(
@@ -963,6 +1027,7 @@ def _earlier_unpaired_introduction(
             normalize_url=normalize_url,
             report_rules=report_rules,
             rule_errors=errors,
+            _allow_soa_cover_identity=soa_cover_proven,
         )
         rule_errors.extend(errors)
         if not valid or old_title != title or old_language != language:
@@ -970,11 +1035,11 @@ def _earlier_unpaired_introduction(
         old_targets = set()
         for link in links:
             if _primary_anchor(link, title) and not _attachment_role(link, language):
-                target = normalize(link["target_url"])
+                target = compare_target_url(link["target_url"])
                 if "soa_file_type" not in link or target in possible_urls:
                     old_targets.add(target)
         unverified_targets = {
-            normalize(link["target_url"])
+            compare_target_url(link["target_url"])
             for error in errors
             for link in error["links"]
             if link.get("publisher_primary")
@@ -1082,6 +1147,82 @@ def _assign_primary(cursor, page_id, body_id, material_id):
     return changed, _put_aliases(cursor, material_id, page_id, body_id)
 
 
+def _soa_ordinary_cover_year(raw, page_url, title):
+    from .publication_dates import extract_original_dates
+
+    # The directory year can rule out a mismatch but supplies no publication date.
+    year = urlsplit(page_url).path.split("/")[3]
+    dates = extract_original_dates(raw, page_url, title, normalize_html_url=_soa_https_url)
+    if dates["reason"] not in {None, "original_publication_date_unconfirmed"} or any(
+        fact["semantic"] == "publication" and fact["value"] and fact["value"][:4] != year
+        for fact in dates["evidence"]
+    ):
+        return None
+    return year
+
+
+def _apply_soa_ordinary_cover(raw, page_url, title, evidence, cover_pdfs, targets):
+    expected = _title(title)
+    if len(expected) < 12:
+        return False
+    possible = set()
+    matches = []
+    for link in evidence:
+        if link["role"] not in {"primary", "unclassified"} or not _primary_anchor(link, title):
+            continue
+        target = targets[link["target_url"]]
+        if link["reason"] == "role_unproven":
+            pdf, language = cover_pdfs[link["position"]]
+            if pdf is not None and language == "en" and (cover := _pdf_cover(pdf)):
+                metadata, lines = cover
+                month = lines[0] if lines and _COVER_MONTH.fullmatch(lines[0]) else ""
+                cover_lines = lines[1:] if month else lines
+                heading_ends = {
+                    heading: end
+                    for end, heading in enumerate(_cover_title_prefixes(cover_lines), start=1)
+                }
+                if metadata in heading_ends:
+                    if metadata != expected and expected not in heading_ends:
+                        continue
+                    title_end = heading_ends[metadata]
+                    if (
+                        month
+                        and not link.get("soa_report_card")
+                        and metadata == expected
+                        and not any(
+                            _SOA_COVER_ATTACHMENT.fullmatch(line)
+                            for line in cover_lines[title_end : title_end + 1]
+                        )
+                        and all(
+                            _soa_report_file_type(url, allow_default_port=True) == "pdf"
+                            for url in (
+                                link["target_url"],
+                                link["resolved_url"],
+                                link["response_url"] or link["resolved_url"],
+                            )
+                        )
+                    ):
+                        matches.append((link, month[-4:]))
+        possible.add(link["target_version_id"] or target)
+    if not matches:
+        return False
+    year = _soa_ordinary_cover_year(raw, page_url, title)
+    matched_links = [link for link, cover_year in matches if cover_year == year]
+    if len(possible) > 1:
+        # Two proven bodies need the existing version-conflict handling.
+        proven_versions = {link["target_version_id"] for link in matched_links}
+        proven_versions.update(
+            link["target_version_id"]
+            for link in evidence
+            if link["role"] == "primary" and link["status"] == "confirmed"
+        )
+        if len(proven_versions) < 2:
+            return False
+    for link in matched_links:
+        link.update(role="primary", status="confirmed", reason="verified_source_and_target")
+    return bool(matched_links)
+
+
 def _candidate_links(
     cursor,
     root,
@@ -1093,6 +1234,8 @@ def _candidate_links(
     fetches,
     normalize_url,
     unavailable_positions,
+    *,
+    soa_cover_raw=None,
 ):
     candidates = {
         anchor["target_url"]: (
@@ -1113,19 +1256,40 @@ def _candidate_links(
     known = {row["url"] for row in archived}
     known_documents = {row["url"] for row in archived if row["pdf"]}
     inspected = {}
+    cover_pdfs = {} if soa_cover_raw is not None else None
     evidence = []
     for anchor in anchors:
-        target_url = candidates[anchor["target_url"]]
-        fetch = fetches.get(target_url)
+        requested = anchor["target_url"]
+        target_url = candidates[requested]
+        capture_url = target_url
+        if (
+            soa_cover_raw is not None
+            and not anchor.get("soa_report_card")
+            and _soa_report_file_type(requested, allow_default_port=True) == "pdf"
+        ):
+            if requested in fetches:
+                capture_url = requested
+            elif target_url not in fetches:
+                alternate = _soa_alternate_https_url(requested)
+                alternate_fetch = fetches.get(alternate, {})
+                if (
+                    alternate in candidates
+                    and alternate_fetch.get("status") == "fetched"
+                    and alternate_fetch.get("sha256")
+                ):
+                    capture_url = alternate
+        fetch = fetches.get(capture_url)
         if not anchor["declared_document"] and not fetch and target_url not in known_documents:
             continue
-        if target_url not in inspected:
+        if capture_url not in inspected:
             target = _version(cursor, fetch) if fetch and fetch.get("sha256") else None
             raw, check = _read_raw(root, target)
             kind = _kind(raw)
             pdf, pdf_language = _read_report_pdf(raw) if kind == "pdf" else (None, "")
-            inspected[target_url] = target, check, kind, pdf, pdf_language
-        target, check, kind, pdf, pdf_language = inspected[target_url]
+            inspected[capture_url] = target, check, kind, pdf, pdf_language
+        target, check, kind, pdf, pdf_language = inspected[capture_url]
+        if cover_pdfs is not None:
+            cover_pdfs[anchor["position"]] = pdf, pdf_language
         status, reason = "pending", "version_unproven"
         anchor_language = anchor["anchor_language"]
         language_conflict = bool(
@@ -1133,10 +1297,14 @@ def _candidate_links(
         )
         link_language = pdf_language or anchor["language"]
         rule_failed = anchor["position"] in unavailable_positions
+        # The alternate request lookup only supplies cover evidence to the enabled SOA rule.
+        baseline_pdf = pdf if capture_url in (requested, target_url) else None
         role = (
             "unclassified"
             if language_conflict or rule_failed
-            else _role({**anchor, "language": link_language}, title, language, valid_page, pdf)
+            else _role(
+                {**anchor, "language": link_language}, title, language, valid_page, baseline_pdf
+            )
         )
         if fetch and fetch.get("status") == "fetched" and target is None:
             status, reason = "pending", "awaiting_hub_version"
@@ -1206,7 +1374,10 @@ def _candidate_links(
                 or ("normal_discovery" if fetch else None),
             }
         )
-    return evidence
+    soa_cover_proven = bool(cover_pdfs) and _apply_soa_ordinary_cover(
+        soa_cover_raw, page["url"], title, evidence, cover_pdfs, candidates
+    )
+    return evidence, soa_cover_proven
 
 
 def observe_report_page(
@@ -1224,8 +1395,11 @@ def observe_report_page(
     report_rules=None,
 ):
     """Inspect an archived page; apply only exact observed target evidence."""
-    if _soa_card_mode(report_rules) == "observe":
+    rules = _report_rule_modes(report_rules)
+    if "observe" in rules.values():
         live = apply = False
+    if rules.get(SOA_ORDINARY_COVER_RULE) == "observe":
+        rules = {**rules, SOA_ORDINARY_COVER_RULE: "enabled"}
     connection = hub._connect(database_url)
     try:
         with connection.cursor(cursor_factory=DictCursor) as cursor:
@@ -1243,25 +1417,62 @@ def observe_report_page(
                 raw,
                 page["url"],
                 normalize_url=normalize_url,
-                report_rules=report_rules,
+                report_rules=rules,
                 rule_errors=rule_errors,
             )
-            unavailable = [link for error in rule_errors for link in error["links"]]
-            if unavailable:
-                anchors = sorted(anchors + unavailable, key=lambda link: link["position"])
-            unavailable_positions = {link["position"] for link in unavailable}
-            evidence = _candidate_links(
-                cursor,
-                root,
-                page,
-                title,
-                language,
-                valid_page,
-                anchors,
-                fetches,
-                normalize_url,
-                unavailable_positions,
+            cover_page = (
+                rules.get(SOA_ORDINARY_COVER_RULE) == "enabled"
+                and language == "en"
+                and _soa_report_page(_soa_https_url(page["url"]))
             )
+
+            def read_candidates(valid, page_anchors, errors):
+                unavailable = [link for error in errors for link in error["links"]]
+                if unavailable:
+                    page_anchors = sorted(
+                        page_anchors + unavailable, key=lambda link: link["position"]
+                    )
+                positions = {link["position"] for link in unavailable}
+                links, cover_proven = _candidate_links(
+                    cursor,
+                    root,
+                    page,
+                    title,
+                    language,
+                    valid,
+                    page_anchors,
+                    fetches,
+                    normalize_url,
+                    positions,
+                    soa_cover_raw=raw if cover_page and valid else None,
+                )
+                return links, positions, cover_proven
+
+            evidence = None
+            soa_cover_proven = False
+            if cover_page and fetches and not valid_page:
+                # The alternate page identity must earn a month-cover proof before it
+                # can affect the existing relationship and competition checks.
+                alternate_errors = []
+                _, _, alternate_valid, alternate_anchors = parse_report_links(
+                    raw,
+                    page["url"],
+                    normalize_url=normalize_url,
+                    report_rules=rules,
+                    rule_errors=alternate_errors,
+                    _allow_soa_cover_identity=True,
+                )
+                if alternate_valid:
+                    links, positions, cover_proven = read_candidates(
+                        alternate_valid, alternate_anchors, alternate_errors
+                    )
+                    if cover_proven:
+                        evidence, unavailable_positions, soa_cover_proven = links, positions, True
+                        valid_page, rule_errors = alternate_valid, alternate_errors
+            if evidence is None:
+                evidence, unavailable_positions, soa_cover_proven = read_candidates(
+                    valid_page, anchors, rule_errors
+                )
 
             def find_suggestions():
                 if not live:
@@ -1320,9 +1531,12 @@ def observe_report_page(
                     }
                 )
             ]
-            possible_urls = {item["target_url"] for item in possible}
-            if normalize_url:
-                possible_urls = set(map(normalize_url, possible_urls))
+
+            def compare_target_url(url):
+                normalized = normalize_url(url) if normalize_url else url
+                return _soa_https_url(normalized) if soa_cover_proven else normalized
+
+            possible_urls = {compare_target_url(item["target_url"]) for item in possible}
             unresolved = any(
                 item["reason"]
                 in {
@@ -1406,8 +1620,10 @@ def observe_report_page(
                     language,
                     possible,
                     normalize_url,
-                    report_rules,
+                    rules,
                     rule_errors,
+                    compare_target_url=compare_target_url,
+                    soa_cover_proven=soa_cover_proven,
                 )
                 if standalone or pair
                 else (None, False)
@@ -1697,7 +1913,7 @@ def backfill_materials(
     report_rules=None,
 ):
     """Read a stable bounded archive page; preview is the default."""
-    if _soa_card_mode(report_rules) == "observe":
+    if "observe" in _report_rule_modes(report_rules).values():
         apply = False
     if after < 0 or not 1 <= limit <= 1000:
         raise ValueError("after-version must be nonnegative and limit must be 1–1000")
