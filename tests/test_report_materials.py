@@ -6834,7 +6834,331 @@ def test_linked_pdf_preview_requires_explicit_cover_role_and_adjacent_title(
         assert hint["cover_title_matches"]
         assert reason in hint["reasons"]
         assert "multiple_primary_candidates" not in hint["reasons"]
+
     else:
         assert hint["primary_candidate_count"] == 2
         assert "multiple_primary_candidates" in hint["reasons"]
         assert not {"abstract", "compilation_part"} & set(hint["reasons"])
+
+
+ARCH_PAGE = "https://www.soa.org/research/arch/arch-2025-iss-1/"
+ARCH_RULE = "soa-arch-entries@1"
+
+
+def _arch_page(markup, url=ARCH_PAGE):
+    return _page(
+        url=url, title="2025.1 Actuarial Research Conference Proceedings", links=[]
+    ).replace(b"</h1>", b"</h1>" + markup.encode())
+
+
+def test_soa_arch_replay_preserves_occurrences_and_separates_list_entries():
+    from ai_actuarial import report_materials as materials
+
+    raw = _arch_page("""
+        <ul><li>Risk Pooling for Retirement Income</li>
+          <li><em>R. Smith (<a href="/risk.pdf">Complete Article</a> or
+            <a href="/risk.pptx">Presentation</a>)</em></li>
+          <li>Income Resilience After Retirement</li>
+          <li><em>Q. Smith</em> <a href="/income.pdf">Abstract</a></li></ul>
+        <p>Capital Requirements in Retirement Risk<br><em>J. Lam</em>
+           <a href="/all-abstracts.pdf">Abstract Only</a></p>
+        <p>What Retirement Savings Can Buy<br><em>P. Lam</em>
+           <a href="/all-abstracts.pdf">View Abstract</a></p>
+        <p><a href="/schedule.pdf">Conference Schedule</a></p>
+        <p>Capital Modeling for Insurers<br><a href="/capital.pdf">Complete Article</a></p>
+        <p>Modeling Insurer Capital<br><em>M. Yu</em>
+           <a href="/modeling.pdf">Complete Article</a><br>
+           Measuring Interest Rate Risk<br><em>T. Yu</em>
+           <a href="/rates.pdf">Abstract</a></p>
+        <table><tr><td>New Methods for Life Insurance</td><td><i>A. Li</i></td>
+           <td><a href="/life.pdf">Abstract</a></td></tr></table>
+        <nav><a href="/navigation.pdf">Abstract</a></nav>
+        """)
+    off, enabled = {ARCH_RULE: "off"}, {ARCH_RULE: "enabled"}
+    baseline = materials.parse_report_links(raw, ARCH_PAGE, report_rules=off)
+    assert materials.parse_report_links(raw, ARCH_PAGE, report_rules=enabled) == baseline
+    replay = materials.compare_report_rules(
+        raw, ARCH_PAGE, baseline_rules=off, candidate_rules=enabled
+    )
+    assert not replay["changes"]
+    entries = replay["arch_entries"]["candidate"]
+    assert replay == materials.compare_report_rules(
+        raw, ARCH_PAGE, baseline_rules=off, candidate_rules={ARCH_RULE: "observe"}
+    )
+    assert all(e["page_url"] == ARCH_PAGE for e in entries)
+    assert all(e["page_sha256"] == hashlib.sha256(raw).hexdigest() for e in entries)
+    anchors = {(a["position"], a["path"], a["target_url"]) for a in baseline[3]}
+    files = [f for entry in entries for f in entry["files"]]
+    assert {(f["position"], f["path"], f["target_url"]) for f in files} == anchors
+    risk, income, capital, savings, schedule, no_author, mixed, life = entries
+    assert (risk["title"], risk["author"]) == ("Risk Pooling for Retirement Income", "R. Smith")
+    assert income["title"] == "Income Resilience After Retirement"
+    assert risk["block_path"] != income["block_path"]
+    assert [e for e in entries if e["multi_file_candidate"]] == [risk]
+    assert [(f["label"], f["file_type"], f["role_hint"]) for f in risk["files"]] == [
+        ("Complete Article", "pdf", "paper"),
+        ("Presentation", "pptx", "slides"),
+    ]
+    repeated = [capital["files"][0], savings["files"][0]]
+    assert repeated[0]["path"] != repeated[1]["path"]
+    assert repeated[0]["target_url"] == repeated[1]["target_url"]
+    assert all(f["shared"] and f["role_hint"] == "abstract" for f in repeated)
+    assert schedule["files"][0]["role_hint"] == "schedule"
+    assert not no_author["author"]
+    assert no_author["files"][0]["role_hint"] == "unclassified"
+    assert mixed["files"][0]["role_hint"] == "unclassified"
+    assert life["title"] == "New Methods for Life Insurance"
+
+
+def test_soa_arch_replay_scopes_entries_and_reads_each_version_fresh():
+    from ai_actuarial import report_materials as materials
+
+    rule = {ARCH_RULE: "enabled"}
+    markup = (
+        '<p>Long-Term Life Insurance Pricing<br><em>A. Li</em><a href="/life.pdf">Abstract</a></p>'
+    )
+    raw = _arch_page(markup)
+
+    def entries(raw, page=ARCH_PAGE):
+        return materials.compare_report_rules(raw, page, candidate_rules=rule).get("arch_entries")
+
+    [original] = entries(raw)["candidate"]
+    [changed] = entries(raw.replace(b"A. Li", b"B. Xu"))["candidate"]
+    [moved] = entries(_arch_page("<p>New issue introduction</p>" + markup))["candidate"]
+    assert original["block_path"] == changed["block_path"]
+    assert original["author"] != changed["author"]
+    assert original["page_sha256"] != changed["page_sha256"] != moved["page_sha256"]
+    assert original["block_path"] != moved["block_path"]
+    assert (original["title"], original["author"]) == (moved["title"], moved["author"])
+    assert [f["target_url"] for f in original["files"]] == [f["target_url"] for f in moved["files"]]
+    for page in (
+        ARCH_PAGE.replace("www.soa.org", "www.example.org"),
+        ARCH_PAGE.replace("/arch/", "/archived/"),
+        ARCH_PAGE.replace("arch-2025-iss-1/", ""),
+    ):
+        assert entries(_arch_page(markup, page), page) is None
+    assert entries(_arch_page(markup, PAGE)) is None
+    assert "arch_entries" not in materials.compare_report_rules(
+        raw, ARCH_PAGE, candidate_rules={ARCH_RULE: "off"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("markup", "title", "author", "roles"),
+    [
+        (
+            "<p>Beyond Exams: Research Opportunities for Small Actuarial Programs<br>"
+            'J. Cai, Z. Wu — <a href="/study.pdf?v=2">Abstract</a> | '
+            '<a href="/slides.pdf?v=1">Presentation</a></p>',
+            "Beyond Exams: Research Opportunities for Small Actuarial Programs",
+            "J. Cai, Z. Wu",
+            ["abstract", "slides"],
+        ),
+        (
+            '<p>Long-Term Life Insurance Pricing<br>Garrido, J. — <a href="/study.pdf">Paper</a></p>',
+            "Long-Term Life Insurance Pricing",
+            "Garrido, J.",
+            ["paper"],
+        ),
+        (
+            '<p class="bodyText">Factors Affecting the Use of Futures Hedging by Commodity Producing'
+            "<br>Firms: A Multifactor Risk Management Approach<br><em>C. Grant</em>"
+            '<br><a href="/study.pdf">View Abstract</a></p>',
+            "Factors Affecting the Use of Futures Hedging by Commodity Producing Firms: "
+            "A Multifactor Risk Management Approach",
+            "C. Grant",
+            ["abstract"],
+        ),
+        (
+            '<p class="bodyText">Loss Given Default in the Presence of Multivariate Regular Variation'
+            "<br>Part 1: Introduction<br><em>Q. Tang, Z. Yuan</em>"
+            '<br><a href="/study.pdf">View Abstract</a></p>',
+            "Loss Given Default in the Presence of Multivariate Regular Variation Part 1: Introduction",
+            "Q. Tang, Z. Yuan",
+            ["abstract"],
+        ),
+        (
+            "<p>A Graphical Risk Metric for Natural Hedging<br><em>L. Gabric</em>, <em>K. Zhou</em>"
+            ' (<a href="/study.pdf">Abstract</a>)</p>',
+            "A Graphical Risk Metric for Natural Hedging",
+            "L. Gabric, K. Zhou",
+            ["abstract"],
+        ),
+        (
+            "<p>Pooling Functional Disability and Mortality<br>A. <em>Villegas </em>"
+            '(<a href="/study.pdf">Abstract</a>)</p>',
+            "Pooling Functional Disability and Mortality",
+            "A. Villegas",
+            ["abstract"],
+        ),
+        (
+            "<ul><li>Is the Cost Method of the Canada Pension Plan Suitable?</li>"
+            '<li><em>Douglas Andrews</em></li><li><a href="/study.pdf">View Article</a></li></ul>',
+            "Is the Cost Method of the Canada Pension Plan Suitable?",
+            "Douglas Andrews",
+            ["paper"],
+        ),
+        (
+            "<ul><li>Relative Compression or Expansion of Morbidity</li>"
+            '<li><em>Bridget Browne</em></li><li><a href="/study.pdf">View Article</a></li></ul>',
+            "Relative Compression or Expansion of Morbidity",
+            "Bridget Browne",
+            ["paper"],
+        ),
+        (
+            "<p>Develop Students’ Key Actuarial Capabilities in College</p>"
+            '<p><em>Zhixin Wu</em></p><p><a href="/study.pdf">View Article</a></p>',
+            "Develop Students’ Key Actuarial Capabilities in College",
+            "Zhixin Wu",
+            ["paper"],
+        ),
+        (
+            "<ul><li>Bayesian Reserving Models Inspired by Chain Ladder Methods</li>"
+            '<li class="nested_list">David P.M. Scollnik (<a href="/study.pdf">Complete Paper</a>)'
+            "</li></ul>",
+            "Bayesian Reserving Models Inspired by Chain Ladder Methods",
+            "David P.M. Scollnik",
+            ["paper"],
+        ),
+        (
+            '<ul class="no_bullet">Natural Hedging of Life and Annuity Mortality Risks'
+            '<li class="nested_list"><em>S. Cox and Y. Lin</em> '
+            '(<a href="/issue-abstracts.pdf">Abstract</a>) or '
+            '(<a href="/study.pdf">Complete Article</a>)</li></ul>',
+            "Natural Hedging of Life and Annuity Mortality Risks",
+            "S. Cox and Y. Lin",
+            ["abstract", "paper"],
+        ),
+        (
+            "<p>Develop Students’ Key Actuarial Capabilities in College</p>"
+            "<p><em>Zhixin Wu</em> chaired this session</p>"
+            '<p><a href="/study.pdf">View Article</a></p>',
+            "",
+            "",
+            ["unclassified"],
+        ),
+        (
+            '<p>Long-Term Life Insurance Pricing<br> — <a href="/study.pdf">Paper</a></p>',
+            "Long-Term Life Insurance Pricing",
+            "",
+            ["unclassified"],
+        ),
+        (
+            '<p class="bodyText"><strong>Insurance Pricing Methods</strong><br>'
+            "<strong>Prudential Risk Capital</strong><br><em>R. Roth</em><br>"
+            '<a href="/study.pdf">Paper</a></p>',
+            "",
+            "",
+            ["unclassified"],
+        ),
+        (
+            "<p>Reviewing Earnings Scenarios<br><em>R. Roth</em><br><em>Y. Carter</em>"
+            '<a href="/study.pdf">Paper</a></p>',
+            "",
+            "",
+            ["unclassified"],
+        ),
+        (
+            "<ul><li>Is the Cost Method of the Canada Pension Plan Suitable?</li>"
+            "<li><em>Douglas Andrews</em></li><li>New presentation session</li>"
+            '<li><a href="/study.pdf">View Article</a></li></ul>',
+            "New presentation session",
+            "",
+            ["unclassified"],
+        ),
+    ],
+)
+def test_soa_arch_reads_observed_author_layouts(markup, title, author, roles):
+    from ai_actuarial import report_materials as materials
+
+    raw = _arch_page(markup)
+    report = materials.compare_report_rules(raw, ARCH_PAGE, candidate_rules={ARCH_RULE: "enabled"})
+    [entry] = report["arch_entries"]["candidate"]
+    assert (entry["title"], entry["author"]) == (title, author)
+    assert [f["role_hint"] for f in entry["files"]] == roles
+    assert entry["multi_file_candidate"] == (
+        len(roles) > 1 and not any(f["shared"] for f in entry["files"])
+    )
+    links = materials.parse_report_links(raw, ARCH_PAGE)[3]
+    assert [(f["path"], f["target_url"]) for f in entry["files"]] == [
+        (a["path"], a["target_url"]) for a in links
+    ]
+
+
+def test_soa_arch_keeps_repeated_authors_within_their_titled_legacy_list_item():
+    from ai_actuarial import report_materials as materials
+
+    raw = _arch_page("""
+        <ul class="no_bullet">
+          <li>Reserving for Longevity Risk in Impaired Lives</li>
+          <li class="nested_list"><em>S. Ranasinghe</em>
+            (<a href="/issue-abstracts.pdf">Abstract</a>)</li>
+          <li class="nested_list"><em>S. Ranasinghe</em>
+            (<a href="/study.pdf">Complete Article</a>)</li>
+          <li class="nested_list"><em>J. Li</em>
+            (<a href="/different-author.pdf">Complete Article</a>)</li>
+          <li class="nested_list"><em>S. Ranasinghe</em>
+            (<a href="/no-title.pdf">Complete Article</a>)</li>
+          <li>Pandemic Influenza Claims Risk in the United States</li>
+          <li class="nested_list"><em>S. Ranasinghe</em>
+            (<a href="/issue-abstracts.pdf">Abstract</a>)</li>
+          <li class="nested_list"><em>S. Ranasinghe</em>
+            (<a href="/new-title.pdf">Complete Article</a>)</li>
+        </ul>
+        """)
+    report = materials.compare_report_rules(raw, ARCH_PAGE, candidate_rules={ARCH_RULE: "enabled"})
+    first, different, untitled, last = report["arch_entries"]["candidate"]
+    assert first["title"] == "Reserving for Longevity Risk in Impaired Lives"
+    assert last["title"] == "Pandemic Influenza Claims Risk in the United States"
+    assert first["block_path"] != last["block_path"]
+    for entry in (first, last):
+        abstract, paper = entry["files"]
+        assert abstract["path"] != paper["path"]
+        assert abstract["position"] < paper["position"]
+        assert abstract["shared"] and abstract["role_hint"] == "abstract"
+        assert paper["role_hint"] == "paper"
+        assert not entry["multi_file_candidate"]
+    for entry in (different, untitled):
+        assert not entry["title"]
+        assert entry["files"][0]["role_hint"] == "unclassified"
+
+
+def test_soa_arch_preview_reads_local_entries_without_changing_relations(tmp_path):
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "arch-preview")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    raw = _arch_page(
+        '<p>Long-Term Life Insurance Pricing<br><em>A. Li</em><a href="/life.pdf">Abstract</a></p>'
+    )
+    page = _ingest(db, tmp_path, ARCH_PAGE, raw, content_type="text/html")
+    source = _source(ARCH_PAGE, page)
+    baseline = materials.observe_report_page(tmp_path, source, {}, **opts)
+    rules = {ARCH_RULE: "enabled"}
+    preview = materials.observe_report_page(tmp_path, source, {}, report_rules=rules, **opts)
+    entries = preview.pop("arch_entries")
+    assert preview == baseline
+    archive = materials.backfill_materials(tmp_path, **opts)
+    assert archive.pop("arch_entries") == entries
+    assert (
+        materials.backfill_materials(tmp_path, report_rules={ARCH_RULE: "off"}, **opts) == archive
+    )
+    observed = materials.backfill_materials(
+        tmp_path, report_rules={ARCH_RULE: "observe"}, apply=True, **opts
+    )
+    assert observed.pop("arch_entries") == entries
+    assert observed == archive
+    observed = materials.observe_report_page(
+        tmp_path, source, {}, report_rules={ARCH_RULE: "observe"}, live=True, **opts
+    )
+    assert observed.pop("arch_entries") == entries
+    assert observed == baseline
+    assert not materials.material_projection_page(0, **opts)
+    result = materials.backfill_materials(tmp_path, report_rules=rules, apply=True, **opts)
+    assert result["mode"] == "apply"
+    assert "arch_entries" not in result
+    projection = materials.material_projection_page(0, **opts)
+    assert projection and not any(event["members"] for event in projection)
+    materials.backfill_materials(tmp_path, report_rules={ARCH_RULE: "off"}, apply=True, **opts)
+    assert materials.material_projection_page(0, **opts) == projection

@@ -7,6 +7,7 @@ import io
 import json
 import re
 import unicodedata
+from collections import Counter
 from contextlib import closing
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -55,7 +56,13 @@ _ERROR_PAGE = re.compile(
 SOA_DOWNLOAD_CARD_RULE = "soa-download-cards@1"
 SOA_ORDINARY_COVER_RULE = "soa-ordinary-cover-month@1"
 SOA_LINKED_TITLE_RULE = "soa-linked-title-evidence@1"
+SOA_ARCH_ENTRY_RULE = "soa-arch-entries@1"
 _SOA_HOSTS = {"www.soa.org", "soa.org"}
+_SOA_ARCH_ISSUE = re.compile(
+    r"/research/arch/(?:arch-\d{4}-iss-?\d+|pub-arch-table-of-contents-\d{4}-\d+)/?"
+)
+_ARCH_FILE_TYPE = re.compile(r"\.(pdf|docx?|pptx?|xlsx?|rtf|txt|zip)$", re.I)
+_ARCH_LINK_PROSE = re.compile(r"\b(?!or\b|and\b)\w+", re.I)
 _SOA_REPORT_FILE = re.compile(
     r"/globalassets/assets/files/resources/research-report/.+\.(pdf|xlsx|xlsm|xltx|mp4)", re.I
 )
@@ -317,7 +324,12 @@ def _report_rule_modes(report_rules):
     if not isinstance(report_rules, dict):
         raise ValueError("Report rules must map a rule name and version to a mode")
     for rule, mode in report_rules.items():
-        if rule not in (SOA_DOWNLOAD_CARD_RULE, SOA_ORDINARY_COVER_RULE, SOA_LINKED_TITLE_RULE):
+        if rule not in (
+            SOA_DOWNLOAD_CARD_RULE,
+            SOA_ORDINARY_COVER_RULE,
+            SOA_LINKED_TITLE_RULE,
+            SOA_ARCH_ENTRY_RULE,
+        ):
             raise ValueError(f"Unknown report rule: {rule}")
         if mode not in ("enabled", "off", "observe"):
             raise ValueError(f"Unknown report rule mode for {rule}: {mode}")
@@ -542,6 +554,234 @@ def parse_report_links(
     return title, language, valid_page, links
 
 
+def _soa_arch_nested_item(block):
+    return (
+        block is not None
+        and block.tag == "li"
+        and "nested_list" in (block.get("class") or "").split()
+    )
+
+
+def _soa_arch_entry_text(block):
+    if (
+        block.tag == "p"
+        and len(block) >= 2
+        and block[0].tag == "br"
+        and block[1].tag == "a"
+        and len(block.xpath(".//br")) == 1
+    ):
+        byline = _text(block[0].tail)
+        trailing = block.xpath(
+            "./*[position()>1]//text()[not(ancestor::a)]|./a/following-sibling::text()"
+        )
+        if byline.endswith("—") and not _ARCH_LINK_PROSE.search(" ".join(trailing)):
+            return _text(block.text), byline.removesuffix("—").rstrip()
+
+    title_parts, author, trailing = [], "", []
+    title_breaks = []
+    after_author_line = False
+    for node in block.xpath(
+        ".//text()[not(ancestor::a or ancestor::em or ancestor::i)]"
+        "|.//br[not(ancestor::a or ancestor::em or ancestor::i)]"
+        "|.//em[not(ancestor::a or ancestor::em or ancestor::i)]"
+        "|.//i[not(ancestor::a or ancestor::em or ancestor::i)]"
+        "|.//a"
+    ):
+        if isinstance(node, str):
+            (trailing if author else title_parts).append(node)
+        elif node.tag == "br":
+            if author:
+                after_author_line = True
+            else:
+                title_breaks.append(len(title_parts))
+        elif node.tag == "a":
+            after_author_line = True
+        else:
+            name = _text(" ".join(node.xpath(".//text()[not(ancestor::a)]")))
+            name = re.sub(r"(?:\s*\(\s*(?:(?:or|and)\s*)?\))+\s*$", "", name, flags=re.I)
+            if not name:
+                continue
+            if author:
+                separator = "".join(trailing)
+                if after_author_line or not re.fullmatch(r"\s*[,;&]\s*", separator):
+                    return "", ""
+                author = _text(author + separator.rstrip() + " " + name)
+                trailing.clear()
+            else:
+                current_line = title_breaks[-1] if title_breaks else 0
+                initials = _text(" ".join(title_parts[current_line:]))
+                if title_breaks and re.fullmatch(r"(?:[A-Z]\.\s*)+", initials):
+                    del title_parts[current_line:]
+                    name = f"{initials} {name}"
+                author = name
+    split_title = any(
+        _text(" ".join(title_parts[:offset])) and _text(" ".join(title_parts[offset:]))
+        for offset in title_breaks
+    )
+    legacy_title_wrap = (
+        block.tag == "p"
+        and "bodyText" in (block.get("class") or "").split()
+        and len(block) >= 3
+        and block[0].tag == block[1].tag == "br"
+        and block[2].tag in {"em", "i"}
+        and len(title_breaks) == 2
+    )
+    if (split_title and not legacy_title_wrap) or _ARCH_LINK_PROSE.search(" ".join(trailing)):
+        return "", ""
+    title = _text(" ".join(title_parts)).strip(" ,.:;-()[]|/")
+    previous = block.getprevious()
+    if (
+        not title
+        and not author
+        and block.tag in {"li", "p"}
+        and len(block)
+        and all(child.tag == "a" for child in block)
+        and previous is not None
+        and previous.tag == block.tag
+        and len(previous) == 1
+        and previous[0].tag in {"em", "i"}
+        and not previous.xpath(".//a|.//br")
+        and not _text(previous.text)
+        and not _text(previous[0].tail)
+        and (heading := previous.getprevious()) is not None
+        and heading.tag == block.tag
+        and not len(heading)
+    ):
+        return _text(heading.text), _text(previous[0].text_content())
+    if _soa_arch_nested_item(block):
+        parent = block.getparent()
+        if not author and previous is not None and previous.tag == "li" and not len(previous):
+            byline = _text(block.text)
+            if (
+                len(block) == 1
+                and block[0].tag == "a"
+                and byline.endswith("(")
+                and _text(block[0].tail) == ")"
+                and _soa_arch_role_hint(_text(block[0].text_content()), "") == "paper"
+            ):
+                return _text(previous.text), byline.removesuffix("(").rstrip()
+        if (
+            author
+            and not title
+            and parent.tag == "ul"
+            and "no_bullet" in (parent.get("class") or "").split()
+            and len(parent) == 1
+            and not _text(block.tail)
+        ):
+            return _text(parent.text), author
+    if (
+        not title
+        and block.tag == "li"
+        and previous is not None
+        and previous.tag == "li"
+        and not previous.xpath(".//a|.//em|.//i|.//br")
+    ):
+        title = _text(previous.text_content())
+    return title, author
+
+
+def _soa_arch_role_hint(label, file_type):
+    if re.search(r"\b(?:schedule|agenda|program(?:me)?)\b", label, re.I):
+        return "schedule"
+    if re.search(r"\babstracts?\b", label, re.I):
+        return "abstract"
+    if file_type in {"ppt", "pptx"} or re.search(
+        r"\b(?:presentations?|slides?|powerpoint)\b", label, re.I
+    ):
+        return "slides"
+    if re.fullmatch(
+        r"(?:(?:download|view|read) )?(?:the )?(?:(?:complete|full) (?:article|paper|text)"
+        r"|(?:article|paper))(?:\s*\(?pdf\)?)?",
+        label,
+        re.I,
+    ):
+        return "paper"
+    return "unclassified"
+
+
+def _soa_arch_entries(raw, page_url, anchors, normalize_url):
+    page = urlsplit(_soa_https_url(page_url))
+    if page.hostname not in _SOA_HOSTS or not _SOA_ARCH_ISSUE.fullmatch(page.path):
+        return []
+    doc = _report_document(raw)
+    tree = doc.getroottree()
+    page_sha = hashlib.sha256(raw).hexdigest()
+    by_block = {}
+    file_counts = Counter()
+    for anchor in anchors:
+        target = anchor["target_url"]
+        path = urlsplit(target).path
+        suffix = _ARCH_FILE_TYPE.search(path)
+        if not (suffix or anchor["declared_document"] or anchor.get("opaque_download")):
+            continue
+        file_type = suffix[1].lower() if suffix else "pdf" if anchor.get("pdf_declared") else ""
+        node = tree.xpath(anchor["path"])[0]
+        block = next(node.iterancestors("p", "tr", "li"), node.getparent())
+        label = _text(node.text_content()) or anchor["anchor"]
+        identity = normalize_url(target) if normalize_url else target
+        file_counts[identity] += 1
+        by_block.setdefault(block, []).append(
+            (
+                identity,
+                {
+                    "position": anchor["position"],
+                    "path": anchor["path"],
+                    "href": anchor["href"],
+                    "target_url": target,
+                    "label": label,
+                    "file_type": file_type,
+                    "role_hint": _soa_arch_role_hint(label, file_type),
+                },
+            )
+        )
+
+    entries = []
+    list_entries = {}
+    for block, occurrences in by_block.items():
+        title, author = _soa_arch_entry_text(block)
+        entry = None
+        if _soa_arch_nested_item(block) and not title and author:
+            previous = list_entries.get(block.getprevious())
+            if previous and previous["title"] and previous["author"] == author:
+                entry = previous
+        if entry is None:
+            entry = {
+                "page_url": page_url,
+                "page_sha256": page_sha,
+                "block_path": tree.getpath(block),
+                "title": title,
+                "author": author,
+                "files": [],
+            }
+            entries.append(entry)
+        if (
+            _soa_arch_nested_item(block)
+            and "no_bullet" in (block.getparent().get("class") or "").split()
+        ):
+            list_entries[block] = entry
+        has_entry = bool(entry["author"] and 10 <= len(entry["title"]) <= 320)
+        for identity, file in occurrences:
+            file["shared"] = file_counts[identity] > 1 or (
+                file["role_hint"] == "abstract"
+                and bool(re.search(r"abstracts\b", urlsplit(identity).path, re.I))
+            )
+            if file["role_hint"] == "paper" and not (has_entry and not file["shared"]):
+                file["role_hint"] = "unclassified"
+            entry["files"].append(file)
+
+    for entry in entries:
+        files = entry["files"]
+        roles = {file["role_hint"] for file in files}
+        entry["multi_file_candidate"] = (
+            bool(entry["author"])
+            and 10 <= len(entry["title"]) <= 320
+            and len(files) == len(roles) > 1
+            and roles <= {"paper", "abstract", "slides"}
+            and not any(file["shared"] for file in files)
+        )
+    return entries
+
+
 def compare_report_rules(
     raw, page_url, *, baseline_rules=None, candidate_rules, normalize_url=None
 ):
@@ -563,6 +803,10 @@ def compare_report_rules(
         title, language, valid, links = parse_report_links(
             raw, page_url, normalize_url=normalize_url, report_rules=rules, rule_errors=errors
         )
+        if valid and rules.get(SOA_ARCH_ENTRY_RULE) == "enabled":
+            entries = _soa_arch_entries(raw, page_url, links, normalize_url)
+            if entries:
+                report.setdefault("arch_entries", {})[side] = entries
         roles = {}
         primary_urls = set()
         for link in links:
@@ -1654,6 +1898,15 @@ def observe_report_page(
                 report_rules=rules,
                 rule_errors=rule_errors,
             )
+            arch_preview = {}
+            if (
+                valid_page
+                and not (live or apply)
+                and rules.get(SOA_ARCH_ENTRY_RULE) in {"enabled", "observe"}
+            ):
+                entries = _soa_arch_entries(raw, page["url"], anchors, normalize_url)
+                if entries:
+                    arch_preview["arch_entries"] = entries
             cover_page = (
                 rules.get(SOA_ORDINARY_COVER_RULE) == "enabled"
                 and language == "en"
@@ -1737,6 +1990,7 @@ def observe_report_page(
                     "links": [],
                     "page_status": check,
                     "pdf_suggestions": find_suggestions(),
+                    **arch_preview,
                     **({"rule_errors": rule_errors} if rule_errors else {}),
                 }
             writing = live or apply
@@ -1923,6 +2177,7 @@ def observe_report_page(
                     "changed": False,
                     "links": evidence,
                     "page_status": check,
+                    **arch_preview,
                     **(
                         {"linked_pdf_suggestions": linked_suggestions} if linked_suggestions else {}
                     ),
@@ -2172,6 +2427,7 @@ def backfill_materials(
         apply = False
     if not apply:
         rules.setdefault(SOA_LINKED_TITLE_RULE, "enabled")
+        rules.setdefault(SOA_ARCH_ENTRY_RULE, "enabled")
     if after < 0 or not 1 <= limit <= 1000:
         raise ValueError("after-version must be nonnegative and limit must be 1–1000")
     proof = _historical_fetches(evidence)
@@ -2227,6 +2483,8 @@ def backfill_materials(
         )
         if result.get("linked_pdf_suggestions"):
             output.setdefault("linked_pdf_suggestions", []).extend(result["linked_pdf_suggestions"])
+        if result.get("arch_entries"):
+            output.setdefault("arch_entries", []).extend(result["arch_entries"])
         if result.get("rule_errors"):
             output.setdefault("rule_errors", []).extend(result["rule_errors"])
         output["pages_changed"] += int(result["changed"])
