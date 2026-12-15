@@ -553,6 +553,10 @@ class RequestBudgetExceeded(RuntimeErrorSafe):
     pass
 
 
+class _RobotsUnavailable(RuntimeErrorSafe):
+    """The publisher's robots policy could not be read."""
+
+
 class _ExternalReference(RuntimeErrorSafe):
     """An AAA article points to a third party. The request was not sent."""
 
@@ -573,6 +577,7 @@ class _BudgetCrawler(Crawler):
         self.catalog_request_kind = "directory"
         self.request_counts: dict[str, int] = {}
         self._robots: dict[str, RobotFileParser] = {}
+        self._robots_error: str | None = None
         self._reading_robots = False
         self._next_redirect: str | None = None
 
@@ -582,6 +587,7 @@ class _BudgetCrawler(Crawler):
         self.request_ceiling = None
         self.request_counts.clear()
         self._robots.clear()
+        self._robots_error = None
 
     def _preferred_addresses(self, resolution: Any):
         addresses = super()._preferred_addresses(resolution)
@@ -609,6 +615,8 @@ class _BudgetCrawler(Crawler):
             raise RuntimeErrorSafe("HTTP destination is outside the approved site skill")
         if self._reading_robots:
             return
+        if self._robots_error:
+            raise _RobotsUnavailable(self._robots_error)
         target = urlsplit(url)
         origin = urlunsplit((target.scheme, target.netloc, "", "", ""))
         if origin not in self._robots:
@@ -616,16 +624,29 @@ class _BudgetCrawler(Crawler):
             policy = RobotFileParser(robots_url)
             self._reading_robots = True
             redirect = self._next_redirect
-            self._next_redirect = None
             try:
-                raw, _, _ = super()._request(
-                    robots_url, timeout=timeout, delay_seconds=delay_seconds
-                )
-                policy.parse(raw.decode("utf-8", errors="replace").splitlines())
-            except RuntimeError as exc:
-                if not str(exc).startswith(("HTTP Error 404 ", "HTTP Error 410 ")):
-                    raise
-                policy.parse(["User-agent: *", "Allow: /"])
+                for attempt in range(2):
+                    self._next_redirect = None
+                    requests_before = self.site_attempts
+                    try:
+                        raw, _, _ = super()._request(
+                            robots_url, timeout=timeout, delay_seconds=delay_seconds
+                        )
+                    except Exception as exc:
+                        if isinstance(exc, RuntimeError) and str(exc).startswith(
+                            ("HTTP Error 404 ", "HTTP Error 410 ")
+                        ):
+                            policy.parse(["User-agent: *", "Allow: /"])
+                            break
+                        if site.site_id != "iba-brazil" or isinstance(exc, RequestBudgetExceeded):
+                            raise
+                        ceiling = self.request_ceiling or self.site_budget
+                        if attempt == 0 and requests_before < self.site_attempts < ceiling:
+                            continue
+                        self._robots_error = f"{robots_url}: {type(exc).__name__}: {exc}"
+                        raise _RobotsUnavailable(self._robots_error) from exc
+                    policy.parse(raw.decode("utf-8", errors="replace").splitlines())
+                    break
             finally:
                 self._reading_robots = False
                 self._next_redirect = redirect
@@ -3199,7 +3220,14 @@ def _capture(
             except Exception as exc:
                 errors.append(f"Australia Algolia bootstrap: {type(exc).__name__}: {exc}")
 
-    while cursor < len(queue):
+    robots_error = (
+        getattr(crawler, "_robots_error", None)
+        if site.site_id == "iba-brazil" and preserve_budget
+        else None
+    )
+    if robots_error:
+        errors.append(robots_error)
+    while cursor < len(queue) and not robots_error:
         if intake_day:
             crawler.request_ceiling = None
             remaining = crawler.site_budget - crawler.site_attempts
@@ -3265,11 +3293,16 @@ def _capture(
         if work_key in visited:
             cursor += 1
             continue
+        request_url = url
+        if site.site_id == "iai" and url.startswith("https://www.actuariesindia.org/"):
+            # The apex serves HTTPS while the published URL remains the queue identity.
+            request_url = url.replace("https://www.", "https://", 1)
         queued_before = set(queued_urls)
         is_article = False
         article_title = ""
         capture_order = None
         completed_lane = scheduled_lane
+        robots_unavailable = False
         try:
             metadata = item.get("discovery_metadata") or {}
             if crawler.site_attempts >= crawler.site_budget and not metadata.get(
@@ -3291,7 +3324,7 @@ def _capture(
                     crawler.catalog_request_kind = "article"
                 try:
                     body, headers, final_url = crawler._request(
-                        url, timeout=40, delay_seconds=site.delay
+                        request_url, timeout=40, delay_seconds=site.delay
                     )
                 except _ExternalReference as exc:
                     if not intake_day or site.site_id != "aaa" or not item.get("depth"):
@@ -3330,7 +3363,7 @@ def _capture(
                     if preserve_budget:
                         crawler.catalog_request_kind = "attachment"
                     staging, headers, final_url, digest, size = crawler._download_file(
-                        url, data_root / "downloads", delay_seconds=site.delay
+                        request_url, data_root / "downloads", delay_seconds=site.delay
                     )
                     raw = staging.read_bytes()
                     staging.unlink(missing_ok=True)
@@ -3654,7 +3687,8 @@ def _capture(
                 )
                 parser = _SoaAiReportsParser() if report_directory else _LinkParser()
                 parser.feed(body.decode("utf-8", errors="replace"))
-                link_base = report_link_base(final_url, parser.base_href)
+                discovery_url = url if final_url == request_url else final_url
+                link_base = report_link_base(discovery_url, parser.base_href)
                 portal = SOURCE_PORTALS_BY_URL.get(url)
                 if item.get("kind") == "page" and portal is not None:
                     captured_at = dt.datetime.now(TIME_ZONE)
@@ -3748,7 +3782,7 @@ def _capture(
                 ):
                     page_title, page_language, valid_page, pdf_links = parse_report_links(
                         body,
-                        _canonical_url(final_url),
+                        _canonical_url(discovery_url),
                         normalize_url=_canonical_url,
                         pdf_downloads_only=not intake_day and not hinted,
                     )
@@ -4124,6 +4158,10 @@ def _capture(
             site_state["visited"] = sorted(visited)
             if _ACTIVE_STATE_PATH is not None:
                 _atomic_json(_state_path_for_data(state), state)
+        except _RobotsUnavailable as exc:
+            robots_unavailable = True
+            errors.append(str(exc))
+            break
         except RequestBudgetExceeded as exc:
             if intake_day and crawler.site_attempts > requests_before:
                 item["budget_request_floor"] = max(
@@ -4178,7 +4216,7 @@ def _capture(
             if intake_day:
                 requests = crawler.site_attempts - requests_before
                 progress[scheduled_lane]["requests"] += requests
-                if requests or item.get("catalog_result"):
+                if (requests and not robots_unavailable) or item.get("catalog_result"):
                     progress[scheduled_lane]["attempted"] += 1
                     progress[scheduled_lane]["retries"] += int(is_retry)
 
