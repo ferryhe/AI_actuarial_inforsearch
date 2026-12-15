@@ -1808,6 +1808,12 @@ def test_exact_url_processes_only_approved_document_redirects(
             "https://www.institutdesactuaires.com/global/gene/link.php?doc_id=20148&fg=1",
             "https://www.institutdesactuaires.com/article/conferences-1105",
         ),
+        (
+            "ifoa-uk",
+            "https://actuaries.org.uk/system/files/field/document/"
+            "IFO_3821_THE_GUIDE_2019_PRINT%20spreads%20web.pdf",
+            "https://actuaries.org.uk/qualify/become-an-actuary/actuarial-apprenticeships/",
+        ),
     ],
 )
 def test_exact_url_capture_does_not_repair_normal_site_frontier(
@@ -1905,6 +1911,8 @@ def test_exact_url_capture_does_not_repair_normal_site_frontier(
         "data_root": str(tmp_path / "data"),
     }
     canonical_exact_url = runtime._canonical_url(exact_url)
+    if site_id == "ifoa-uk":
+        assert canonical_exact_url == exact_url.replace("https://", "https://www.", 1)
 
     for attempt in range(2):
         result = runtime._run_site(
@@ -5459,6 +5467,34 @@ def test_existing_public_document_jumps_over_navigation_and_restarts_without_dup
     assert len(set(first_crawler.calls + second_crawler.calls)) == 60
     assert site_state["cursor"] == len(prefix) + 60
     assert site_state["queue"][: len(prefix)] == prefix_before
+
+
+def test_ifoa_discovers_one_legacy_attachment_for_both_host_forms(tmp_path, monkeypatch):
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime-state.json")
+    site = runtime.SITES["ifoa-uk"]
+    parent = "https://actuaries.org.uk/qualify/become-an-actuary/actuarial-apprenticeships/"
+    apex = "https://actuaries.org.uk/system/files/field/document/careers-guide.pdf"
+    www = apex.replace("https://", "https://www.", 1)
+    body = (
+        f'<html><body><h1>Actuarial apprenticeships</h1><a href="{www}">Careers guide</a>'
+        f'<a href="{apex}">Careers guide</a></body></html>'
+    ).encode()
+    crawler = _PriorityQueueCrawler({parent: body})
+    state = {"articles": {}}
+    capture = runtime._capture(
+        site,
+        state,
+        crawler,
+        tmp_path / "data",
+        {},
+        initial_frontier=[{"url": parent, "kind": "page", "depth": 0, "title": ""}],
+        request_limit=2,
+    )
+    assert crawler.calls == [parent, www]
+    assert not capture["errors"]
+    assert [record["url"] for record in capture["downloads"]] == [www]
+    assert capture["downloads"][0]["source_page_url"] == parent
 
 
 def test_document_discovered_from_page_is_next_and_restart_skips_visited_work(

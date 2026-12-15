@@ -1297,12 +1297,20 @@ def test_cas_grant_scope_retires_only_legacy_link_after_observed_publications():
     assert frontier == {"queue": [{"url": old}, {"url": "keep"}], "cursor": 1, "retry_queue": []}
 
 
-def test_ifoa_legacy_queue_preserves_history_and_prioritizes_two_verified_addresses():
+def test_ifoa_legacy_queue_preserves_history_and_prioritizes_replacements():
     from copy import deepcopy
 
-    old_blog, old_pdf = runtime._IFOA_LINK_REPLACEMENTS
+    old_blog = "https://blog.actuaries.org.uk/blog/how-secure-actuarial-internship"
+    archive = "https://actuaries.org.uk/system/files/field/document/"
+    old_pdf = archive + "IFOA%20Employers%20Directory%20VIDEO%20Interactive.pdf"
+    old_guide = archive + "IFO_3821_THE_GUIDE_2019_PRINT%20spreads%20web.pdf"
+    old_charter = archive + "ethical-charter"
+    captured = archive + "captured.pdf"
+    new_pdf, new_guide, new_charter = (
+        url.replace("https://", "https://www.", 1) for url in (old_pdf, old_guide, old_charter)
+    )
     retired = runtime._IFOA_RETIRED_DISCUSSION
-    old_urls = old_blog, old_pdf, retired
+    old_urls = old_blog, old_pdf, old_guide, old_charter, retired
     unrelated = "https://actuaries.org.uk/insight/other/"
     pdf_candidate = {
         "generation": "catalog-run",
@@ -1322,7 +1330,7 @@ def test_ifoa_legacy_queue_preserves_history_and_prioritizes_two_verified_addres
                     "last_error": "HTTP Error 404",
                     "sources": [
                         {
-                            "kind": "file" if url == old_pdf else "page",
+                            "kind": "file" if url in (old_pdf, old_guide, old_charter) else "page",
                             "title": "Original",
                             "parent_url": unrelated,
                         },
@@ -1330,18 +1338,24 @@ def test_ifoa_legacy_queue_preserves_history_and_prioritizes_two_verified_addres
                 }
                 for url in (*old_urls, unrelated)
             },
-            runtime.IFOA_EMPLOYER_DIRECTORY: pdf_candidate,
+            new_pdf: pdf_candidate,
+            captured: {"state": "captured", "article_key": "previously-captured"},
         }
     }
     frontier = {
         "queue": [{"url": u} for u in (*old_urls, *old_urls, unrelated)],
-        "cursor": 3,
+        "cursor": len(old_urls),
         "retry_queue": [{"url": u} for u in old_urls],
     }
     expected_pdf = deepcopy(pdf_candidate)
     replacements = runtime._retire_ifoa_legacy_links(inventory, frontier)
-    assert replacements == {runtime.IFOA_INTERNSHIP, runtime.IFOA_EMPLOYER_DIRECTORY}
+    assert replacements == {runtime.IFOA_INTERNSHIP, new_pdf, new_guide, new_charter}
     assert pdf_candidate == expected_pdf
+    assert inventory["candidates"][captured] == {
+        "state": "captured",
+        "article_key": "previously-captured",
+    }
+    assert runtime._canonical_url(captured) not in inventory["candidates"]
     before = deepcopy((inventory, frontier))
     assert runtime._retire_ifoa_legacy_links(inventory, frontier) == replacements
     assert (inventory, frontier) == before
@@ -1354,14 +1368,23 @@ def test_ifoa_legacy_queue_preserves_history_and_prioritizes_two_verified_addres
         inventory, frontier, {}, "2026-12-15", replacement_urls=replacements
     )
     assert [row["url"] for row in ready] == [
-        runtime.IFOA_EMPLOYER_DIRECTORY,
+        new_pdf,
         runtime.IFOA_INTERNSHIP,
+        new_guide,
+        new_charter,
         unrelated,
     ]
-    assert [row["kind"] for row in ready] == ["document", "page", "page"]
-    for old, new in runtime._IFOA_LINK_REPLACEMENTS.items():
+    assert [row["kind"] for row in ready] == ["document", "page", "document", "document", "page"]
+    for old, new in (
+        (old_blog, runtime.IFOA_INTERNSHIP),
+        (old_pdf, new_pdf),
+        (old_guide, new_guide),
+        (old_charter, new_charter),
+    ):
         assert runtime._canonical_url(old) == runtime._canonical_url(new) == new
         assert runtime._queue_identity({"url": old}) == runtime._queue_identity({"url": new})
+        assert inventory["candidates"][old]["replaced_by"] == new
+    assert runtime._canonical_url(old_guide.replace("https://", "http://", 1)) == new_guide
     site = runtime.SITES["ifoa-uk"]
     assert not runtime._site_candidate_allowed(site, retired)
     assert (

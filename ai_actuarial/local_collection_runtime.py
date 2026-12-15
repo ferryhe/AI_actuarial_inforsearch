@@ -145,13 +145,9 @@ AUSTRALIA_RESEARCH_TYPES = (
     "Professional Practice Document > Practice Guidelines",
 )
 IFOA_INTERNSHIP = "https://blog.actuaries.org.uk/2019/how-to-secure-an-actuarial-internship/"
-IFOA_EMPLOYER_DIRECTORY = (
-    "https://www.actuaries.org.uk/system/files/field/document/"
-    "IFOA%20Employers%20Directory%20VIDEO%20Interactive.pdf"
-)
+_IFOA_LEGACY_DOCUMENT_PREFIX = "actuaries.org.uk/system/files/field/document/"
 _IFOA_LINK_REPLACEMENTS = {
     "https://blog.actuaries.org.uk/blog/how-secure-actuarial-internship": IFOA_INTERNSHIP,
-    IFOA_EMPLOYER_DIRECTORY.replace("www.", "", 1): IFOA_EMPLOYER_DIRECTORY,
 }
 _IFOA_RETIRED_DISCUSSION = (
     "https://communities.actuaries.org.uk/ifoa-activities/f/announcements/1092/"
@@ -1184,6 +1180,14 @@ def _exclusive_lock(path: Path) -> Iterator[None]:
         handle.close()
 
 
+def _ifoa_replacement_url(url: str) -> str:
+    scheme, _, address = url.partition("://")
+    bare_address = address.removeprefix("www.")
+    if scheme in {"http", "https"} and bare_address.startswith(_IFOA_LEGACY_DOCUMENT_PREFIX):
+        return f"https://www.{bare_address}"
+    return _IFOA_LINK_REPLACEMENTS.get(url, url)
+
+
 def _canonical_url(value: str) -> str:
     parsed = urlsplit(value.strip())
     if (
@@ -1206,7 +1210,7 @@ def _canonical_url(value: str) -> str:
     canonical = urlunsplit(
         (parsed.scheme.lower(), netloc, re.sub(r"/{2,}", "/", parsed.path or "/"), query, "")
     )
-    return _IFOA_LINK_REPLACEMENTS.get(canonical, canonical)
+    return _ifoa_replacement_url(canonical)
 
 
 def _allowed_host(url: str, site: Site) -> bool:
@@ -1570,8 +1574,7 @@ def _queue_identity(item: dict[str, Any]) -> str:
         return f"{item.get('url')}|children|{item.get('parent_id')}"
     if item.get("kind") == "caa_shared":
         return f"{item.get('url')}|shared|{item.get('parent_id')}|{item.get('page')}"
-    url = str(item.get("url") or "")
-    return _IFOA_LINK_REPLACEMENTS.get(url, url)
+    return _ifoa_replacement_url(str(item.get("url") or ""))
 
 
 _DOCUMENT_PRIORITY_SITES = {
@@ -6317,22 +6320,24 @@ def _queue_source_portal_annotation_changes(
         scan["cursor"] = [baseline, 0]
         if _ACTIVE_STATE_PATH is not None:
             _atomic_json(_state_path_for_data(state), state)
-    limit = min(16, 32 - len(pending))
-    if not limit:
-        return
     cursor = scan["cursor"]
+    # The projection queue also receives collected versions and can exceed one sync batch.
     batch = content_hub_source_portal_annotation_versions(
         after_at=cursor[0],
         after_id=cursor[1],
-        limit=limit,
+        limit=16,
         database_url=hub,
     )
+    date_cursors = state.get("source_portal_projection_date_cursors", {})
     for annotated_at, version_id in batch:
         if content_hub_source_portal_dates_for_versions([version_id], database_url=hub):
-            if version_id not in pending:
+            queued = version_id in pending
+            if not queued:
                 pending.append(version_id)
-                if _ACTIVE_STATE_PATH is not None:
-                    _atomic_json(_state_path_for_data(state), state)
+            # A new annotation can change dates already processed for this version.
+            rewind = date_cursors.pop(str(version_id), None)
+            if (not queued or rewind is not None) and _ACTIVE_STATE_PATH is not None:
+                _atomic_json(_state_path_for_data(state), state)
         scan["cursor"] = [annotated_at, version_id]
         if _ACTIVE_STATE_PATH is not None:
             _atomic_json(_state_path_for_data(state), state)
@@ -9081,30 +9086,32 @@ def _retire_cas_grants_link(inventory, capture_state, current_sources):
 def _retire_ifoa_legacy_links(inventory, capture_state) -> set[str]:
     """Keep the failed URLs in the inventory and move pending work to live locations."""
     candidates = inventory.get("candidates", {})
-    for old_url, new_url in _IFOA_LINK_REPLACEMENTS.items():
-        candidate = candidates.get(old_url)
-        if not candidate or candidate["state"] != "queued":
+    obsolete = {_IFOA_RETIRED_DISCUSSION}
+    replacements = set()
+    for old_url, candidate in list(candidates.items()):
+        new_url = _ifoa_replacement_url(old_url)
+        if new_url == old_url:
             continue
-        candidate.update(state="not_collectable", replaced_by=new_url)
-        candidates.setdefault(
-            new_url,
-            {
-                "lane": candidate["lane"],
-                "state": "queued",
-                "generation": "legacy",
-                "sources": candidate["sources"].copy(),
-            },
-        )
+        if candidate["state"] == "queued":
+            candidate.update(state="not_collectable", replaced_by=new_url)
+            candidates.setdefault(
+                new_url,
+                {
+                    "lane": candidate["lane"],
+                    "state": "queued",
+                    "generation": "legacy",
+                    "sources": candidate["sources"].copy(),
+                },
+            )
+        if candidate["state"] == "not_collectable":
+            obsolete.add(old_url)
+            if candidates.get(new_url, {}).get("state") == "queued":
+                replacements.add(new_url)
     if (retired := candidates.get(_IFOA_RETIRED_DISCUSSION)) and retired["state"] == "queued":
         retired.update(
             state="not_collectable",
             retirement_evidence=_IFOA_CLOSURE_NOTICE,
         )
-    obsolete = {_IFOA_RETIRED_DISCUSSION} | {
-        url
-        for url in _IFOA_LINK_REPLACEMENTS
-        if candidates.get(url, {}).get("state") == "not_collectable"
-    }
     cursor = capture_state.get("cursor", 0)
     queue = capture_state.get("queue", [])
     queue[cursor:] = [row for row in queue[cursor:] if row["url"] not in obsolete]
@@ -9112,11 +9119,7 @@ def _retire_ifoa_legacy_links(inventory, capture_state) -> set[str]:
         capture_state["retry_queue"] = [
             row for row in capture_state["retry_queue"] if row["url"] not in obsolete
         ]
-    return {
-        url
-        for url in _IFOA_LINK_REPLACEMENTS.values()
-        if candidates.get(url, {}).get("state") == "queued"
-    }
+    return replacements
 
 
 def _save_catalog_progress(
