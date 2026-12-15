@@ -144,6 +144,24 @@ AUSTRALIA_RESEARCH_TYPES = (
     "Professional Practice Document > Information Note",
     "Professional Practice Document > Practice Guidelines",
 )
+IFOA_INTERNSHIP = "https://blog.actuaries.org.uk/2019/how-to-secure-an-actuarial-internship/"
+IFOA_EMPLOYER_DIRECTORY = (
+    "https://www.actuaries.org.uk/system/files/field/document/"
+    "IFOA%20Employers%20Directory%20VIDEO%20Interactive.pdf"
+)
+_IFOA_LINK_REPLACEMENTS = {
+    "https://blog.actuaries.org.uk/blog/how-secure-actuarial-internship": IFOA_INTERNSHIP,
+    IFOA_EMPLOYER_DIRECTORY.replace("www.", "", 1): IFOA_EMPLOYER_DIRECTORY,
+}
+_IFOA_RETIRED_DISCUSSION = (
+    "https://communities.actuaries.org.uk/ifoa-activities/f/announcements/1092/"
+    "reflective-practice-discussions-turning-cpd-into-meaningful-professional-development"
+)
+_IFOA_CLOSURE_NOTICE = (
+    "https://actuaries.org.uk/news-and-media-releases/news-articles/2026/jun/"
+    "01-jun-26-ifoa-communities-platform-to-close/"
+)
+_CONVERTIBLE_OOXML = {"docx", "pptx", "xlsx"}
 MAX_ARTICLE_BYTES = 40 * 1024 * 1024
 MAX_MARKDOWN_CHARS = 500_000
 MAX_EVIDENCE_QUOTE_CHARS = 240
@@ -1185,9 +1203,10 @@ def _canonical_url(value: str) -> str:
         else f"{host}:{port}"
     )
     query = urlencode(sorted(parse_qsl(parsed.query, keep_blank_values=True)))
-    return urlunsplit(
+    canonical = urlunsplit(
         (parsed.scheme.lower(), netloc, re.sub(r"/{2,}", "/", parsed.path or "/"), query, "")
     )
+    return _IFOA_LINK_REPLACEMENTS.get(canonical, canonical)
 
 
 def _allowed_host(url: str, site: Site) -> bool:
@@ -1454,6 +1473,8 @@ _SITE_EXCLUDE = {
 
 def _allowed_path(url: str, site: Site) -> bool:
     path = urlsplit(url).path
+    if site.site_id == "ifoa-uk" and url == _IFOA_RETIRED_DISCUSSION:
+        return False
     if site.site_id == "aict" and path.lower().startswith(("/re/", "/tmp/")):
         # AICT explicitly disallows its entire public-document directory in robots.txt.
         return False
@@ -1549,7 +1570,8 @@ def _queue_identity(item: dict[str, Any]) -> str:
         return f"{item.get('url')}|children|{item.get('parent_id')}"
     if item.get("kind") == "caa_shared":
         return f"{item.get('url')}|shared|{item.get('parent_id')}|{item.get('page')}"
-    return str(item.get("url") or "")
+    url = str(item.get("url") or "")
+    return _IFOA_LINK_REPLACEMENTS.get(url, url)
 
 
 _DOCUMENT_PRIORITY_SITES = {
@@ -2216,6 +2238,13 @@ def _extract_search_script_urls(html_body: str, page_url: str) -> list[str]:
     return list(dict.fromkeys(urls))[:3]
 
 
+def _verified_ooxml_kind(original_format: dict[str, str]) -> str | None:
+    observed = original_format["observed_type"]
+    if observed in _CONVERTIBLE_OOXML and not original_format["conflict_reason"]:
+        return observed
+    return None
+
+
 def _detect_kind(raw: bytes, content_type: str, url: str, *, original_format=None) -> str:
     if raw.startswith(PDF_HEADER):
         return "pdf"
@@ -2223,13 +2252,12 @@ def _detect_kind(raw: bytes, content_type: str, url: str, *, original_format=Non
     observed = facts["observed_type"]
     if raw.startswith(ZIP_HEADERS):
         declared = facts["declared_extension"][1:]
-        convertible = {"docx", "pptx", "xlsx"}
         mime_type = content_type.partition(";")[0].strip().lower()
-        if declared not in convertible:
+        if declared not in _CONVERTIBLE_OOXML:
             declared = OOXML_MIME_TYPES.get(mime_type)
         if declared == "xlsx" and observed in {"xlsm", "xltx", "xltm"}:
             return "xlsx"
-        if declared in convertible and (observed == declared or observed == "unknown"):
+        if declared in _CONVERTIBLE_OOXML and (observed == declared or observed == "unknown"):
             return declared
         return "zip"
     if len(raw) > 8 and observed == "office_ole":
@@ -2246,7 +2274,9 @@ def _detect_kind(raw: bytes, content_type: str, url: str, *, original_format=Non
 
 def _extract_markdown(raw: bytes, content_type: str, url: str, data_root: Path) -> str:
     original_format = inspect_original(raw, content_type, url)
-    kind = _detect_kind(raw, content_type, url, original_format=original_format)
+    kind = _verified_ooxml_kind(original_format) or _detect_kind(
+        raw, content_type, url, original_format=original_format
+    )
     if kind == "pdf":
         from io import BytesIO
 
@@ -3342,9 +3372,9 @@ def _capture(
             if material_round is not None:
                 capture_order = material_round.get("capture_order", 0) + 1
                 material_round["capture_order"] = capture_order
-            # An article permalink may serve a PDF directly or redirect to one.
-            # Reuse this response so redirects, robots checks and budget count only once.
-            page_pdf = False
+            # Publication links can return documents. Reuse the checked response and its budget.
+            page_document = False
+            page_format = None
             if item.get("kind") == "page":
                 if preserve_budget:
                     crawler.catalog_request_kind = "article"
@@ -3362,21 +3392,31 @@ def _capture(
                     site_state["cursor"] = cursor
                     site_state["visited"] = sorted(visited)
                     continue
-                page_pdf = body.startswith(PDF_HEADER)
                 if not _allowed_host(final_url, site):
                     raise RuntimeErrorSafe("source page redirect left the approved host list")
-                if not page_pdf and (
-                    headers.get("content-type", "").partition(";")[0].strip().lower()
-                    == "application/pdf"
-                    or urlsplit(final_url).path.lower().endswith(".pdf")
-                ):
+                page_document = body.startswith(PDF_HEADER)
+                page_content_type = headers.get("content-type", "")
+                page_mime = page_content_type.partition(";")[0].strip().lower()
+                page_suffix = Path(urlsplit(final_url).path).suffix.lower()
+                if not page_document and (page_mime == "application/pdf" or page_suffix == ".pdf"):
                     raise RuntimeErrorSafe("declared PDF link returned a non-PDF response")
-            if item.get("kind") == "document" or page_pdf:
+                declared_ooxml = (
+                    OOXML_MIME_TYPES.get(page_mime) in _CONVERTIBLE_OOXML
+                    or page_suffix[1:] in _CONVERTIBLE_OOXML
+                )
+                if not page_document and (declared_ooxml or body.startswith(ZIP_HEADERS)):
+                    page_format = inspect_original(body, page_content_type, final_url)
+                    page_document = _verified_ooxml_kind(page_format) is not None
+                    if not page_document and declared_ooxml:
+                        raise RuntimeErrorSafe(
+                            "declared Office link returned an invalid Office document"
+                        )
+            if item.get("kind") == "document" or page_document:
                 from ai_actuarial.capacity import ensure_capacity
 
                 ensure_capacity(path=str(data_root), operation="local_document_download")
                 cached = metadata.get("catalog_original")
-                if page_pdf:
+                if page_document:
                     cached = None
                     raw = body
                     size = len(raw)
@@ -3403,8 +3443,12 @@ def _capture(
                     )
                 content_type = headers.get("content-type", "")
                 declared_type = (cached.get("content_type") or "") if cached else content_type
-                original_format = inspect_original(raw, declared_type, final_url)
-                kind = _detect_kind(raw, content_type, final_url, original_format=original_format)
+                original_format = page_format or inspect_original(raw, declared_type, final_url)
+                # Archived captures retain the admission rules used by their catalog replay.
+                verified_ooxml = None if cached else _verified_ooxml_kind(original_format)
+                kind = verified_ooxml or _detect_kind(
+                    raw, content_type, final_url, original_format=original_format
+                )
                 if material_round is not None:
                     material_round["fetches"][url] = {
                         "status": "response_not_accepted",
@@ -3456,7 +3500,7 @@ def _capture(
                     )
                 artifact = _persist_cas(data_root, raw, digest)
                 source_page = (
-                    url if page_pdf and url != article_url else str(item.get("referrer") or "")
+                    url if page_document and url != article_url else str(item.get("referrer") or "")
                 )
                 record = {
                     "site_id": site.site_id,
@@ -3498,7 +3542,7 @@ def _capture(
                     article["processing_due"] = True
                 downloads.append(article)
                 completed_lane = record_priority(state["articles"][key], item, raw)
-                if page_pdf and url != article_url:
+                if page_document and url != article_url:
                     _remember_catalog_version_source(
                         article,
                         {
@@ -3666,7 +3710,7 @@ def _capture(
                         queued_urls.add(identity)
             elif (
                 item.get("kind") == "sitemap"
-                or "xml" in content_type
+                or content_type.partition(";")[0].strip().lower() in {"application/xml", "text/xml"}
                 or b"<urlset" in body[:512].lower()
                 or b"<sitemapindex" in body[:512].lower()
             ):
@@ -9034,6 +9078,47 @@ def _retire_cas_grants_link(inventory, capture_state, current_sources):
     return grants
 
 
+def _retire_ifoa_legacy_links(inventory, capture_state) -> set[str]:
+    """Keep the failed URLs in the inventory and move pending work to live locations."""
+    candidates = inventory.get("candidates", {})
+    for old_url, new_url in _IFOA_LINK_REPLACEMENTS.items():
+        candidate = candidates.get(old_url)
+        if not candidate or candidate["state"] != "queued":
+            continue
+        candidate.update(state="not_collectable", replaced_by=new_url)
+        candidates.setdefault(
+            new_url,
+            {
+                "lane": candidate["lane"],
+                "state": "queued",
+                "generation": "legacy",
+                "sources": candidate["sources"].copy(),
+            },
+        )
+    if (retired := candidates.get(_IFOA_RETIRED_DISCUSSION)) and retired["state"] == "queued":
+        retired.update(
+            state="not_collectable",
+            retirement_evidence=_IFOA_CLOSURE_NOTICE,
+        )
+    obsolete = {_IFOA_RETIRED_DISCUSSION} | {
+        url
+        for url in _IFOA_LINK_REPLACEMENTS
+        if candidates.get(url, {}).get("state") == "not_collectable"
+    }
+    cursor = capture_state.get("cursor", 0)
+    queue = capture_state.get("queue", [])
+    queue[cursor:] = [row for row in queue[cursor:] if row["url"] not in obsolete]
+    if "retry_queue" in capture_state:
+        capture_state["retry_queue"] = [
+            row for row in capture_state["retry_queue"] if row["url"] not in obsolete
+        ]
+    return {
+        url
+        for url in _IFOA_LINK_REPLACEMENTS.values()
+        if candidates.get(url, {}).get("state") == "queued"
+    }
+
+
 def _save_catalog_progress(
     inventory: dict[str, Any],
     capture_state: dict[str, Any],
@@ -9967,9 +10052,12 @@ def _run_site(
         exact_site = Site(
             site.site_id, site.action, (selected_url,), site.hosts, site.delay, 0, site.page_hints
         )
-        exact_html_article = site_id == "cia-ica" and urlsplit(
-            selected_url
-        ).path.lower().startswith("/news/")
+        cia_exact_news = site_id == "cia-ica" and urlsplit(selected_url).path.lower().startswith(
+            "/news/"
+        )
+        exact_html_article = cia_exact_news or (
+            site_id == "ifoa-uk" and selected_url == IFOA_INTERNSHIP
+        )
         initial_frontier = [
             {
                 "url": selected_url,
@@ -9980,7 +10068,7 @@ def _run_site(
                 "discovery_metadata": {"operator_exact_url": True},
             }
         ]
-        if exact_html_article:
+        if cia_exact_news:
             _migrate_pending_cia_news_exact_replay(selected_url, capture_state)
     else:
         exact_site = site
@@ -10100,11 +10188,11 @@ def _run_site(
                 if _is_soa_bulletin_directory(url):
                     candidate["state"] = "shared_catalog"
         current_sources = catalog_current_sources(inventory, catalog_observation["scopes"])
-        replacement_urls = (
-            _retire_cas_grants_link(inventory, capture_state, current_sources)
-            if site_id == "cas"
-            else ()
-        )
+        replacement_urls = ()
+        if site_id == "cas":
+            replacement_urls = _retire_cas_grants_link(inventory, capture_state, current_sources)
+        elif site_id == "ifoa-uk":
+            replacement_urls = _retire_ifoa_legacy_links(inventory, capture_state)
         reused_history = _reuse_catalog_history(
             site_id, state, inventory, current_sources=current_sources
         )

@@ -513,8 +513,15 @@ def test_iaa_administrative_pdfs_are_rejected_before_frontier_enqueue(
         ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
     ],
 )
-def test_extensionless_ooxml_download_uses_mime_for_capture_and_extraction(
-    kind: str, content_type: str, tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("frontier_kind", ["page", "document"])
+@pytest.mark.parametrize("generic_mime", [False, True], ids=["office-mime", "generic-mime"])
+def test_extensionless_ooxml_download_uses_format_for_capture_and_extraction(
+    kind: str,
+    content_type: str,
+    frontier_kind: str,
+    generic_mime: bool,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     from io import BytesIO
 
@@ -524,6 +531,8 @@ def test_extensionless_ooxml_download_uses_mime_for_capture_and_extraction(
 
     monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime-state.json")
     monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+    if generic_mime:
+        content_type = "application/octet-stream"
     marker = "Supported actuarial research content from an extensionless Office download. " * 4
     output = BytesIO()
     if kind == "docx":
@@ -553,7 +562,13 @@ def test_extensionless_ooxml_download_uses_mime_for_capture_and_extraction(
             self.site_attempts = 0
             self.site_budget = budget
 
-        def _download_file(self, _url: str, target_dir: Path, *, delay_seconds: float):
+        def _request(self, request_url: str, **_kwargs):
+            assert frontier_kind == "page" and request_url == url
+            self.site_attempts += 1
+            return raw, {"content-type": content_type}, url
+
+        def _download_file(self, request_url: str, target_dir: Path, *, delay_seconds: float):
+            assert frontier_kind == "document" and request_url == url
             del delay_seconds
             self.site_attempts += 1
             staging = target_dir / "_tmp" / "extensionless-download.part"
@@ -571,7 +586,7 @@ def test_extensionless_ooxml_download_uses_mime_for_capture_and_extraction(
         initial_frontier=[
             {
                 "url": url,
-                "kind": "document",
+                "kind": frontier_kind,
                 "depth": 0,
                 "referrer": referrer,
                 "title": "Actuarial research report",
@@ -595,6 +610,58 @@ def test_extensionless_ooxml_download_uses_mime_for_capture_and_extraction(
     assert Path(article["artifact_path"]).read_bytes() == raw
     extracted = runtime._extract_markdown(raw, content_type, article["url"], tmp_path / "data")
     assert marker.strip() in extracted
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<html><body>Sign in to see the original presentation.</body></html>",
+        b"PK\x03\x04truncated",
+    ],
+)
+def test_page_with_office_mime_rejects_invalid_original(body, tmp_path, monkeypatch):
+    class Crawler(_FixtureCrawler):
+        def _request(self, url, **_kwargs):
+            self.site_attempts += 1
+            return (
+                body,
+                {
+                    "content-type": "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                },
+                url,
+            )
+
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime-state.json")
+    url = "https://documents.example/research/download"
+    site = runtime.Site("office-fixture", "collect", (url,), ("documents.example",))
+    capture = runtime._capture(site, {"articles": {}}, Crawler(b"", []), tmp_path / "data", {})
+    assert capture["request_count"] == 1
+    assert not capture["downloads"]
+    assert "invalid Office document" in capture["errors"][0]
+
+
+def test_page_with_xml_mime_still_discovers_sitemap_document(tmp_path, monkeypatch):
+    url = "https://documents.example/sitemap"
+    original = "https://documents.example/research/document.pdf"
+
+    class Crawler(_FixtureCrawler):
+        def _request(self, request_url, **_kwargs):
+            assert request_url == url
+            self.site_attempts += 1
+            return (
+                f"<?xml version='1.0'?><urlset><url><loc>{original}</loc></url></urlset>".encode(),
+                {"content-type": "application/xml; charset=utf-8"},
+                url,
+            )
+
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime-state.json")
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+    site = runtime.Site("xml-fixture", "collect", (url,), ("documents.example",))
+    crawler = Crawler(b"", [_generated_text_pdf()])
+    capture = runtime._capture(site, {"articles": {}}, crawler, tmp_path / "data", {})
+    assert capture["request_count"] == 2
+    assert not capture["errors"]
+    assert [article["url"] for article in capture["downloads"]] == [original]
 
 
 @pytest.mark.parametrize(
