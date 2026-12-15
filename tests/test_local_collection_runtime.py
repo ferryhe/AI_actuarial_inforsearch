@@ -7331,3 +7331,50 @@ def test_article_interpretation_ssh_stream_rejects_bad_worker_events(
         )
     assert cleanup_calls == [process.pid]
     assert process.stdin.closed is True
+
+
+def test_india_capture_reuses_saved_www_pdf_when_page_rediscovers_it(tmp_path, monkeypatch):
+    site = runtime.SITES["iai"]
+    page_url = "https://www.actuariesindia.org/magazine"
+    document_path = "/sites/default/files/actuarial-research-report.pdf"
+    document_url = "https://www.actuariesindia.org" + document_path
+    listing = (
+        f'<main><a href="{document_url}">Actuarial research report</a>'
+        f'<a href="{document_path}">Actuarial research report</a></main>'
+    )
+    crawler = _FixtureCrawler(listing.encode(), [b"%PDF-1.7\nActuarial research report"])
+    real_download = crawler._download_file
+    response_url = "https://actuariesindia.org/sites/default/files/current-research-report.pdf"
+
+    def download(url, *args, **kwargs):
+        crawler.requests.append(url)
+        path, headers, _, digest, size = real_download(url, *args, **kwargs)
+        return path, headers, response_url, digest, size
+
+    monkeypatch.setattr(crawler, "_download_file", download)
+    site_state = {
+        "queue": [
+            {"url": page_url, "kind": "page", "depth": 0, "referrer": page_url},
+            {
+                "url": document_url,
+                "kind": "document",
+                "depth": 1,
+                "referrer": page_url,
+                "title": "Actuarial research report",
+                "attempts": 1,
+            },
+        ]
+    }
+    state = {"articles": {}, "sites": {"iai": site_state}}
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "runtime-state.json")
+
+    result = runtime._capture(site, state, crawler, tmp_path / "data", site_state)
+
+    assert crawler.requests == [
+        "https://actuariesindia.org/magazine",
+        "https://actuariesindia.org" + document_path,
+    ]
+    assert [row["url"] for row in site_state["queue"]] == [page_url, document_url]
+    assert not result["errors"]
+    assert [row["url"] for row in result["downloads"]] == [response_url]

@@ -1379,3 +1379,113 @@ def test_source_card_ignores_prior_error_and_includes_unsampled_current_event():
     run["collection_failures"] = [event]
     assert runtime._current_portal_stops(run) == [event, {**old, "error": None}]
     assert old["error"] == "HTTP Error 404"
+
+
+def test_brazil_robots_outage_retains_work_and_next_round_recovers(
+    publisher, tmp_path, monkeypatch
+):
+    from ai_actuarial.collection_catalog import Scope
+    from tests.test_source_portal_daily import _processed
+
+    origin, replies, sent, work, *_ = publisher
+    site_id = "iba-brazil"
+    scope = Scope(origin + "/catalog/", r"\.pdf$")
+    site = runtime.Site(site_id, "collect", (scope.url,), ("publisher.test",), 0)
+    monkeypatch.setitem(runtime.SITES, site_id, site)
+    monkeypatch.setitem(runtime.SITE_SKILLS, site_id, ("pt", (scope,)))
+    monkeypatch.setattr(runtime, "_process_articles", lambda *_args, **_kwargs: _processed())
+    monkeypatch.setattr(runtime, "_write_catalog_source_sightings", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(runtime, "_catalog_material_events", lambda *_args, **_kwargs: [])
+
+    paths = ["/archive.pdf", "/report.pdf"]
+    first, second = (work(path, "history") for path in paths)
+    first.update(attempts=2, last_error="prior article failure")
+    state = {
+        "schema_version": 1,
+        "articles": {},
+        "target_acks": {},
+        "sites": {site_id: {"queue": [first, second]}},
+    }
+    config = {"state_root": str(tmp_path), "data_root": str(tmp_path), "targets": {}}
+    requests = []
+    real_open = base.Crawler._open_pinned_http
+
+    def transport(self, url, *args, **kwargs):
+        requests.append(urlsplit(url).path)
+        if len(requests) <= 2:
+            assert requests[-1] == "/robots.txt"
+            raise ConnectionRefusedError("fixture publisher connection refused")
+        return real_open(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(base.Crawler, "_open_pinned_http", transport)
+    failed = runtime._run_site(site_id, "2026-12-15", config, state, None)
+    [catalog] = failed["catalog_runs"]
+    assert requests == ["/robots.txt", "/robots.txt"] and not sent
+    assert catalog["request_count"] == 2
+    assert catalog["request_breakdown"] == {"robots": 2}
+    assert "fixture publisher connection refused" in catalog["scopes"][0]["error"]
+    assert not catalog["collection_failures"]
+    assert catalog["collection_progress"]["history"]["attempted"] == 0
+    assert not failed["stages"]["downloaded"]["request_budget"]["paused"]
+    assert "fixture publisher connection refused" in failed["stages"]["downloaded"]["error"]
+    frontier = state["sites"][site_id]["catalog_frontier"]
+    assert frontier["cursor"] == 0 and not frontier.get("retry_queue")
+    assert {row["url"]: row.get("attempts", 0) for row in frontier["queue"]} == {
+        first["url"]: 2,
+        second["url"]: 0,
+    }
+
+    requests.clear()
+    monkeypatch.setattr(base.Crawler, "_open_pinned_http", real_open)
+    replies["/catalog/"] = [catalog_index([(path, TITLE) for path in paths])]
+    for path in paths:
+        replies[path] = [(200, "application/pdf", pdf_with_date("January 5, 2018"))]
+    recovered = runtime._run_site(site_id, "2026-12-16", config, state, None)
+    [catalog] = recovered["catalog_runs"]
+    assert sent[:2] == ["/robots.txt", "/catalog/"]
+    assert sorted(sent[2:]) == paths
+    assert catalog["request_count"] == len(sent) == 4
+    assert catalog["status"] == "complete" and not catalog["collection_failures"]
+    assert recovered["stages"]["downloaded"]["count"] == 2
+
+
+@pytest.mark.parametrize("budget", [1, 3])
+def test_brazil_catalog_retries_robots_without_article_queue(
+    publisher, tmp_path, monkeypatch, budget
+):
+    from ai_actuarial.collection_catalog import Scope
+
+    origin, replies, sent, *_ = publisher
+    site_id = "iba-brazil"
+    scope = Scope(origin + "/catalog/", r"\.pdf$")
+    site = runtime.Site(site_id, "collect", (scope.url,), ("publisher.test",), 0)
+    monkeypatch.setitem(runtime.SITES, site_id, site)
+    monkeypatch.setitem(runtime.SITE_SKILLS, site_id, ("pt", (scope,)))
+    replies["/catalog/"] = [catalog_index([("/report.pdf", TITLE)])]
+    real_open = base.Crawler._open_pinned_http
+    requests = []
+
+    def transport(self, url, *args, **kwargs):
+        requests.append(urlsplit(url).path)
+        if len(requests) == 1:
+            assert requests[-1] == "/robots.txt"
+            raise ConnectionRefusedError("fixture transient connection refusal")
+        return real_open(self, url, *args, **kwargs)
+
+    monkeypatch.setattr(base.Crawler, "_open_pinned_http", transport)
+    state = {"schema_version": 1, "articles": {}, "target_acks": {}, "sites": {}}
+    config = {"state_root": str(tmp_path), "data_root": str(tmp_path), "targets": {}}
+    observed = runtime._run_site(
+        site_id, "2026-12-15", config, state, None, observe_only=True, request_limit=budget
+    )
+    [catalog] = observed["catalog_runs"]
+    assert catalog["request_count"] == len(requests) == budget
+    if budget == 1:
+        assert requests == ["/robots.txt"] and not sent
+        assert catalog["status"] == "pending"
+        assert "fixture transient connection refusal" in catalog["scopes"][0]["error"]
+    else:
+        assert requests == ["/robots.txt", "/robots.txt", "/catalog/"]
+        assert sent == requests[1:]
+        assert catalog["status"] == "complete"
+        assert catalog["request_breakdown"] == {"robots": 2, "directory": 1}

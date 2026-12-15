@@ -5987,3 +5987,24 @@ def test_retirement_preserves_historical_plans_and_continuous_active_rotation(mo
         week = {s for j in range(7) for s in flow.baseline_sites(day + dt.timedelta(days=i + j))}
         # The first mixed window ends before SIA first runs on Dec 14.
         assert set(runtime.SITES) - ({"sia-italy"} if i == -6 else set()) <= week
+
+
+def test_india_catalog_replay_keeps_existing_www_pdf_candidate():
+    from ai_actuarial import local_collection_runtime as runtime
+
+    site = runtime.SITES["iai"]
+    scope, *_ = runtime.SITE_SKILLS["iai"][1]
+    url = "https://www.actuariesindia.org/sites/default/files/actuarial-research-report.pdf"
+    raw = body((url, "Actuarial research report"))
+    old_entries, _ = catalog.parse_catalog_page(scope, scope.url, raw, {}, lambda url: url)
+    inventory = {}
+    catalog.finish_scope(inventory, scope, "old", "2026-12-14", old_entries, [])
+    inventory["candidates"][url].update(attempts=1, last_error="certificate verify failed")
+
+    new_entries, _ = runtime._catalog_parse_observation(site, scope, {"url": scope.url}, raw)
+    replay = catalog.finish_scope(inventory, scope, "replay", "2026-12-15", new_entries, [])
+
+    assert new_entries == old_entries
+    assert not replay["changes"]
+    assert list(inventory["candidates"]) == [url]
+    assert inventory["candidates"][url]["attempts"] == 1
