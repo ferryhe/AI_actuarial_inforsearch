@@ -295,6 +295,88 @@ class _FixtureCrawler:
         )
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_uk_checkpoint_contention_does_not_skip_the_next_download(
+    persistent: bool, tmp_path: Path, monkeypatch
+) -> None:
+    site = runtime.SITES["ifoa-uk"]
+    urls = [
+        "https://actuaries.org.uk/media/leiju4uv/longevitybulletin-issue-11.pdf",
+        "https://actuaries.org.uk/media/mdljing3/longevity-bulletin-issue-13.pdf",
+    ]
+    queue = [{"url": url, "kind": "document", "depth": 0} for url in urls]
+    state_path = tmp_path / "runtime-state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_kwargs: None)
+    state = runtime._load_state(state_path)
+    state["sites"][site.site_id] = {"queue": queue, "cursor": 0}
+    runtime._atomic_json(state_path, state)
+    checkpoint_before = state_path.read_bytes()
+    raw = _generated_text_pdf()
+    config = {"state_root": str(tmp_path)}
+    calls = []
+
+    def run_site(_site_id, _day, _config, state, _hub, **_kwargs):
+        capture = runtime._capture(
+            site,
+            state,
+            _FixtureCrawler(b"", [raw, raw]),
+            tmp_path / "data",
+            state["sites"][site.site_id],
+            initial_frontier=queue,
+            record_portals=False,
+        )
+        calls.append(capture)
+        return {}
+
+    monkeypatch.setattr(runtime, "_run_site", run_site)
+    monkeypatch.setattr(
+        runtime,
+        "_load_flow_module",
+        lambda: SimpleNamespace(
+            CATALOG_START=date(2026, 12, 1),
+            make_plan=lambda *_args: {"items": [{"site_id": site.site_id, "action": "collect"}]},
+        ),
+    )
+    replace = runtime.os.replace
+    blocked = 0
+
+    def contend(source, destination):
+        nonlocal blocked
+        if destination == state_path and (persistent or not blocked):
+            blocked += 1
+            error = PermissionError("runtime-state.json is temporarily open")
+            error.winerror = 5
+            raise error
+        replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.os, "replace", contend)
+        patch.setattr(runtime.time, "sleep", lambda _delay: None)
+        if persistent:
+            with pytest.raises(
+                runtime._CaptureCheckpointFailed, match="could not save capture progress"
+            ):
+                runtime._daily_run("2026-12-15", config, observe_only=True)
+            assert blocked == 5
+            assert not calls
+            assert state_path.read_bytes() == checkpoint_before
+        else:
+            runtime._daily_run("2026-12-15", config, observe_only=True)
+            assert blocked == 1
+    if persistent:
+        runtime._daily_run("2026-12-15", config, observe_only=True)
+
+    [capture] = calls
+    assert [article["url"] for article in capture["downloads"]] == urls
+    assert capture["errors"] == []
+    saved = runtime._load_state(state_path)
+    assert saved["sites"][site.site_id]["cursor"] == len(urls)
+    assert not saved["sites"][site.site_id].get("retry_queue")
+    assert all(row.get("attempts", 0) == 0 for row in saved["sites"][site.site_id]["queue"])
+    assert not list(tmp_path.glob(".runtime-state.json.*.tmp"))
+
+
 def _generated_text_pdf(*, page_count: int = 1, password: str | None = None) -> bytes:
     from io import BytesIO
 
@@ -1193,14 +1275,13 @@ def test_raw_only_extraction_gap_retries_same_hub_version_without_fake_ai_or_rea
 
 
 @pytest.mark.parametrize(
-    "empty_evidence",
-    [False, True],
-    ids=["unknown-span-id", "empty-evidence"],
+    "initial_error",
+    ["unknown-span-id", "empty-evidence", "ordering", "bilingual", "ordering-and-evidence"],
 )
 @pytest.mark.parametrize("correction_is_valid", [True, False])
-def test_invalid_model_evidence_gets_one_specific_correction_before_hub_write(
+def test_invalid_model_result_gets_one_specific_correction_before_hub_write(
     correction_is_valid: bool,
-    empty_evidence: bool,
+    initial_error: str,
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1210,7 +1291,13 @@ def test_invalid_model_evidence_gets_one_specific_correction_before_hub_write(
     unknown_span_id = "span-" + "f" * 16
     if unknown_span_id == valid_span_id:
         unknown_span_id = "span-" + "0" * 16
-    invalid_category_evidence = [] if empty_evidence else [unknown_span_id]
+    empty_evidence = initial_error == "empty-evidence"
+    wrong_evidence = initial_error in {"unknown-span-id", "empty-evidence", "ordering-and-evidence"}
+    wrong_ordering = initial_error in {"ordering", "ordering-and-evidence"}
+    wrong_bilingual = initial_error == "bilingual"
+    initial_evidence = (
+        [] if empty_evidence else [unknown_span_id if wrong_evidence else valid_span_id]
+    )
     raw_sha = "a" * 64
     markdown_sha = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
     initial = {
@@ -1243,39 +1330,35 @@ def test_invalid_model_evidence_gets_one_specific_correction_before_hub_write(
     }
     reads = iter([initial, enriched])
     monkeypatch.setattr(runtime, "content_hub_read_version", lambda *_args: next(reads))
-    monkeypatch.setattr(runtime, "_load_category_keys", lambda: ["AI"])
-    responses = [
-        {
-            "primary_category": "AI",
-            "bilingual_metadata": bilingual,
-            "categories": [{"key": "AI", "evidence": invalid_category_evidence}],
-            "date_facts": {
-                "publication_date": None,
-                "revision_date": None,
-                "document_version_date": None,
-            },
-            "date_review_status": "complete",
-            "date_review_reason": None,
-            "date_review_unresolved": [],
+    monkeypatch.setattr(runtime, "_load_category_keys", lambda: ["AI", "Other"])
+    corrected = {
+        "primary_category": "AI",
+        "bilingual_metadata": bilingual,
+        "categories": model_categories,
+        "date_facts": {
+            "publication_date": None,
+            "revision_date": None,
+            "document_version_date": None,
         },
-        {
-            "primary_category": "AI",
-            "bilingual_metadata": bilingual,
-            "categories": (
-                model_categories
-                if correction_is_valid
-                else [{"key": "AI", "evidence": [unknown_span_id]}]
-            ),
-            "date_facts": {
-                "publication_date": None,
-                "revision_date": None,
-                "document_version_date": None,
-            },
-            "date_review_status": "complete",
-            "date_review_reason": None,
-            "date_review_unresolved": [],
+        "date_review_status": "complete",
+        "date_review_reason": None,
+        "date_review_unresolved": [],
+    }
+    bad = {
+        **corrected,
+        "primary_category": "Other" if wrong_ordering else "AI",
+        "bilingual_metadata": {
+            lang: {
+                **bilingual[lang],
+                "category": (
+                    "Other" if wrong_ordering or (wrong_bilingual and lang == "en") else "AI"
+                ),
+            }
+            for lang in ("zh", "en")
         },
-    ]
+        "categories": [{"key": "AI", "evidence": initial_evidence}],
+    }
+    responses = [bad, corrected if correction_is_valid else bad]
     model_calls: list[dict[str, Any]] = []
 
     def run_model(*_args, **kwargs):
@@ -1309,7 +1392,10 @@ def test_invalid_model_evidence_gets_one_specific_correction_before_hub_write(
         assert newly_enriched is True
         assert saved_categories == [categories]
     else:
-        with pytest.raises(runtime.RuntimeErrorSafe, match="after one correction attempt"):
+        failure = "model evidence" if wrong_evidence else "model category check"
+        with pytest.raises(
+            runtime.RuntimeErrorSafe, match=f"{failure}.*after one correction attempt"
+        ):
             runtime._prepare_hub_article(
                 article,
                 {},
@@ -1321,10 +1407,17 @@ def test_invalid_model_evidence_gets_one_specific_correction_before_hub_write(
 
     assert len(model_calls) == 2
     assert "evidence_feedback" not in model_calls[0]
-    expected_feedback = (
-        "categories[0].evidence[0]" if not empty_evidence else "categories[0].evidence"
-    )
-    assert model_calls[1]["evidence_feedback"] == [expected_feedback]
+    if wrong_evidence:
+        assert model_calls[1]["evidence_feedback"] == [
+            "categories[0].evidence" if empty_evidence else "categories[0].evidence[0]"
+        ]
+    else:
+        assert model_calls[1]["evidence_feedback"] is None
+    feedback = model_calls[1]["category_feedback"]
+    if wrong_ordering or wrong_bilingual:
+        assert "categories[0].key" in feedback
+    else:
+        assert feedback is None
 
 
 @pytest.mark.parametrize("site_id", ["caa", "australia"])

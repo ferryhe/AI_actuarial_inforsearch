@@ -533,6 +533,10 @@ class RuntimeErrorSafe(RuntimeError):
     """A bounded, user-actionable local flow failure."""
 
 
+class _CaptureCheckpointFailed(RuntimeErrorSafe):
+    pass
+
+
 class _TargetWorkerFailure(RuntimeErrorSafe):
     def __init__(self, target: str, reply: dict[str, Any], message: str) -> None:
         diagnostic = {
@@ -1114,7 +1118,14 @@ def _atomic_json(path: Path, value: Any) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        for delay in (0.05, 0.1, 0.2, 0.4, None):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError as exc:
+                if delay is None or getattr(exc, "winerror", None) not in {5, 32}:
+                    raise
+                time.sleep(delay)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -2691,6 +2702,7 @@ def _run_model(
     codex_executable: str | None,
     *,
     evidence_feedback: list[str] | None = None,
+    category_feedback: str | None = None,
     evidence_spans: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     executable = codex_executable or shutil.which("codex.exe") or shutil.which("codex")
@@ -2699,7 +2711,7 @@ def _run_model(
     attempt = state_root / "model-runs" / version_key
     attempt.mkdir(parents=True, exist_ok=True)
     schema_path = attempt / "output-schema.json"
-    phase = "correction" if evidence_feedback else "initial"
+    phase = "correction" if evidence_feedback or category_feedback else "initial"
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     output_path = attempt / f"raw-{phase}-{stamp}.json"
     suffix = 1
@@ -2725,7 +2737,8 @@ def _run_model(
     prompt = (
         "Enrich this source-bound actuarial article using the source span catalog below. "
         "Return only JSON matching the supplied schema. Use only the approved canonical categories. "
-        "Set the same primary category in zh/en. Categories are ordered, unique, and limited to four. "
+        "Set primary_category, categories[0].key, and the category in both zh/en packages to the same value. "
+        "Categories are ordered, unique, and limited to four. "
         "For every category evidence array, choose one to three span IDs. For each non-null date fact and "
         "each unresolved-date entry, choose one span ID. The IDs map to exact, non-empty, contiguous "
         f"original Markdown substrings without NUL characters and no longer than "
@@ -2744,6 +2757,12 @@ def _run_model(
             + ". Choose only IDs that appear in the source span catalog above. Category evidence fields use "
             "an array of IDs; each date evidence field uses one ID. Do not return quote text, invent IDs, or "
             "remove a required evidence field. Return the complete corrected JSON."
+        )
+    if category_feedback:
+        prompt += (
+            "\n\nCategory correction required. "
+            + category_feedback
+            + " Choose a consistent primary category supported by the source and return the complete corrected JSON."
         )
     command = [
         str(executable),
@@ -2879,6 +2898,13 @@ def _capture(
     current_sources=None,
 ) -> dict[str, Any]:
     """Enumerate one resumable source frontier, capturing verified files/pages."""
+
+    def save_checkpoint() -> None:
+        try:
+            _atomic_json(_state_path_for_data(state), state)
+        except OSError as exc:
+            raise _CaptureCheckpointFailed(f"could not save capture progress: {exc}") from exc
+
     if site_state.get("completed_frontier"):
         site_state["cycle"] = int(site_state.get("cycle") or 0) + 1
         site_state["completed_frontier"] = False
@@ -3511,7 +3537,7 @@ def _capture(
                 observe(article_url, raw, "file", item)
                 site_state["cursor"] = cursor
                 site_state["visited"] = sorted(visited)
-                _atomic_json(_state_path_for_data(state), state)
+                save_checkpoint()
                 continue
 
             if item.get("kind") in {"json_post", "caa_children", "caa_shared"}:
@@ -4157,7 +4183,7 @@ def _capture(
             site_state["cursor"] = cursor
             site_state["visited"] = sorted(visited)
             if _ACTIVE_STATE_PATH is not None:
-                _atomic_json(_state_path_for_data(state), state)
+                save_checkpoint()
         except _RobotsUnavailable as exc:
             robots_unavailable = True
             errors.append(str(exc))
@@ -4167,7 +4193,7 @@ def _capture(
                 item["budget_request_floor"] = max(
                     item.get("budget_request_floor", 0), crawler.site_attempts - requests_before + 1
                 )
-                _atomic_json(_state_path_for_data(state), state)
+                save_checkpoint()
             if intake_day and crawler.request_ceiling is not None:
                 history_turn = True
                 continue
@@ -4175,6 +4201,8 @@ def _capture(
             site_state["visited"] = sorted(visited)
             site_state["partial_reason"] = str(exc)
             break
+        except _CaptureCheckpointFailed:
+            raise
         except Exception as exc:
             errors.append(f"{url}: {type(exc).__name__}: {exc}")
             if material_round is not None and item.get("kind") == "document":
@@ -4211,7 +4239,7 @@ def _capture(
             prioritize_documents(cursor)
             site_state["cursor"] = cursor
             site_state["visited"] = sorted(visited)
-            _atomic_json(_state_path_for_data(state), state)
+            save_checkpoint()
         finally:
             if intake_day:
                 requests = crawler.site_attempts - requests_before
@@ -4240,13 +4268,13 @@ def _capture(
         finished=True,
     )
     if daily_run["observations"]:
-        _atomic_json(_state_path_for_data(state), state)
+        save_checkpoint()
     if cursor >= len(queue) and not site_state.get("retry_queue"):
         site_state["completed_frontier"] = True
         if material_round is not None:
             material_round["finished"] = True
     if material_round is not None and _ACTIVE_STATE_PATH is not None:
-        _atomic_json(_state_path_for_data(state), state)
+        save_checkpoint()
     file_types = {"html": 0, "pdf": 0, "other": 0}
     file_ids = set()
     for article in downloads:
@@ -4543,27 +4571,44 @@ def _prepare_hub_article(
             evidence_spans=evidence_spans,
         )
 
-        def resolve_model_result(raw_result: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        def resolve_model_result(
+            raw_result: dict[str, Any],
+        ) -> tuple[dict[str, Any], list[str], str | None]:
             resolved, unresolved_ids = _resolve_model_evidence_span_ids(raw_result, evidence_spans)
             errors = unresolved_ids + _model_evidence_errors(markdown, resolved)
-            return resolved, list(dict.fromkeys(errors))
+            categories = resolved.get("categories") or []
+            bilingual = resolved.get("bilingual_metadata") or {}
+            primary = resolved.get("primary_category")
+            category_error = None
+            if (
+                not categories
+                or categories[0].get("key") != primary
+                or any(bilingual.get(lang, {}).get("category") != primary for lang in ("zh", "en"))
+            ):
+                category_error = "primary_category, categories[0].key, and bilingual_metadata categories must match."
+            return resolved, list(dict.fromkeys(errors)), category_error
 
-        model_result, invalid_evidence = resolve_model_result(raw_model_result)
-        if invalid_evidence:
+        model_result, invalid_evidence, category_error = resolve_model_result(raw_model_result)
+        if invalid_evidence or category_error:
             raw_model_result = _run_model(
                 markdown,
                 article.get("title") or article["url"],
                 Path(config["state_root"]).expanduser().resolve(),
                 f"{existing['content_version_id']}_{md_sha[:16]}",
                 config.get("codex_executable"),
-                evidence_feedback=invalid_evidence,
+                evidence_feedback=invalid_evidence or None,
+                category_feedback=category_error,
                 evidence_spans=evidence_spans,
             )
-            model_result, invalid_evidence = resolve_model_result(raw_model_result)
+            model_result, invalid_evidence, category_error = resolve_model_result(raw_model_result)
             if invalid_evidence:
                 raise RuntimeErrorSafe(
                     "model evidence failed the exact Markdown quote check after one correction attempt: "
                     + ", ".join(invalid_evidence)
+                )
+            if category_error:
+                raise RuntimeErrorSafe(
+                    f"model category check failed after one correction attempt: {category_error}"
                 )
         if model_result.get("primary_category") not in _load_category_keys():
             raise RuntimeErrorSafe("model returned a noncanonical primary category")
@@ -11131,6 +11176,9 @@ def _daily_run(
                             **({"observe_only": True} if observe_only else {}),
                         )
                     )
+                except _CaptureCheckpointFailed:
+                    # Resume from the last saved checkpoint, including any unprocessed captures.
+                    raise
                 except Exception as exc:
                     results.append(
                         {
