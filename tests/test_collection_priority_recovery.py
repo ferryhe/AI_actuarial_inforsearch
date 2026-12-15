@@ -1297,6 +1297,80 @@ def test_cas_grant_scope_retires_only_legacy_link_after_observed_publications():
     assert frontier == {"queue": [{"url": old}, {"url": "keep"}], "cursor": 1, "retry_queue": []}
 
 
+def test_ifoa_legacy_queue_preserves_history_and_prioritizes_two_verified_addresses():
+    from copy import deepcopy
+
+    old_blog, old_pdf = runtime._IFOA_LINK_REPLACEMENTS
+    retired = runtime._IFOA_RETIRED_DISCUSSION
+    old_urls = old_blog, old_pdf, retired
+    unrelated = "https://actuaries.org.uk/insight/other/"
+    pdf_candidate = {
+        "generation": "catalog-run",
+        "state": "queued",
+        "lane": "history",
+        "attempts": 1,
+        "sources": [{"kind": "file", "title": "Employer directory", "parent_url": unrelated}],
+    }
+    inventory = {
+        "candidates": {
+            **{
+                url: {
+                    "generation": "legacy",
+                    "state": "queued",
+                    "lane": "history",
+                    "attempts": 2,
+                    "last_error": "HTTP Error 404",
+                    "sources": [
+                        {
+                            "kind": "file" if url == old_pdf else "page",
+                            "title": "Original",
+                            "parent_url": unrelated,
+                        },
+                    ],
+                }
+                for url in (*old_urls, unrelated)
+            },
+            runtime.IFOA_EMPLOYER_DIRECTORY: pdf_candidate,
+        }
+    }
+    frontier = {
+        "queue": [{"url": u} for u in (*old_urls, *old_urls, unrelated)],
+        "cursor": 3,
+        "retry_queue": [{"url": u} for u in old_urls],
+    }
+    expected_pdf = deepcopy(pdf_candidate)
+    replacements = runtime._retire_ifoa_legacy_links(inventory, frontier)
+    assert replacements == {runtime.IFOA_INTERNSHIP, runtime.IFOA_EMPLOYER_DIRECTORY}
+    assert pdf_candidate == expected_pdf
+    before = deepcopy((inventory, frontier))
+    assert runtime._retire_ifoa_legacy_links(inventory, frontier) == replacements
+    assert (inventory, frontier) == before
+    assert [item["url"] for item in frontier["queue"]] == [*old_urls, unrelated]
+    assert not frontier["retry_queue"]
+    assert all(inventory["candidates"][url]["last_error"] == "HTTP Error 404" for url in old_urls)
+    assert inventory["candidates"][retired]["retirement_evidence"] == runtime._IFOA_CLOSURE_NOTICE
+
+    ready = runtime._catalog_frontier(
+        inventory, frontier, {}, "2026-12-15", replacement_urls=replacements
+    )
+    assert [row["url"] for row in ready] == [
+        runtime.IFOA_EMPLOYER_DIRECTORY,
+        runtime.IFOA_INTERNSHIP,
+        unrelated,
+    ]
+    assert [row["kind"] for row in ready] == ["document", "page", "page"]
+    for old, new in runtime._IFOA_LINK_REPLACEMENTS.items():
+        assert runtime._canonical_url(old) == runtime._canonical_url(new) == new
+        assert runtime._queue_identity({"url": old}) == runtime._queue_identity({"url": new})
+    site = runtime.SITES["ifoa-uk"]
+    assert not runtime._site_candidate_allowed(site, retired)
+    assert (
+        runtime._canonical_url("https://www.actuaries.org.uk/insight/")
+        == "https://actuaries.org.uk/insight/"
+    )
+    assert runtime._site_candidate_allowed(site, unrelated)
+
+
 def test_aaa_history_external_redirect_never_dispatched_or_requeued(publisher, monkeypatch):
     origin, replies, sent, work, new_state, capture, *_ = publisher
     replies["/history/"] = [(302, "", "https://other.test/story")]
