@@ -4416,6 +4416,74 @@ def _soa_rule_page(
     return raw, page, "\n\n".join((TITLE, *paragraphs))
 
 
+def test_soa_supplement_shares_the_report_entry_and_remains_linked(tmp_path, monkeypatch):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    raw, page, markdown = _soa_rule_page(card_files=("report.pdf", "supplement.pdf"))
+    raw = raw.replace(
+        f'supplement.pdf"><h6 class="soa-individualcontent-downloads-itemtitle">{TITLE}'.encode(),
+        b'supplement.pdf"><h6 class="soa-individualcontent-downloads-itemtitle">Supplementary Materials',
+    )
+    _, _, _, links = materials.parse_report_links(raw, page)
+    main, supplement = (item["target_url"] for item in links)
+    hub_root = tmp_path / "hub"
+    db = _database(tmp_path, "hub-db")
+    options = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=options["schema"])
+    monkeypatch.setattr(
+        materials, "_pdf_cover", lambda reader: ("", ["A", TITLE, "DECEMBER | 2026"])
+    )
+    originals = {
+        page: (raw, "text/html"),
+        main: (_pdf(b"main", language="en"), "application/pdf"),
+        supplement: (_pdf(b"supplement", language="en"), "application/pdf"),
+    }
+    receipts = {
+        url: _ingest(db, hub_root, url, data, markdown=markdown, content_type=content_type)
+        for url, (data, content_type) in originals.items()
+    }
+    fetches = {
+        url: {"status": "fetched", **_source(url, receipts[url])} for url in (main, supplement)
+    }
+    result = materials.observe_report_page(
+        hub_root, _source(page, receipts[page]), fetches, **options, live=True
+    )
+    assert [(link["role"], link["status"]) for link in result["links"]] == [
+        ("primary", "confirmed"),
+        ("supplement", "confirmed"),
+    ]
+    assert not materials.observe_report_page(
+        hub_root, _source(page, receipts[page]), fetches, **options, live=True
+    )["changed"]
+
+    site_root = tmp_path / "site"
+    site_db = postgres_url_for_path(site_root / "db")
+    monkeypatch.setenv("DATA_DIR", str(site_root))
+    for url, (data, _) in originals.items():
+        _serve(site_db, site_root, url, data, receipts[url], "2026-12-16T12:00:00Z", markdown)
+    events = materials.material_projection_page(0, **options)
+    apply_material_projection(
+        {"schema_version": 1, "target": "china", "events": events},
+        storage_factory=lambda: Storage(site_db, data_root=site_root),
+    )
+
+    def read(view):
+        return list_files(db_path=site_db, query=parse_file_list_query({"view": view}))
+
+    assert read("materials")["total"] == 1
+    assert [row["url"] for row in read("materials")["files"]] == [main]
+    assert {row["url"] for row in read("files")["files"]} == set(originals)
+    report_links = get_file_detail(db_path=site_db, url=main)["material_links"]
+    assert {(link["role"], link["url"]) for link in report_links} == {
+        ("introduction", page),
+        ("attachment", supplement),
+    }
+
+
 def test_soa_rule_replay_compares_physical_links_and_preserves_current_results(monkeypatch):
     from ai_actuarial import report_materials as materials
 
