@@ -212,8 +212,9 @@ export default function AssistantPanel({ t, lang, open, feedbackEnabled, onClose
                     href={ref.link}
                     onClick={(event) => {
                       if (!event.button && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-                        setSelectedTarget(ref.kb_id ? { kb_id: ref.kb_id, file_id: ref.file_id } : null);
-                        setOpenedFileUrl(ref.kb_id ? null : ref.file_id);
+                        const fileId = ref.file_id.length <= 1024 ? ref.file_id : null;
+                        setSelectedTarget(fileId && ref.kb_id && ref.kb_id.length <= 128 ? { kb_id: ref.kb_id, file_id: fileId } : null);
+                        setOpenedFileUrl(ref.kb_id ? null : fileId);
                       }
                     }}
                   >

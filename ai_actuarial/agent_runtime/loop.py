@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -544,6 +545,7 @@ def run(
     source_options: Callable[[], list[dict]] | None = None,
     site_context: str | None = None,
     can_render_evidence: Callable[[str], bool] | None = None,
+    allow_chat: bool = False,
 ) -> RunResult:
     trace: list[ToolTrace] = []
     evidence: set[str] = set()
@@ -748,18 +750,18 @@ def run(
 
     prompt_data = {
         "instruction": (
-            "Choose an enabled skill from the question. Return exactly one JSON object with "
+            "Choose how to handle the question. Return exactly one JSON object with "
             "one of these exact shapes, including the action field and no extra or omitted fields: "
             '{"action":"call","skill_id":"<enabled skill>","tool_id":"<tool>","args":{}}; '
             '{"action":"finish","answer":"<answer>","evidence_ids":["<observed ID>"]}; '
             '{"action":"finish","answer":"<answer>","evidence_ids":["<finder ID>"],"catalog_only":true}; '
             '{"action":"clarify","question":"<question>"}; or '
             '{"action":"clarify","question":"<question>","blocking_input":"<missing fact>","blocking_reason":"<why it blocks useful work>"}. '
-            "Always set action to call, finish, or clarify, and fill call args to the tool schema. "
+            "Fill call args to the tool schema. "
             "Choose one useful next action from the observations. A short, unscoped question about "
             "what materials the site has is an inventory request: search the catalog "
             "and stop once a relevant match is available. Use catalog_only when answering an "
-            "inventory question with observed finder IDs. For factual topic questions or a named "
+            "inventory question with observed finder IDs. When using site tools for a topic or a named "
             "report, use a matching validated selected/opened target or find a permitted document "
             "and read its body using only that exact target; never guess a KB ID from a URL or title. "
             "Catalog metadata is a scoped fallback, not body evidence. After not_found or unavailable, "
@@ -780,6 +782,15 @@ def run(
     }
     if site_context:
         prompt_data["site_context"] = site_context
+    if allow_chat:
+        prompt_data["instruction"] += (
+            ' Exception for the first decision: return exactly {"action":"chat"} for an '
+            "open-ended professional question or request for external resources, for example "
+            "有什么关于精算的GitHub么, actuarial GitHub projects, or IFRS 17 modeling methods. "
+            "Use site tools for website usage, feedback, the site's holdings, publication "
+            "updates or a particular report. A prior file selection is only a reference for "
+            "questions about that file."
+        )
     if body_tool_ids & described_tools:
         prompt_data["instruction"] += (
             " For document_research body findings, finish with action, answer, evidence_ids, and "
@@ -824,7 +835,7 @@ def run(
     prompt = json.dumps(prompt_data, ensure_ascii=False)
     source_restricted: bool | None = None
     try:
-        for _ in range(10):
+        for step in range(10):
             must_finish_body = (
                 site_context is not None
                 and bool(document_sections)
@@ -996,6 +1007,8 @@ def run(
                 if prior_partial is not None:
                     return keep_partial()
                 return result("", "error", "INVALID_MODEL_RESPONSE")
+            if allow_chat and step == 0 and action == {"action": "chat"}:
+                return replace(result("", "available", kind="finish"), route_to_chat=True)
             if (
                 must_finish_body
                 and {"evidence_ids", "findings"} <= action.keys()

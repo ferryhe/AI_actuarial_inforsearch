@@ -113,6 +113,7 @@ class RunResult:
     kind: Literal["finish", "clarify", "error"] = "error"
     verified_quote: tuple[str, str] | None = None
     model_budget_exhausted: bool = False
+    route_to_chat: bool = False
 
 
 class RunContext:
