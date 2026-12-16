@@ -641,6 +641,7 @@ class AssistantFeature:
                 verified_target = None
                 return None
 
+            chat_scopes = {"chat.query", "files.read", "markdown.read"}
             runtime = run(
                 message=message,
                 locale=locale,
@@ -663,7 +664,103 @@ class AssistantFeature:
                 source_options=lambda: storage.get_source_options(include_empty=True),
                 site_context="the current AI Actuarial InfoSearch site and its permitted holdings",
                 can_render_evidence=lambda item: item in help_answers or item in resource_answers,
+                allow_chat=chat_scopes <= initial_scopes,
             )
+            if runtime.route_to_chat:
+                try:
+                    context.remaining()
+                    current, scopes = refresh_authorization()
+                    if _identity(current) != initial_identity or not chat_scopes <= scopes:
+                        raise PermissionError()
+                    permitted = set(permitted_kbs(request, auth)) & set(
+                        permitted_kbs(request, current)
+                    )
+                    if not permitted:
+                        raise chat.ChatApiError("No permitted Chat knowledge base", status_code=404)
+                    available = chat.list_knowledge_bases(db_path=database, auth=current)["data"][
+                        "knowledge_bases"
+                    ]
+                    kb_ids = [
+                        kb["kb_id"]
+                        for kb in available
+                        if kb["kb_id"] in permitted and kb.get("usable") is not False
+                    ]
+                    agentic = "ai" in kb_ids
+                    if (
+                        not agentic
+                        and len(kb_ids) > 1
+                        and any(kb["kb_id"] in kb_ids and "usable" not in kb for kb in available)
+                    ):
+                        # Standard validates every selected index before searching any of them.
+                        statuses = chat.list_knowledge_bases(db_path=database)["data"][
+                            "knowledge_bases"
+                        ]
+                        usable_ids = {kb["kb_id"] for kb in statuses if kb.get("usable")}
+                        kb_ids = [kb_id for kb_id in kb_ids if kb_id in usable_ids]
+                    if not kb_ids:
+                        raise chat.ChatApiError("No available Chat knowledge base", status_code=404)
+                    context.remaining()
+                    result, _ = chat.query_chat(
+                        db_path=database,
+                        request=request,
+                        auth=current,
+                        payload={
+                            "message": message,
+                            "mode": "expert",
+                            "rag_mode": "agentic" if agentic else "standard",
+                            "kb_ids": ["ai"] if agentic else kb_ids,
+                        },
+                        prepaid_session=(principal, session_update),
+                    )
+                    context.remaining()
+                    current, scopes = refresh_authorization()
+                    used_kbs = {"ai"} if agentic else set(kb_ids)
+                    if (
+                        _identity(current) != initial_identity
+                        or not chat_scopes <= scopes
+                        or not used_kbs <= set(permitted_kbs(request, current))
+                    ):
+                        raise PermissionError()
+                except (PermissionError, TimeoutError, chat.ChatApiError) as exc:
+                    if isinstance(exc, PermissionError):
+                        code = "SCOPE_REVOKED"
+                    elif isinstance(exc, TimeoutError) or exc.status_code == 504:
+                        code = "ASSISTANT_TIMEOUT"
+                    elif exc.status_code == 404:
+                        code = "CHAT_KB_UNAVAILABLE"
+                    else:
+                        code = "CHAT_UNAVAILABLE"
+                    runtime = replace(runtime, availability="error", error_code=code, kind="error")
+                    return Outcome(self._response(runtime, locale), runtime, session_update)
+                data = result["data"]
+                runtime = replace(
+                    runtime,
+                    answer=(
+                        "Chat 没有在选定的知识库中找到与这个问题相关的资料。"
+                        if locale.startswith("zh") and data["metadata"]["no_results"]
+                        else data["response"]
+                    ),
+                )
+                response = self._response(runtime, locale)
+                response.citations = [
+                    SourceCitation(
+                        source_type="kb",
+                        file_id=chat._file_lookup_url(ref["source_url"]),
+                        kb_id=ref["kb_id"],
+                        section_id=str(ref.get("chunk_id") or ""),
+                        title=chat._reference_display_name(ref),
+                        link=ref["file_detail_url"],
+                    )
+                    for ref in data["citations"]
+                    if ref.get("kb_id") in used_kbs
+                    and ref.get("source_url")
+                    and str(ref.get("file_detail_url") or "").startswith("/file-detail?url=")
+                ]
+                if initial_accepted_target is not None:
+                    target = revalidate_target(initial_accepted_target)
+                    if target is not None:
+                        response.selected_target = target.model_dump()
+                return Outcome(response, runtime, session_update)
             partial_prefix = None
             cited_partial_ids = runtime.evidence_ids if runtime.error_code == "NO_EVIDENCE" else ()
             preserve_cited_partial = bool(cited_partial_ids)
@@ -1222,6 +1319,14 @@ class AssistantFeature:
             "NO_EVIDENCE": (
                 "没有可核验的当前证据；请缩小问题范围或打开资料原文。",
                 "No current evidence was found. Narrow the question or open the source file.",
+            ),
+            "CHAT_KB_UNAVAILABLE": (
+                "当前没有可供小助手通过 Chat 查询的知识库。",
+                "No Chat knowledge base is currently available to the assistant.",
+            ),
+            "CHAT_UNAVAILABLE": (
+                "Chat 暂时无法回答，请稍后重试。",
+                "Chat could not answer right now. Please retry later.",
             ),
             "ASSISTANT_SKILLS_NOT_READY": (
                 "助手暂未就绪。你可以先查阅使用指南。",

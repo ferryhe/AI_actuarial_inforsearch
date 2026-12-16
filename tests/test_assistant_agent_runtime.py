@@ -647,6 +647,145 @@ def host_fixture(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "mode", ["agentic", "standard", "revoked", "no_results", "not_permitted", "target_removed"]
+)
+def test_professional_question_uses_shared_chat_with_one_quota(host_fixture, mode):
+    from ai_actuarial.api.services import agentic_rag
+    from ai_actuarial.chatbot import exceptions
+
+    state = host_fixture
+    auth = AuthContext(
+        {"subject": "reader", "group_name": "registered", "_email_user": {"id": 7}},
+        frozenset({"chat.query", "files.read", "markdown.read"}),
+    )
+    current_auth = auth
+    state.request.app.state.assistant_public_kb_ids = (
+        [] if mode == "not_permitted" else ["ai", "public", "incompatible"]
+    )
+    state.request.app.state.assistant_staff_kb_ids = ["staff"]
+    state.monkeypatch.setattr(host.deps, "get_auth_context", lambda request: current_auth)
+
+    def list_kbs(*, db_path, auth=None):
+        assert db_path == "test-db" and mode != "not_permitted"
+        if auth is None:
+            assert mode == "standard"
+            rows = [
+                {"kb_id": "public", "usable": True},
+                {"kb_id": "incompatible", "usable": False},
+                {"kb_id": "staff", "usable": True},
+            ]
+        else:
+            rows = [
+                {"kb_id": "ai", "usable": mode != "standard"},
+                {"kb_id": "public"},
+                {"kb_id": "incompatible"},
+                {"kb_id": "staff"},
+            ]
+        return {"data": {"knowledge_bases": rows}}
+
+    state.monkeypatch.setattr(host.chat, "list_knowledge_bases", list_kbs)
+    question = "有什么关于精算的github么"
+    link = "https://example.test/actuarial-repositories"
+    expected_kb = "public" if mode == "standard" else "ai"
+    ref = {"kb_id": expected_kb, "file_url": link, "title": "Actuarial projects"}
+    target = host.SelectedTarget(kb_id="public", file_id="https://example.test/report.pdf")
+    target_exists = True
+
+    class ChatStorage(host.chat.Storage):
+        class _conn:
+            @staticmethod
+            def execute(sql, params):
+                if "FROM rag_kb_files" in sql:
+                    assert params == (target.kb_id, target.file_id)
+                    row = (target.file_id, "Selected report", None, None) if target_exists else None
+                    return SimpleNamespace(fetchone=lambda: row)
+                if "FROM files" in sql:
+                    return SimpleNamespace(fetchall=lambda: [(link, "Actuarial projects", "a.pdf")])
+                assert "FROM rag_knowledge_bases" in sql
+                return SimpleNamespace(fetchone=lambda: ("AI",))
+
+    class Retriever:
+        def __init__(self, *_):
+            pass
+
+        def retrieve(self, query, kb_ids):
+            assert query == question and kb_ids == [expected_kb]
+            return [{"metadata": ref, "content": "Repository list."}]
+
+    class Model:
+        def __init__(self, *_, **__):
+            pass
+
+        def generate_response(self, query, chunks, mode, conversation_history):
+            nonlocal current_auth, target_exists
+            assert query == question and mode == "expert" and not conversation_history
+            assert chunks[0]["content"] == "Repository list."
+            if revoke_after_chat:
+                current_auth = replace(auth, permissions=frozenset({"chat.query"}))
+            target_exists = preserve_target
+            return "可以参考这份精算项目清单。"
+
+    revoke_after_chat = mode == "revoked"
+    preserve_target = mode != "target_removed"
+    state.monkeypatch.setattr(host.chat, "Storage", ChatStorage)
+    state.monkeypatch.setattr(
+        host.chat,
+        "_full_chat_modules",
+        lambda: {
+            "config": SimpleNamespace(
+                ChatbotConfig=SimpleNamespace(from_config=lambda **_: SimpleNamespace(model="fake"))
+            ),
+            "conversation": SimpleNamespace(
+                ConversationManager=lambda *_: pytest.fail("Chat history must stay untouched")
+            ),
+            "exceptions": exceptions,
+            "retrieval": SimpleNamespace(RAGRetriever=Retriever),
+            "llm": SimpleNamespace(LLMClient=Model),
+        },
+    )
+    state.monkeypatch.setattr(host.chat, "_agentic_source_fallback_reason", lambda *_, **__: None)
+
+    def lookup(*, db_path, payload):
+        assert db_path == "test-db"
+        assert payload == {"query": question, "kb_id": "ai", "limit": 10}
+        return {"evidence": [] if mode == "no_results" else [{**ref, "text": "Repository list."}]}
+
+    state.monkeypatch.setattr(agentic_rag, "chat_agentic_rag", lookup)
+    model, calls = scripted(action(action="chat"))
+    outcome = state.feature.query(
+        request=state.request,
+        auth=auth,
+        locale="zh",
+        message=question,
+        model=model,
+        selected_target=target if mode != "not_permitted" else None,
+    )
+    assert len(calls) == 1 and state.quota == [{"user_id": 7}]
+    assert '{"action":"chat"}' in json.loads(calls[0][0]["prompt"])["instruction"]
+    expect_target = mode not in {"not_permitted", "revoked", "target_removed"}
+    assert outcome.response.selected_target == (target.model_dump() if expect_target else None)
+    if mode == "not_permitted":
+        assert outcome.response.error_code == "CHAT_KB_UNAVAILABLE"
+        assert not outcome.response.citations
+    elif revoke_after_chat:
+        assert outcome.response.error_code == "SCOPE_REVOKED"
+        assert not outcome.response.citations
+        assert "项目清单" not in outcome.response.answer
+    elif mode == "no_results":
+        assert outcome.response.intent == "answer"
+        assert "没有在选定的知识库中找到" in outcome.response.answer
+        assert not outcome.response.citations
+    else:
+        assert outcome.response.intent == "answer"
+        assert outcome.response.answer == "可以参考这份精算项目清单。"
+        assert len(outcome.response.citations) == 1
+        citation = outcome.response.citations[0]
+        assert citation.kb_id == expected_kb and citation.file_id == link
+        assert citation.title == "Actuarial projects"
+        assert citation.link.startswith("/file-detail?url=")
+
+
 def test_opened_catalog_file_requires_current_body_permission_and_membership(host_fixture):
     state = host_fixture
     url = "https://example.test/report.pdf"

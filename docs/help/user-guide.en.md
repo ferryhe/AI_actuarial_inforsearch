@@ -2,7 +2,7 @@
 doc_id: user-guide-en
 language: en
 title: AI Actuarial Info Search — User Guide
-source_version: 1.1.5
+source_version: 1.1.6
 ---
 
 # User Guide
@@ -37,7 +37,9 @@ Open a file from Database to see its title, source, category, summary, keywords,
 
 ## Knowledge bases and current Chat {#knowledge-chat}
 
-Open **Knowledge Bases** to see available knowledge bases and their readiness. Users with catalog management or task permissions may see additional setup and processing controls. Open **Chat** to ask a question after choosing an available knowledge base and response mode. A category's **Ask AI** link opens Chat with the category's dedicated knowledge base when one is ready. Chat results may include cited source documents. When enabled, the floating website assistant answers usage questions, searches public directory metadata and summaries, and reads only KBs allowed by the server for your identity. Seeing a KB in the list does not grant assistant access. Staff KBs require an authenticated operator or administrator. Directory summaries do not establish body conclusions. KB answers cite actual body excerpts and the version being served; an earlier serving version is labeled. Missing evidence or unavailable indexes are reported explicitly.
+Open **Knowledge Bases** to see available knowledge bases and their readiness. Users with catalog management or task permissions may see additional setup and processing controls. Open **Chat** to ask a question after choosing an available knowledge base and response mode. A category's **Ask AI** link opens Chat with the category's dedicated knowledge base when one is ready. Chat results may include cited source documents. When enabled, the floating website assistant answers usage questions, searches public directory metadata and summaries, and reads only KBs allowed by the server for your identity. Seeing a KB in the list does not grant assistant access. Staff KBs require an authenticated operator or administrator. Directory summaries do not establish body conclusions. Answers about a specific document cite body excerpts and the version being served; an earlier serving version is labeled. Missing evidence or unavailable indexes are reported explicitly.
+
+For professional questions, such as how an actuarial method works or which open-source projects to explore, the assistant automatically uses Chat. The answer and any available citations appear in the same panel. When the AI knowledge base is available to the assistant, it uses the same defaults as Chat, with Agentic retrieval and expert mode. Select a citation to open the file details. Each question counts once toward your daily AI quota and stays out of Chat history. The assistant searches only the knowledge bases it can access for your account.
 
 ## Account and quota {#account-quota}
 

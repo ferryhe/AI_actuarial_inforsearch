@@ -79,6 +79,23 @@ it("forced feedback classification remains an editable original draft until conf
   expect(apiPost.mock.calls.map((call) => call[0])).toEqual(["/api/assistant/v1/query", "/api/feedback", "/api/feedback"]);
 });
 
+it("renders a Chat answer and source inside the assistant from a single request", async () => {
+  const fileId = "https://example.test/actuarial-repositories";
+  const link = "/file-detail?url=" + encodeURIComponent(fileId);
+  apiPost.mockResolvedValue({
+    ...reply("answer"),
+    answer: "可以参考这份精算项目清单。",
+    citations: [{ source_type: "kb", file_id: fileId, section_id: "repo-list", kb_id: "ai", title: "Actuarial projects", link, source_version: null, source_date: null, stale: false }],
+  });
+  show(false, "zh"); question("有什么关于精算的github么");
+  expect(await screen.findByText("可以参考这份精算项目清单。")).toBeVisible();
+  const source = screen.getByRole("link", { name: /Actuarial projects/ });
+  expect(source).toHaveAttribute("href", link);
+  expect(apiPost).toHaveBeenCalledTimes(1);
+  expect(apiPost.mock.calls[0][0]).toBe("/api/assistant/v1/query");
+  expect(navigate).not.toHaveBeenCalled();
+});
+
 it("cancel and Q&A never call feedback", async () => {
   apiPost.mockResolvedValueOnce(reply()).mockResolvedValueOnce(reply("knowledge"));
   show(); question();

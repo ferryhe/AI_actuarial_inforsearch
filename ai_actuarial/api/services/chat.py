@@ -1634,7 +1634,12 @@ def _processing_failure_error() -> ChatApiError:
 
 
 def query_chat(
-    *, db_path: str, request, auth: AuthContext, payload: dict[str, Any]
+    *,
+    db_path: str,
+    request,
+    auth: AuthContext,
+    payload: dict[str, Any],
+    prepaid_session: tuple[str, SessionUpdate | None] | None = None,
 ) -> tuple[dict[str, Any], SessionUpdate | None]:
     if not isinstance(payload, dict):
         raise ChatApiError("Invalid or missing JSON body", status_code=400)
@@ -1704,12 +1709,14 @@ def query_chat(
 
     modules = _full_chat_modules()
 
-    user_id, session_update = _resolve_chat_user(request, auth)
+    # The Assistant has already resolved identity and charged the quota for this turn.
+    user_id, session_update = prepaid_session or _resolve_chat_user(request, auth)
     storage = Storage(db_path)
     user_message_id: str | None = None
     exceptions = modules["exceptions"]
     try:
-        _enforce_chat_quota(storage=storage, request=request, auth=auth)
+        if prepaid_session is None:
+            _enforce_chat_quota(storage=storage, request=request, auth=auth)
         config_error: ValueError | SitesConfigError | None = None
         config_class = modules["config"].ChatbotConfig
         load_unvalidated = getattr(config_class, "load_unvalidated", None)
@@ -1733,7 +1740,11 @@ def query_chat(
                     validate_config()
                 except ValueError as exc:
                     config_error = exc
-        conversation_manager = modules["conversation"].ConversationManager(storage, config)
+        conversation_manager = (
+            modules["conversation"].ConversationManager(storage, config)
+            if prepaid_session is None
+            else None
+        )
         requested_profile = _normalize_text(
             payload.get("manifest_profile") or payload.get("profile")
         )
@@ -1749,7 +1760,9 @@ def query_chat(
                 fallback_kb_id = agentic_kb_id
                 fallback_membership_filter_applied = fallback_reason == "hard_stale"
 
-        if conversation_id:
+        if conversation_manager is None:
+            conversation_id = None
+        elif conversation_id:
             conversation = conversation_manager.get_conversation(conversation_id)
             if not conversation:
                 raise ChatApiError("Conversation not found", status_code=404)
@@ -1778,7 +1791,9 @@ def query_chat(
                 },
             )
 
-        conversation = conversation_manager.get_conversation(conversation_id) or {}
+        conversation = (
+            conversation_manager.get_conversation(conversation_id) if conversation_manager else None
+        ) or {}
         conversation_metadata = conversation.get("metadata")
         conversation_metadata = (
             conversation_metadata if isinstance(conversation_metadata, dict) else {}
@@ -1839,12 +1854,13 @@ def query_chat(
 
         turn_payload = dict(payload)
         turn_payload["document_scope"] = effective_document_scope
-        user_message_id = conversation_manager.add_message(
-            conversation_id,
-            "user",
-            message,
-            metadata=_turn_metadata(turn_payload, "pending"),
-        )
+        if conversation_manager is not None:
+            user_message_id = conversation_manager.add_message(
+                conversation_id,
+                "user",
+                message,
+                metadata=_turn_metadata(turn_payload, "pending"),
+            )
         if scope_mismatch:
             raise ChatApiError(
                 "The supplied document content does not match this conversation's document scope.",
@@ -1875,7 +1891,9 @@ def query_chat(
                     },
                 },
             )
-        if document_scope_supplied or effective_document_scope or stored_scope_present:
+        if conversation_manager and (
+            document_scope_supplied or effective_document_scope or stored_scope_present
+        ):
             _save_conversation_document_scope(
                 storage,
                 conversation_id=conversation_id,
@@ -1895,7 +1913,9 @@ def query_chat(
                 type(config_error).__name__,
             )
             raise _provider_configuration_error() from config_error
-        conversation_history = conversation_manager.get_context(conversation_id)
+        conversation_history = (
+            conversation_manager.get_context(conversation_id) if conversation_manager else []
+        )
         if direct_document_requested and not has_document_content:
             raise ChatApiError(
                 "The selected document has no usable Markdown content.",
@@ -1998,13 +2018,15 @@ def query_chat(
                 "kb_id": agentic_response.get("kb_id") or agentic_kb_id,
                 "profile": agentic_response.get("profile"),
             }
-            message_id = conversation_manager.add_message(
-                conversation_id,
-                "assistant",
-                response_text,
-                citations=citations,
-                metadata=assistant_metadata,
-            )
+            message_id = None
+            if conversation_manager is not None:
+                message_id = conversation_manager.add_message(
+                    conversation_id,
+                    "assistant",
+                    response_text,
+                    citations=citations,
+                    metadata=assistant_metadata,
+                )
             _mark_turn(storage, user_message_id, _turn_metadata(turn_payload, "succeeded"))
             return {
                 "success": True,
@@ -2296,13 +2318,15 @@ def query_chat(
             "context_truncated": context_notice["context_truncated"],
             "context_notice": context_notice,
         }
-        message_id = conversation_manager.add_message(
-            conversation_id,
-            "assistant",
-            response_text,
-            citations=citations,
-            metadata=assistant_metadata,
-        )
+        message_id = None
+        if conversation_manager is not None:
+            message_id = conversation_manager.add_message(
+                conversation_id,
+                "assistant",
+                response_text,
+                citations=citations,
+                metadata=assistant_metadata,
+            )
         _mark_turn(storage, user_message_id, _turn_metadata(turn_payload, "succeeded"))
 
         return {
