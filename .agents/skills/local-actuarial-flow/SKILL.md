@@ -42,6 +42,8 @@ CIA、CCA 与法国站只在尚未处理的 frontier 后缀中稳定优先有效
 
 只有 Hub 有序 `categories[0].key == "AI"` 且 `source_primary_category == "AI"` 的精确版本可进入 China/Overseas AI serving bucket。第二至第四类及其原始证据保留顺序并随目标 metadata 保存；不得因为任一后续类别是 AI 就发布，也不得改写 Hub primary metadata 来取得发布资格。实时文章、缓存对象、历史查询/count、目标 payload 与 pending retry 必须使用同一首类规则。
 
+人物获奖、受表彰或获奖学金的公告及人物报道，如果正文主要介绍获奖者或其履历，首类填 `Other`。AI 可作为有正文证据的次类。以 AI 方法、应用或研究发现为主体的资料按正文分类，即使提到获奖。
+
 Hub reader 会原样返回既有注释；少数历史注释的首类 `evidence` 为空。只在精确版本/Markdown/result-digest 绑定已验证的既有记录回填或重试时保留这个空数组，不得补造引文。新生成或新写入的分类仍必须有 1–3 条通过 Markdown 核验的引文，后续类别也必须有证据。
 
 目标 `files.published_time` 只投影已验证 `date_facts.publication_date.value`，保留 year/month/day 精度。Hub 的日期语义名为 `publication`、`revision`、`document_version`；原样保留这些字段，但只从 `publication_date` 槽位投影。unknown/null 保持新记录的日期为空，不用 revision、document-version、事件、crawl 或 HTTP Last-Modified 回退。对现存文件做 metadata backfill 时保留原 zh/en 包和 extra fields；Hub 日期 unknown 时保留已有目标日期并报告为未验证的 legacy 值。回填与清理命令、exact manifest 及 resumable index/Ready 合同见 [本机运行指南](references/runtime.zh-CN.md)。
