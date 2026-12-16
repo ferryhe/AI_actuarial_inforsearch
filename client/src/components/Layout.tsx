@@ -18,6 +18,7 @@ import {
   UserCircle2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import SiteFooter from "@/components/SiteFooter";
 import { useTheme } from "@/hooks/use-theme";
 import { useI18n } from "@/hooks/use-i18n";
 import { useState, createContext, useContext, useRef } from "react";
@@ -214,6 +215,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
               {children}
             </div>
           </main>
+          <SiteFooter />
         </div>
       </div>
     </I18nContext.Provider>
