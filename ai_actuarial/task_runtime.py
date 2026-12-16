@@ -1921,25 +1921,37 @@ class NativeTaskRuntime:
                 "invalid_selector: rag_indexing requires contract_version=1, "
                 "expected_binding_snapshot_fingerprint, and embedding_identity_key"
             )
-        resolve_kb_bound_chunks(
-            storage,
-            kb_id,
-            file_urls=file_urls if file_urls else None,
-        )
         task_progress = self._progress_callback(task_id)
+        lock_key = "hashtextextended(current_schema() || ':native_kb_index', 0)"
         try:
-            result = build_kb_index(
-                storage=storage,
-                kb_id=kb_id,
-                expected_binding_snapshot_fingerprint=expected,
-                embedding_identity_key=identity_key,
-                force_rebuild=force_rebuild,
-                config=manager.config,
-                stop_check=lambda: self._stop_requested(task_id),
-                progress_callback=lambda message, current, total: task_progress(
-                    current, total, message
-                ),
-            )
+            while not storage._conn.execute(f"SELECT pg_try_advisory_lock({lock_key})").fetchone()[
+                0
+            ]:
+                if self._stop_requested(task_id):
+                    raise KBIndexStopped
+                time.sleep(0.25)
+            try:
+                if self._stop_requested(task_id):
+                    raise KBIndexStopped
+                resolve_kb_bound_chunks(
+                    storage,
+                    kb_id,
+                    file_urls=file_urls if file_urls else None,
+                )
+                result = build_kb_index(
+                    storage=storage,
+                    kb_id=kb_id,
+                    expected_binding_snapshot_fingerprint=expected,
+                    embedding_identity_key=identity_key,
+                    force_rebuild=force_rebuild,
+                    config=manager.config,
+                    stop_check=lambda: self._stop_requested(task_id),
+                    progress_callback=lambda message, current, total: task_progress(
+                        current, total, message
+                    ),
+                )
+            finally:
+                storage._conn.execute(f"SELECT pg_advisory_unlock({lock_key})")
         except KBIndexStopped:
             return CollectionResult(
                 success=False,

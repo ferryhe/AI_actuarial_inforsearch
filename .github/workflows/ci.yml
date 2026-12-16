@@ -77,22 +77,8 @@ jobs:
   quality-gate:
     needs: dead-code-symbols
     runs-on: ubuntu-24.04
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_DB: ai_actuarial_test
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d ai_actuarial_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     env:
-      POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/ai_actuarial_test
+      POSTGRES_TEST_URL: postgresql://postgres:postgres@127.0.0.1:55432/ai_actuarial_test
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -113,11 +99,19 @@ jobs:
           node-version: '20.19.0'
           cache: npm
 
-      - name: Install quality dependencies
+      - &postgres16
+        name: Start isolated PostgreSQL 16
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-client-16
-          pg_dump --version | grep -E '^pg_dump \(PostgreSQL\) 16\.'
+          sudo apt-get install -y postgresql-16 postgresql-client-16
+          sudo pg_createcluster 16 ci --port 55432 --start
+          sudo -u postgres psql -p 55432 -v ON_ERROR_STOP=1 -c "ALTER USER postgres PASSWORD 'postgres'" -c "CREATE DATABASE ai_actuarial_test"
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/pg_dump --version | grep -E '^pg_dump \(PostgreSQL\) 16\.'
+          psql "$POSTGRES_TEST_URL" -Atc 'SHOW server_version' | grep -E '^16\.'
+
+      - name: Install quality dependencies
+        run: |
           npm ci
           python -m pip install --upgrade pip
           python - <<'PY'
@@ -190,22 +184,8 @@ jobs:
   python-smoke:
     needs: dead-code-symbols
     runs-on: ubuntu-24.04
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_DB: ai_actuarial_test
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d ai_actuarial_test"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     env:
-      POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/ai_actuarial_test
+      POSTGRES_TEST_URL: postgresql://postgres:postgres@127.0.0.1:55432/ai_actuarial_test
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -220,11 +200,10 @@ jobs:
             requirements-dev.txt
             pyproject.toml
 
+      - *postgres16
+
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y postgresql-client-16
-          pg_dump --version | grep -E '^pg_dump \(PostgreSQL\) 16\.'
           python -m pip install --upgrade pip
           python - <<'PY'
           from pathlib import Path

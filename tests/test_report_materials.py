@@ -2290,6 +2290,47 @@ def test_material_falls_back_to_bound_current_markdown_and_respects_permissions(
         assert client.get(materials_url).json()["total"] == 0
 
 
+def test_report_list_reuses_verified_original_checksum_until_identity_changes(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from ai_actuarial import report_material_site
+
+    download_dir = tmp_path / "files"
+    download_dir.mkdir()
+    original = download_dir / "report.pdf"
+    original.write_bytes(b"verified")
+    digest = hashlib.sha256(b"verified").hexdigest()
+    storage = SimpleNamespace(data_root=tmp_path, _report_original_download_dir=download_dir)
+    reads = []
+    hash_file = report_material_site._sha256_file
+
+    def count_reads(path):
+        reads.append(path)
+        return hash_file(path)
+
+    monkeypatch.setattr(report_material_site, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(report_material_site, "_sha256_file", count_reads)
+
+    def readable():
+        return report_material_site.site_report_member_readable(
+            storage, str(original), digest, None, reuse_raw_checksum=True
+        )
+
+    assert readable() and readable()
+    assert len(reads) == 1
+    original.write_bytes(b"changed!")
+    assert not readable()
+    replacement = download_dir / "replacement.pdf"
+    replacement.write_bytes(b"verified")
+    replacement.replace(original)
+    assert readable()
+    original.unlink()
+    assert not readable()
+    assert len(reads) == 3
+
+
 @pytest.mark.parametrize("legacy_stdlib", [False, True])
 def test_report_raw_verification_supports_python310_stdlib(tmp_path, monkeypatch, legacy_stdlib):
     from types import SimpleNamespace

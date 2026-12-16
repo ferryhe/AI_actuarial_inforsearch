@@ -22,6 +22,8 @@ from ai_actuarial.postgres import (
 )
 from ai_actuarial.shared_auth import AuthTokenRecord, canonical_token_group
 from ai_actuarial.source_registry import (
+    JOINED_SOURCE_KEY,
+    SOURCE_JOIN,
     resolve_bookmark,
     resolve_source,
     source_fields,
@@ -32,6 +34,7 @@ from ai_actuarial.source_registry import (
 AGENTIC_READY_PUBLICATION_PROFILES = frozenset({"general", "regulation", "formula"})
 
 MAX_EMBEDDING_VECTOR_JSON_BYTES = 2_000_000
+_VISIBLE_SOURCE_FILE = "f.local_path IS NOT NULL AND f.local_path != '' AND f.deleted_at IS NULL"
 
 
 def agentic_ready_publication_matches_scope(
@@ -2814,9 +2817,19 @@ class Storage:
         return cur.fetchone()[0]
 
     def get_sources_count(self, *, exclude_urls: Iterable[str] = ()) -> int:
-        return len(self.get_source_options(exclude_urls=exclude_urls))
+        if self._schema_only:
+            return 0
+        exclusion, params = _exclude_urls(exclude_urls, "f.url")
+        where = _VISIBLE_SOURCE_FILE + (f" AND {exclusion}" if exclusion else "")
+        row = self._conn.execute(
+            f"SELECT COUNT(DISTINCT {JOINED_SOURCE_KEY}) FROM files f {SOURCE_JOIN} WHERE {where}",
+            params,
+        ).fetchone()
+        return row[0]
 
-    def _excluded_source_filter(self, sources: Iterable[str]) -> tuple[str, tuple[str, ...]]:
+    def _excluded_source_filter(
+        self, sources: Iterable[str], *, source_column: str | None = None
+    ) -> tuple[str, tuple[str, ...]]:
         sources = tuple(dict.fromkeys(source for source in sources if source))
         if not sources:
             return "", ()
@@ -2827,7 +2840,7 @@ class Storage:
             keys = tuple(
                 key for source in sources if (key := resolve_bookmark(self._conn, source)[0])
             )
-            column = source_sql()
+            column = source_column or source_sql()
         return _exclude_urls(keys, column)
 
     def get_source_options(
@@ -2844,17 +2857,17 @@ class Storage:
         if self._schema_only:
             return []
         exclusion, excluded = _exclude_urls(exclude_urls, "f.url")
-        where = "f.local_path IS NOT NULL AND f.local_path != '' AND f.deleted_at IS NULL"
+        where = _VISIBLE_SOURCE_FILE
         where += f" AND {exclusion}" if exclusion else ""
         filters, params = _timestamp_filters("f.first_seen", first_seen_from, first_seen_before)
         if source:
             key, _ = resolve_bookmark(self._conn, source)
             if not key:
                 return []
-            filters.append(f"{source_sql()} = ?")
+            filters.append(f"{JOINED_SOURCE_KEY} = ?")
             params.append(key)
         source_exclusion, excluded_keys = self._excluded_source_filter(
-            (exclude_source, *exclude_sources)
+            (exclude_source, *exclude_sources), source_column=JOINED_SOURCE_KEY
         )
         if source_exclusion:
             filters.append(source_exclusion)
@@ -2863,7 +2876,7 @@ class Storage:
             where += " AND " + " AND ".join(filters)
         rows = self._conn.execute(
             f"""
-            SELECT {source_sql()} AS canonical_key, COUNT(*) FROM files f
+            SELECT {JOINED_SOURCE_KEY} AS canonical_key, COUNT(*) FROM files f {SOURCE_JOIN}
             WHERE {where}
             GROUP BY canonical_key ORDER BY canonical_key
         """,
@@ -3396,7 +3409,9 @@ class Storage:
             ).fetchall()
             unreadable = []
             for url, path, sha, markdown, role in members:
-                if not site_report_member_readable(self, path, sha, markdown):
+                if not site_report_member_readable(
+                    self, path, sha, markdown, reuse_raw_checksum=True
+                ):
                     unreadable.append(url)
                 elif role == "introduction":
                     introduction_urls.add(url)

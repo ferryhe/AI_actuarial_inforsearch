@@ -483,6 +483,34 @@ def test_visible_counts_exact_filter_pending_and_legacy_bookmarks(storage):
     assert sum(row["hidden_or_deleted_articles"] for row in summary["raw_sources"]) == 2
 
 
+def test_source_aggregation_respects_projection_version_and_pending_override(storage, monkeypatch):
+    cas = "https://www.casact.org/overridden.pdf"
+    soa = "https://www.soa.org/stale-projection.pdf"
+    local = "file:///verified-name.pdf"
+    for url, raw in ((cas, "CAS"), (soa, "CAS"), (local, " CAS ")):
+        _upsert(storage, url, raw)
+    storage._conn.execute(
+        "INSERT INTO source_projection (url, raw_sha256, source_key) VALUES (?, ?, NULL), (?, ?, 'cas')",
+        (cas, "a" * 64, soa, "b" * 64),
+    )
+    assert [(x["source_key"], x["count"]) for x in storage.get_source_options()] == [
+        ("cas", 1),
+        ("pending", 1),
+        ("soa", 1),
+    ]
+    assert [x["source_key"] for x in storage.get_source_options(exclude_source="CAS")] == [
+        "pending",
+        "soa",
+    ]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("source totals should not enumerate source options")
+
+    monkeypatch.setattr(storage, "get_source_options", forbidden)
+    assert storage.get_sources_count() == 3
+    assert storage.get_sources_count(exclude_urls=[cas, soa, soa]) == 1
+
+
 def test_correction_apply_rerun_rollback_conflict_and_content_unchanged(storage):
     url = "https://cdn.example/article.pdf"
     _upsert(storage, url)

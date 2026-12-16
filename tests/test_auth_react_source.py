@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "client" / "src"
@@ -23,8 +24,12 @@ def test_auth_react_shell_restores_native_auth_routes_and_contracts():
     auth_errors_src = AUTH_ERRORS_TS.read_text(encoding="utf-8")
     i18n_src = I18N_TS.read_text(encoding="utf-8")
 
-    assert 'path="/login" component={Login}' in app_src
-    assert 'path="/register" component={Register}' in app_src
+    for route, page in (("login", "Login"), ("register", "Register")):
+        assert f'const {page} = lazy(() => import("@/pages/{page}"))' in app_src
+        assert re.search(
+            rf'<Route path="/{route}">\s*<RouteContent>\s*<{page} />\s*</RouteContent>\s*</Route>',
+            app_src,
+        )
     assert 'path="/profile"' in app_src
     assert 'path="/users"' in app_src
     assert "function RequirePermission" in app_src

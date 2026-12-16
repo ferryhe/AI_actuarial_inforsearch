@@ -172,49 +172,45 @@ export default function Dashboard() {
   const [, navigate] = useLocation();
   const [stats, setStats] = useState<Stats | null>(null);
   const [weekly, setWeekly] = useState<WeeklyDashboardData | null>(null);
-  const [categories, setCategories] = useState<CategoryOption[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [categories, setCategories] = useState<CategoryOption[] | null>(null);
 
   useEffect(() => {
-    Promise.allSettled([
-      apiGet<Stats>("/api/stats"),
-      loadLatestWeeklyDashboard(),
-      apiGet<CategoriesResponse>("/api/categories?mode=used"),
-    ])
-      .then(([statsResult, weeklyResult, categoriesResult]) => {
-        if (statsResult.status === "fulfilled") {
-          setStats(statsResult.value);
-        } else {
-          console.error(statsResult.reason);
-        }
-        if (weeklyResult.status === "fulfilled") {
-          setWeekly(weeklyResult.value);
-        } else {
-          console.error(weeklyResult.reason);
-          setWeekly({
-            status: "unavailable",
-            snapshot: null,
-            files: [],
-            filesUnavailable: true,
-            explanation: null,
-            explanationUnavailable: true,
-          });
-        }
-        if (categoriesResult.status === "fulfilled") {
-          setCategories(normalizeCategories(categoriesResult.value.categories));
-        } else {
-          console.error(categoriesResult.reason);
-        }
-      })
-      .finally(() => setLoading(false));
+    let active = true;
+
+    apiGet<Stats>("/api/stats")
+      .then((data) => { if (active) setStats(data); })
+      .catch(console.error);
+
+    loadLatestWeeklyDashboard()
+      .then((data) => { if (active) setWeekly(data); })
+      .catch((error) => {
+        console.error(error);
+        if (active) setWeekly({
+          status: "unavailable",
+          snapshot: null,
+          files: [],
+          filesUnavailable: true,
+          explanation: null,
+          explanationUnavailable: true,
+        });
+      });
+
+    apiGet<CategoriesResponse>("/api/categories?mode=used")
+      .then((data) => { if (active) setCategories(normalizeCategories(data.categories)); })
+      .catch((error) => {
+        console.error(error);
+        if (active) setCategories([]);
+      });
+
+    return () => { active = false; };
   }, []);
 
   const statCards = useMemo(() => [
     { icon: FileText, label: t("dashboard.original_files"), value: stats?.total_files ?? "-", color: "bg-blue-500/10 text-blue-600 dark:text-blue-400", href: "/database?view=files" },
     { icon: Building2, label: t("dashboard.sources"), value: stats?.total_sources ?? "-", color: "bg-violet-500/10 text-violet-600 dark:text-violet-400", href: "/source-portals" },
-    { icon: Tags, label: t("dashboard.categories"), value: loading ? "-" : categories.length, color: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400", href: "/categories" },
-    { icon: CalendarPlus, label: t("dashboard.this_week_count"), value: loading ? "-" : (weekly?.publicationMaterialCount ?? weekly?.publicationCount ?? "-"), color: "bg-amber-500/10 text-amber-600 dark:text-amber-400", href: "/weekly" },
-  ], [categories.length, loading, stats?.total_files, stats?.total_sources, t, weekly?.publicationCount, weekly?.publicationMaterialCount]);
+    { icon: Tags, label: t("dashboard.categories"), value: categories?.length ?? "-", color: "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400", href: "/categories" },
+    { icon: CalendarPlus, label: t("dashboard.this_week_count"), value: weekly?.publicationMaterialCount ?? weekly?.publicationCount ?? "-", color: "bg-amber-500/10 text-amber-600 dark:text-amber-400", href: "/weekly" },
+  ], [categories?.length, stats?.total_files, stats?.total_sources, t, weekly?.publicationCount, weekly?.publicationMaterialCount]);
 
   const quickActions = [
     { icon: Search, title: t("dashboard.browse_materials"), desc: t("dashboard.browse_materials_desc"), href: "/database", color: "bg-blue-500/10 text-blue-600 dark:text-blue-400" },
@@ -222,7 +218,7 @@ export default function Dashboard() {
     { icon: MessageSquare, title: t("dashboard.ask_agent"), desc: t("dashboard.ask_agent_desc"), href: "/chat", color: "bg-cyan-500/10 text-cyan-600 dark:text-cyan-400" },
   ];
 
-  const visibleCategories = categories.slice(0, 8);
+  const visibleCategories = categories?.slice(0, 8) ?? [];
 
   return (
     <div className="space-y-8">
@@ -262,7 +258,7 @@ export default function Dashboard() {
               <span className="text-xs text-primary hover:underline cursor-pointer">{t("dashboard.view_all_categories")}</span>
             </Link>
           </div>
-          {loading ? (
+          {categories === null ? (
             <div className="space-y-2">
               {[...Array(5)].map((_, i) => (
                 <div key={i} className="h-11 rounded-lg bg-muted animate-pulse" />
@@ -301,7 +297,7 @@ export default function Dashboard() {
         </section>
 
         <WeeklyDashboardSection
-          data={loading ? null : weekly}
+          data={weekly}
           lang={lang}
           t={t}
           onOpenFile={(url) => navigate(buildFileDetailPath(url, "/dashboard"))}

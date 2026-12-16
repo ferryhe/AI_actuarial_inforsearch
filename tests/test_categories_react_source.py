@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "client" / "src"
@@ -14,10 +15,12 @@ def test_categories_page_route_nav_and_permission_contracts():
     layout_src = LAYOUT_TSX.read_text(encoding="utf-8")
     authority_src = FASTAPI_AUTHORITY_TEST.read_text(encoding="utf-8")
 
-    assert 'import Categories from "@/pages/Categories"' in app_src
-    assert 'path="/categories"' in app_src
-    assert 'permission="files.read"' in app_src
-    assert "<Categories />" in app_src
+    assert 'const Categories = lazy(() => import("@/pages/Categories"))' in app_src
+    assert re.search(
+        r'<Route path="/categories">\s*<RequirePermission permission="files.read">\s*'
+        r"<Categories />\s*</RequirePermission>\s*</Route>",
+        app_src,
+    )
 
     assert 'path: "/categories"' in layout_src
     assert 'labelKey: "nav.categories"' in layout_src

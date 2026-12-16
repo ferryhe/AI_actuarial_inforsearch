@@ -293,8 +293,6 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
   const [orderBy, setOrderBy] = useState<SortField>(initialState.orderBy);
   const [orderDir, setOrderDir] = useState<SortDir>(initialState.orderDir);
 
-  // Track whether state was initialized from URL (avoid double-reset of offset)
-  const initializedRef = useRef(false);
   const fetchSeqRef = useRef(0);
   const scrollRestoreAttemptedRef = useRef(false);
 
@@ -329,14 +327,13 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
     return () => clearTimeout(timer);
   }, [query]);
 
-  useEffect(() => {
-    // Only reset offset to 0 when filters change, not on initial render
-    if (!initializedRef.current) {
-      initializedRef.current = true;
-      return;
-    }
+  const filterKey = JSON.stringify([debouncedQuery, source, category, includeDeleted, orderBy, orderDir, view]);
+  const [previousFilterKey, setPreviousFilterKey] = useState(filterKey);
+  if (filterKey !== previousFilterKey) {
+    // Commit the new filters and first page together before fetching.
+    setPreviousFilterKey(filterKey);
     setOffset(0);
-  }, [debouncedQuery, source, category, includeDeleted, orderBy, orderDir, view]);
+  }
 
   const requestState: DatabaseQueryState = {
     offset,
@@ -392,93 +389,58 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
     };
   }, []);
 
-  useEffect(() => {
-    if (!source || !sources.length) return;
-    const token = source.trim().toLowerCase();
-    const option = sources.find((item) => item.source_key === token) || sources.find((item) => item.aliases?.includes(token));
-    if (option && option.source_key !== source) setSource(option.source_key);
-  }, [source, sources]);
+  const sourceToken = source.trim().toLowerCase();
+  const selectedSource =
+    sources.find((item) => item.source_key === sourceToken)?.source_key ??
+    sources.find((item) => item.aliases?.includes(sourceToken))?.source_key ??
+    source;
+  const sourceLabel = sources.find((item) => item.source_key === selectedSource)
+    ?.[lang === "zh" ? "source_name_zh" : "source_name_en"] || source;
 
   const fetchFiles = useCallback(
-    async ({ targetOffset = offset, forceNetwork = false }: { targetOffset?: number; forceNetwork?: boolean } = {}) => {
-      const targetState: DatabaseQueryState = {
-        offset: targetOffset,
-        view,
-        query: debouncedQuery,
-        source,
-        category,
-        includeDeleted: !authLoading && canDeleteFiles && includeDeleted,
-        orderBy,
-        orderDir,
-        snapshotId: initialState.snapshotId,
-        firstSeenFrom: initialState.firstSeenFrom,
-        firstSeenBefore: initialState.firstSeenBefore,
-      };
-      const targetKey = buildFilesParams(targetState).toString();
-      const availableCached = getCachedFiles(readerScope, targetKey);
+    async ({ forceNetwork = false }: { forceNetwork?: boolean } = {}) => {
+      const availableCached = getCachedFiles(readerScope, requestKey);
       const cached = forceNetwork ? null : availableCached;
-      const isCurrentRequest = targetOffset === offset;
-
-      if (isCurrentRequest) {
-        setLoadError(false);
-        if (cached) {
-          setFiles(cached.files || []);
-          setTotal(cached.total ?? 0);
-          setLoading(false);
-        } else {
-          setLoading(true);
-        }
-      } else if (cached) {
-        return cached;
+      setLoadError(false);
+      if (cached) {
+        setFiles(cached.files || []);
+        setTotal(cached.total ?? 0);
+        setLoading(false);
+      } else {
+        setLoading(true);
       }
 
-      const requestId = isCurrentRequest ? ++fetchSeqRef.current : fetchSeqRef.current;
-
+      const requestId = ++fetchSeqRef.current;
       try {
-        const data = await apiGet<FilesResponse>(`/api/files?${targetKey}`);
-        setCachedFiles(readerScope, targetKey, data);
+        const data = await apiGet<FilesResponse>(`/api/files?${requestKey}`);
+        setCachedFiles(readerScope, requestKey, data);
 
-        if (isCurrentRequest && requestId === fetchSeqRef.current) {
+        if (requestId === fetchSeqRef.current) {
           const next = resolveCachedListLoadState<FileItem>(data, null);
           setFiles(next.files);
           setTotal(next.total);
           setLoadError(next.loadError);
         }
-
-        return data;
       } catch {
-        if (isCurrentRequest && requestId === fetchSeqRef.current) {
+        if (requestId === fetchSeqRef.current) {
           const next = resolveCachedListLoadState<FileItem>(null, availableCached);
           setFiles(next.files);
           setTotal(next.total);
           setLoadError(next.loadError);
         }
-        return null;
       } finally {
-        if (isCurrentRequest && requestId === fetchSeqRef.current) {
+        if (requestId === fetchSeqRef.current) {
           setLoading(false);
         }
       }
     },
-    [offset, debouncedQuery, source, category, authLoading, canDeleteFiles, includeDeleted, orderBy, orderDir, view, readerScope]
+    [readerScope, requestKey]
   );
 
   useEffect(() => {
     if (authLoading) return;
     void fetchFiles();
-  }, [authLoading, fetchFiles, requestKey]);
-
-  useEffect(() => {
-    if (authLoading || loading || total <= 0) return;
-    const prevOffset = offset - PAGE_SIZE;
-    const nextOffset = offset + PAGE_SIZE;
-    if (prevOffset >= 0) {
-      void fetchFiles({ targetOffset: prevOffset });
-    }
-    if (nextOffset < total) {
-      void fetchFiles({ targetOffset: nextOffset });
-    }
-  }, [authLoading, fetchFiles, loading, offset, total]);
+  }, [authLoading, fetchFiles]);
 
   useEffect(() => {
     return () => {
@@ -863,13 +825,13 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
             <label htmlFor="select-source" className="text-xs font-medium text-muted-foreground mb-1 block">{t("db.source")}</label>
             <select
               id="select-source"
-              value={source}
+              value={selectedSource}
               onChange={(e) => setSource(e.target.value)}
               className="w-full min-h-[44px] px-3 py-2 rounded-lg border border-border bg-card text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
               data-testid="select-source"
             >
               <option value="">{t("db.all_sources")}</option>
-              {source && !sources.some((item) => item.source_key === source) && <option value={source}>{lang === "zh" ? "来源筛选待确认" : "Unrecognized source filter"}</option>}
+              {selectedSource && !sources.some((item) => item.source_key === selectedSource) && <option value={selectedSource}>{lang === "zh" ? "来源筛选待确认" : "Unrecognized source filter"}</option>}
               {sources.map((s) => (
                 <option key={s.source_key} value={s.source_key}>{lang === "zh" ? s.source_name_zh : s.source_name_en}</option>
               ))}
@@ -949,7 +911,7 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
 
       <div className="flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
         <span>{t("db.showing")} {total > 0 ? offset + 1 : 0}–{Math.min(offset + PAGE_SIZE, total)} {t("db.of")} {total} {t(view === "materials" ? "db.materials" : "db.files")}</span>
-        {canSwitchView && <span>{source && (sources.find((item) => item.source_key === source)?.[lang === "zh" ? "source_name_zh" : "source_name_en"] || source)}{source && category ? " · " : ""}{categoryLabel}{(source || category) && " · "}{view === "materials" ? (t("db.grouped_materials")) : (t("db.original_files"))}</span>}
+        {canSwitchView && <span>{sourceLabel}{source && category ? " · " : ""}{categoryLabel}{(source || category) && " · "}{view === "materials" ? (t("db.grouped_materials")) : (t("db.original_files"))}</span>}
       </div>
 
       {loading ? (
