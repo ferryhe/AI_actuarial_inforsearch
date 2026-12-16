@@ -1,5 +1,8 @@
 """Read geographic coverage for visible files, grouped by original publisher."""
 
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
 from ai_actuarial.source_portals import SOURCE_PORTAL_URLS
 from ai_actuarial.source_registry import source_sql
 from ai_actuarial.storage import Storage
@@ -49,7 +52,14 @@ END
 
 
 def read_globe(
-    *, db_path: str, year: int | None, location: str, category: str, query: str, offset: int
+    *,
+    db_path: str,
+    year: int | None,
+    location: str,
+    category: str,
+    query: str,
+    offset: int,
+    period: str | None = None,
 ) -> dict[str, object]:
     portal_urls = tuple(sorted(SOURCE_PORTAL_URLS))
     excluded = ", ".join("?" for _ in portal_urls)
@@ -64,9 +74,19 @@ def read_globe(
             portal_urls,
         ).fetchall()
         years = [row[0] for row in rows if row[0] is not None]
-        selected = year if year is not None else next(iter(years), None)
-        if selected not in years:
-            return {"years": years, "year": selected, "sources": [], "total": 0, "files": []}
+        today = datetime.now(ZoneInfo("America/New_York")).date()
+        if period:
+            selected = None
+            end = today
+            start = today
+            if period == "last-7-days":
+                start -= timedelta(days=6)
+            elif period == "last-month":
+                previous_end = today.replace(day=1) - timedelta(days=1)
+                start = previous_end.replace(day=min(today.day, previous_end.day))
+        else:
+            selected = year or next(iter(years), today.year)
+            start, end = date(selected, 1, 1), date(selected, 12, 31)
 
         in_scope = "TRUE"
         scope_keys: tuple[str, ...] = ()
@@ -86,7 +106,7 @@ def read_globe(
             WITH matching AS (
                 SELECT f.id, ({_INTAKE_DATE}) AS intake_date, {source_sql()} AS publisher
                 FROM files f LEFT JOIN catalog_items c ON c.file_url = f.url
-                WHERE {visible} AND EXTRACT(YEAR FROM ({_INTAKE_DATE})) = ?
+                WHERE {visible} AND ({_INTAKE_DATE}) BETWEEN ? AND ?
                 AND (? = '' OR strpos(lower(concat_ws(' ', f.title, c.title, f.original_filename,
                     ai_json_extract(c.bilingual_metadata_json, '$.zh.title'),
                     ai_json_extract(c.bilingual_metadata_json, '$.en.title'))), lower(?)) > 0)
@@ -117,7 +137,8 @@ def read_globe(
             """,
             (
                 *portal_urls,
-                selected,
+                start,
+                end,
                 query,
                 query,
                 category,
@@ -132,6 +153,7 @@ def read_globe(
         return {
             "years": years,
             "year": selected,
+            "current_year": today.year,
             "sources": sources or [],
             "total": total,
             "files": files or [],

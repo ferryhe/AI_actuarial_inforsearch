@@ -300,7 +300,7 @@ export default function Dashboard() {
           data={weekly}
           lang={lang}
           t={t}
-          onOpenFile={(url) => navigate(buildFileDetailPath(url, "/"))}
+          onOpenFile={(url) => navigate(buildFileDetailPath(url, "/dashboard"))}
         />
       </div>
     </div>

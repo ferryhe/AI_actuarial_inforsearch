@@ -2,7 +2,7 @@
 doc_id: user-guide-en
 language: en
 title: AI Actuarial Info Search — User Guide
-source_version: 1.1.4
+source_version: 1.1.5
 ---
 
 # User Guide
@@ -11,7 +11,7 @@ This guide describes the current browsing, file, knowledge base, Chat, account, 
 
 ## Features and Dashboard {#features-dashboard}
 
-What features are available? The Dashboard at **/** shows current file, catalog and source counts, active tasks, and the latest published weekly additions when available. Use **Database** for search, **Source Updates** for source information, **Categories** for topics, **Knowledge Bases** for index status, **Chat** for questions, **Weekly** for the published update reader, **Profile** for your account and quota, and **Help and feedback** for help or suggestions. The navigation shows only entries your account can use.
+What features are available? The home page opens **Global Coverage** at **/** or **/globe**. Choose Today, Last 7 days, Past month or a year under **Collection date** (Eastern Time) to update the globe, location counts and file list together. The Dashboard at **/dashboard** shows file, source and category counts and the latest published weekly additions when available. Use **Database** for search, **Source Updates** for source information, **Categories** for topics, **Knowledge Bases** for index status, **Chat** for questions, **Weekly** for the published update reader, **Profile** for your account and quota, and **Help and feedback** for help or suggestions. The navigation shows only entries your account can use.
 
 ## Browsing and search {#browse-search}
 
@@ -45,7 +45,7 @@ Sign in or register when the deployment offers those options. Open **Profile** w
 
 ## Feedback entry {#feedback-entry}
 
-Feedback and assistant are separate, off by default. **Help and feedback** appears when either is on. Feedback alone opens an editable form. With both on, **Send a suggestion** opens it without AI. Review before submitting. A server receipt confirms success. With the assistant on, ask your question directly in the single input. It chooses the tools. A short conversation stays in this tab's memory across in-site navigation and out of Chat history. Use **Clear conversation** or refresh the page to reset it. Guide citations open the exact current section and version. Directory and KB citations open source file details. Missing help is reported, not invented. If it detects feedback, it makes an editable draft from your original text. Canceling does not submit it. Turning feedback off hides submission. **Read user guide (no AI)** and manual feedback remain available if the model fails.
+Feedback and assistant are separate, off by default. **Help and feedback** appears when either is on. Feedback alone opens an editable form. With both on, **Send a suggestion** opens it without AI. Review before submitting. A server receipt confirms success. On desktop, drag the left edge of the assistant panel or focus the divider and use the left and right arrow keys to resize it. With the assistant on, ask your question directly in the single input. It chooses the tools. A short conversation stays in this tab's memory across in-site navigation and out of Chat history. Use **Clear conversation** or refresh the page to reset it. Guide citations open the exact current section and version. Directory and KB citations open source file details. Missing help is reported, not invented. If it detects feedback, it makes an editable draft from your original text. Canceling does not submit it. Turning feedback off hides submission. **Read user guide (no AI)** and manual feedback remain available if the model fails.
 
 ## Common failures {#common-failures}
 

@@ -1,7 +1,7 @@
 import { Component, lazy, Suspense, useEffect, type ReactNode } from "react";
 import { Switch, Route, useLocation } from "wouter";
 import Layout from "@/components/Layout";
-import Dashboard from "@/pages/Dashboard";
+import Globe from "@/pages/Globe";
 import { AuthProvider, useAuth } from "@/context/AuthContext";
 import { useI18n } from "@/hooks/use-i18n";
 
@@ -10,7 +10,7 @@ const Chat = lazy(() => import("@/pages/Chat"));
 const Database = lazy(() => import("@/pages/Database"));
 const FileDetail = lazy(() => import("@/pages/FileDetail"));
 const FilePreview = lazy(() => import("@/pages/FilePreview"));
-const Globe = lazy(() => import("@/pages/Globe"));
+const Dashboard = lazy(() => import("@/pages/Dashboard"));
 const KBDetail = lazy(() => import("@/pages/KBDetail"));
 const Knowledge = lazy(() => import("@/pages/Knowledge"));
 const Login = lazy(() => import("@/pages/Login"));
@@ -113,7 +113,7 @@ function Router() {
         <Layout>
           <RouteContent>
             <Switch>
-              <Route path="/">
+              <Route path="/dashboard">
                 <RequirePermission permission="stats.read">
                   <Dashboard />
                 </RequirePermission>
@@ -121,7 +121,7 @@ function Router() {
               <Route path="/database" component={Database} />
               <Route path="/source-portals/:portalKey" component={SourcePortalDetail} />
               <Route path="/source-portals" component={SourcePortals} />
-              <Route path="/globe">
+              <Route path={/^\/(?:globe\/?)?$/}>
                 <RequirePermission permission="files.read">
                   <Globe />
                 </RequirePermission>

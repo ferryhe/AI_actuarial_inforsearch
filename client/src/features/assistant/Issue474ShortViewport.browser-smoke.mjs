@@ -34,6 +34,7 @@ async function installMocks(page, flags = { assistant_enabled: true, feedback_en
     if (url.pathname === "/api/auth/me") return route.fulfill({ json: { success: true, data: { require_auth: false, authenticated: false, user: null, permissions: ["stats.read", "files.read", "catalog.read", "chat.view", "chat.query", "chat.conversations"] } } });
     if (url.pathname === "/api/support/capabilities") return route.fulfill({ json: flags });
     if (url.pathname === "/api/chat/knowledge-bases") return route.fulfill({ json: { success: true, data: { knowledge_bases: [{ kb_id: "smoke-kb", name: "Smoke KB", availability: "ready", usable: true, serving: true }] } } });
+    if (url.pathname === "/api/globe") return route.fulfill({ json: { years: [2026], current_year: 2026, year: 2026, sources: [], files: [], total: 0 } });
     if (url.pathname === "/api/categories") return route.fulfill({ json: { categories: Array.from({ length: 8 }, (_, index) => `Sample category ${index + 1}`) } });
     if (url.pathname === "/api/chat/available-documents") return route.fulfill({ json: { data: { items: [], total: 0, offset: 0, limit: 50 } } });
     if (url.pathname === "/api/chat/query" && request.method() === "POST") {
@@ -265,6 +266,19 @@ async function runCoreCase(routePath, viewport) {
   await page.getByTestId("support-widget-trigger").waitFor({ state: "visible" });
   await openSupport(page);
   const layout = await checkLayout(page, viewport);
+  const handle = page.getByRole("separator", { name: "Resize assistant panel" });
+  assert.equal(await handle.isVisible(), !layout.modal);
+  if (!layout.modal && routePath === "/") {
+    const box = await handle.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, viewport.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(layout.left - 120, viewport.height / 2);
+    await page.mouse.up();
+    const expanded = await checkLayout(page, viewport);
+    assert.ok(expanded.width >= layout.width + 110);
+    await handle.press("ArrowRight");
+    assert.equal((await checkLayout(page, viewport)).width, expanded.width - 24);
+  }
   const answerGeometry = await checkLongAnswer(page, viewport);
   let footer = null;
   if (layout.modal) {
@@ -429,7 +443,7 @@ async function runScrollAndKeyboardCase(viewport, lang) {
     Object.defineProperty(viewport, "height", { get: () => viewport.keyboardHeight ?? window.innerHeight });
     Object.defineProperty(window, "visualViewport", { value: viewport });
   });
-  await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await page.goto(`${baseUrl}/dashboard`, { waitUntil: "domcontentloaded" });
   await page.getByTestId("category-row-7").waitFor();
   const main = page.locator("main");
   const trigger = page.getByTestId("support-widget-trigger");

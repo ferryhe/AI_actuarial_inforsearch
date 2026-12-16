@@ -35,6 +35,20 @@ export type OpenSupportPanel = "assistant" | "feedback" | null;
 
 function AssistantDialog({ open, onClose, label, children }: { open: boolean; onClose: () => void; label: string; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const { t } = useTranslation();
+  const [preferredWidth, setPreferredWidth] = useState<number>();
+  const [viewport, setViewport] = useState({ width: window.innerWidth, initial: 0 });
+  const minWidth = 300;
+  const maxWidth = Math.floor(viewport.width / 2);
+  const width = Math.min(preferredWidth ?? viewport.initial, maxWidth);
+  const resize = (value: number) => setPreferredWidth(Math.max(minWidth, Math.min(value, maxWidth)));
+
+  useLayoutEffect(() => {
+    if (!open || preferredWidth === undefined) return;
+    const style = document.documentElement.style;
+    style.setProperty("--assistant-panel-width", `${width}px`);
+    return () => { style.removeProperty("--assistant-panel-width"); };
+  }, [open, preferredWidth, width]);
 
   useLayoutEffect(() => {
     const dialog = ref.current;
@@ -47,14 +61,15 @@ function AssistantDialog({ open, onClose, label, children }: { open: boolean; on
       else dialog.showModal();
       if (focused instanceof HTMLElement && dialog.contains(focused)) focused.focus({ preventScroll: true });
     };
+    show();
     const stopWatching = watchVisualViewport((top, bottom) => {
+      if (desktop.matches) setViewport({ width: window.innerWidth, initial: dialog.offsetWidth });
       const height = bottom - top;
       dialog.style.setProperty("--assistant-viewport-top", `${top}px`);
       dialog.style.setProperty("--assistant-viewport-height", `${height}px`);
       dialog.toggleAttribute("data-compact-assistant", height < 240);
       dialog.toggleAttribute("data-compact-feedback", height < 240);
     });
-    show();
     desktop.addEventListener("change", show);
     return () => {
       desktop.removeEventListener("change", show);
@@ -79,6 +94,28 @@ function AssistantDialog({ open, onClose, label, children }: { open: boolean; on
       }}
     >
       {children}
+      <div
+        role="separator" tabIndex={0} aria-orientation="vertical" aria-controls="support-panel"
+        aria-label={t("assistant.resize")} title={t("assistant.resize")}
+        aria-valuemin={minWidth} aria-valuemax={maxWidth} aria-valuenow={width}
+        className="absolute inset-y-0 left-0 hidden w-3 touch-none select-none items-center justify-center text-muted-foreground hover:text-primary focus-visible:outline-primary lg:flex cursor-col-resize"
+        onPointerDown={(event) => {
+          if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onPointerMove={(event) => {
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) resize(window.innerWidth - event.clientX);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowLeft") resize(width + 24);
+          else if (event.key === "ArrowRight") resize(width - 24);
+          else if (event.key === "Home") resize(minWidth);
+          else if (event.key === "End") resize(maxWidth);
+          else return;
+          event.preventDefault();
+        }}
+      >
+        <span className="h-12 w-1 rounded-full bg-current" />
+      </div>
     </dialog>
   );
 }
