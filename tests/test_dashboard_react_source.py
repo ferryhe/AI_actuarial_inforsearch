@@ -8,9 +8,14 @@ def test_dashboard_uses_customer_facing_entries_not_backend_ops_statuses():
     src = DASHBOARD_TSX.read_text(encoding="utf-8")
 
     assert 'apiGet<CategoriesResponse>("/api/categories?mode=used")' in src
-    assert "Promise.allSettled" in src
+    assert 'apiGet<Stats>("/api/stats")' in src
+    assert "Promise.all" not in src
+    assert "setStats(data)" in src
+    assert "setCategories(normalizeCategories(data.categories))" in src
     assert "loadLatestWeeklyDashboard()" in src
+    assert "setWeekly(data)" in src
     assert "WeeklyDashboardSection" in src
+    assert "data={weekly}" in src
     assert "weekly?.publicationCount" in src
     assert "isThisCalendarWeek" not in src
     assert "buildFileDetailPath(url" in src
