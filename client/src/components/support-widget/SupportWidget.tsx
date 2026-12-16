@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { Component, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { MessageSquare, X } from "lucide-react";
 import { IconButton } from "@/components/a11y/IconButton";
@@ -7,19 +7,26 @@ import { apiGet } from "@/lib/api";
 import { watchVisualViewport } from "@/lib/visual-viewport";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/context/AuthContext";
-import AssistantPanel from "@/features/assistant/AssistantPanel";
 import FeedbackForm from "@/features/feedback/FeedbackForm";
 import { queryAssistant } from "@/features/assistant/transport";
 import { useLocation } from "wouter";
 
-class FeedbackLoadErrorBoundary extends Component<{ children: ReactNode; fallback: ReactNode }, { failed: boolean }> {
-  state = { failed: false };
+class AssistantModuleLoadError extends Error {}
 
-  static getDerivedStateFromError() { return { failed: true }; }
+const AssistantPanel = lazy(() => import("@/features/assistant/AssistantPanel").catch(() => {
+  throw new AssistantModuleLoadError();
+}));
+
+class SupportPanelErrorBoundary extends Component<
+  { children: ReactNode; fallback: (error: Error) => ReactNode },
+  { error: Error | null }
+> {
+  state = { error: null as Error | null };
+
+  static getDerivedStateFromError(error: Error) { return { error }; }
 
   render() {
-    if (this.state.failed) return this.props.fallback;
-    return this.props.children;
+    return this.state.error ? this.props.fallback(this.state.error) : this.props.children;
   }
 }
 
@@ -115,8 +122,9 @@ export default function SupportWidget({ onOpenChange }: { onOpenChange?: (panel:
     const hostElement = host.current;
     const anchor = fixedAnchor.current;
     if (!hostElement || !anchor) return;
-    const chatComposer = isChat ? document.querySelector<HTMLElement>("[data-chat-composer]") : null;
-    const chatSend = chatComposer?.querySelector<HTMLElement>("[data-chat-send]");
+    const page = document.querySelector("main") ?? document.body;
+    let chatComposer = isChat ? page.querySelector<HTMLElement>("[data-chat-composer]") : null;
+    let chatSend = chatComposer?.querySelector<HTMLElement>("[data-chat-send]");
 
     const updatePanelSpace = (viewportTop: number, viewportBottom: number) => {
       const triggerBounds = anchor.getBoundingClientRect();
@@ -141,8 +149,8 @@ export default function SupportWidget({ onOpenChange }: { onOpenChange?: (panel:
       const compact = open && isChat && aboveComposer - viewportTop - safeTop < 132;
       const bottom = compact ? viewportBottom - 4 : aboveComposer;
       // Leave Send and the leading part of the Chat textarea available beside the panel.
-      const compactChat = compact && chatSend;
-      const right = compactChat ? chatSend.getBoundingClientRect().left - 4 : triggerBounds.right;
+      const compactChat = compact ? chatSend : null;
+      const right = compactChat ? compactChat.getBoundingClientRect().left - 4 : triggerBounds.right;
       const next = {
         maxHeight: Math.max(0, Math.floor(bottom - viewportTop - safeTop) - 2),
         lift: Math.round(triggerBounds.top - gap - bottom),
@@ -164,8 +172,18 @@ export default function SupportWidget({ onOpenChange }: { onOpenChange?: (panel:
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updateLayout);
     resizeObserver?.observe(anchor);
     if (chatComposer) resizeObserver?.observe(chatComposer);
+    const composerObserver = isChat && !chatComposer ? new MutationObserver(() => {
+      chatComposer = page.querySelector<HTMLElement>("[data-chat-composer]");
+      if (!chatComposer) return;
+      composerObserver?.disconnect();
+      chatSend = chatComposer.querySelector<HTMLElement>("[data-chat-send]");
+      resizeObserver?.observe(chatComposer);
+      updateLayout();
+    }) : null;
+    composerObserver?.observe(page, { childList: true, subtree: true });
     window.addEventListener("scroll", updateLayout, true);
     return () => {
+      composerObserver?.disconnect();
       resizeObserver?.disconnect();
       window.removeEventListener("scroll", updateLayout, true);
       stopWatching();
@@ -223,18 +241,30 @@ export default function SupportWidget({ onOpenChange }: { onOpenChange?: (panel:
     </IconButton>
   );
   const panel = hasOpened && (
-    <FeedbackLoadErrorBoundary
+    <SupportPanelErrorBoundary
       key={loadAttempt}
-      fallback={(
+      fallback={(error) => (
         <div role="alert" className={cn("overflow-y-auto bg-card p-4 text-sm", !assistantEnabled && "w-[min(22.5rem,calc(100vw-2rem))] rounded-xl border border-border shadow-xl")}>
           {assistantEnabled && <IconButton label={t("a11y.close_feedback")} onClick={close} className="float-right"><X className="h-4 w-4" /></IconButton>}
-          <p>{t("feedback.load_error")}</p>
-          <button type="button" className="mt-3 min-h-[44px] rounded-md border border-border px-3" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>{t("feedback.retry")}</button>
+          <p>{t(assistantEnabled ? "assistant.panel_load_error" : "feedback.load_error")}</p>
+          <button type="button" className="mt-3 min-h-[44px] rounded-md border border-border px-3" onClick={() => {
+            if (error instanceof AssistantModuleLoadError) window.location.reload();
+            else setLoadAttempt((attempt) => attempt + 1);
+          }}>{t(error instanceof AssistantModuleLoadError ? "common.refresh" : "feedback.retry")}</button>
         </div>
       )}
     >
-      {assistantEnabled ? <AssistantPanel t={t} lang={lang} open={open} onClose={close} feedbackEnabled={feedbackEnabled} identity={JSON.stringify([user?.id, user?.email, permissions])} query={queryAssistant} /> : <FeedbackForm t={t} lang={lang} open={open} onClose={close} />}
-    </FeedbackLoadErrorBoundary>
+      {assistantEnabled ? (
+        <Suspense fallback={
+          <div className="flex items-center justify-between gap-3 p-4 text-sm">
+            <p role="status">{t("assistant.panel_loading")}</p>
+            <IconButton label={t("a11y.close_feedback")} onClick={close}><X className="h-4 w-4" /></IconButton>
+          </div>
+        }>
+          <AssistantPanel t={t} lang={lang} open={open} onClose={close} feedbackEnabled={feedbackEnabled} identity={JSON.stringify([user?.id, user?.email, permissions])} query={queryAssistant} />
+        </Suspense>
+      ) : <FeedbackForm t={t} lang={lang} open={open} onClose={close} />}
+    </SupportPanelErrorBoundary>
   );
 
   return (<>

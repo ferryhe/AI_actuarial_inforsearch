@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import threading
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -585,6 +587,76 @@ def test_runtime_index_stop_finishes_stopped_and_preserves_ready_index(
         )
     finally:
         storage.close()
+
+
+def test_native_index_waits_for_another_session_and_recovers_from_failure(tmp_path, monkeypatch):
+    from ai_actuarial import task_runtime
+
+    database = postgres_url_for_path(tmp_path / "concurrent-index.db")
+    first_entered = threading.Event()
+    second_waiting = threading.Event()
+    release_first = threading.Event()
+    built = []
+
+    def build(**kwargs):
+        kb_id = kwargs["kb_id"]
+        built.append(kb_id)
+        if kb_id == "first":
+            first_entered.set()
+            assert release_first.wait(10)
+            raise RuntimeError("first build failed")
+        return {"chunk_count": 3}
+
+    def stop(task_id):
+        if task_id == "second":
+            second_waiting.set()
+        return task_id == "stopped"
+
+    monkeypatch.setattr(
+        task_runtime,
+        "KnowledgeBaseManager",
+        lambda storage: SimpleNamespace(
+            config=None, get_kb=lambda kb_id: SimpleNamespace(name=kb_id)
+        ),
+    )
+    monkeypatch.setattr(task_runtime, "resolve_kb_bound_chunks", lambda *args, **kwargs: None)
+    monkeypatch.setattr(task_runtime, "build_kb_index", build)
+    runtime = NativeTaskRuntime.__new__(NativeTaskRuntime)
+    runtime._progress_callback = lambda task_id: lambda *args: None
+    runtime._stop_requested = stop
+
+    def run(connection, kb_id):
+        return runtime._run_rag_indexing(
+            kb_id,
+            connection,
+            {
+                "kb_id": kb_id,
+                "contract_version": 1,
+                "expected_binding_snapshot_fingerprint": "expected",
+                "embedding_identity_key": "expected",
+            },
+        )
+
+    with (
+        closing(Storage(database)) as first,
+        closing(Storage.open_existing(database)) as second,
+        closing(Storage.open_existing(database)) as third,
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        first_task = executor.submit(run, first, "first")
+        try:
+            assert first_entered.wait(10)
+            second_task = executor.submit(run, second, "second")
+            assert second_waiting.wait(10)
+            assert run(third, "stopped").metadata["stopped"]
+            assert built == ["first"]
+        finally:
+            release_first.set()
+
+        with pytest.raises(RuntimeError, match="first build failed"):
+            first_task.result(timeout=10)
+        assert second_task.result(timeout=10).success
+        assert built == ["first", "second"]
 
 
 def test_ready_data_requires_complete_bindings_and_exact_committed_index(tmp_path: Path) -> None:

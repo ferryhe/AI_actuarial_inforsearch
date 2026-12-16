@@ -113,7 +113,7 @@ it("fits the same assistant drawer when the visual viewport shrinks, pans, and r
   const trigger = await screen.findByTestId("support-widget-trigger");
   fireEvent.click(trigger);
   const dialog = screen.getByRole<HTMLDialogElement>("dialog", { name: "assistant.title" });
-  const input = screen.getByLabelText("assistant.message");
+  const input = await screen.findByLabelText("assistant.message");
   expect(dialog.style.getPropertyValue("--assistant-viewport-height")).toBe("844px");
   viewport.height = 152;
   viewport.dispatchEvent(new Event("resize"));
@@ -145,6 +145,22 @@ it("keeps the Chat composer slot available when the assistant launcher is below 
   expect(document.querySelector("[data-chat-support-slot]")).toContainElement(trigger);
   fireEvent.click(trigger);
   expect(screen.getByRole("dialog")).toHaveAttribute("data-compact-assistant");
+});
+
+it("moves the assistant launcher into the Chat composer after the route loads", async () => {
+  route.current = "/chat";
+  apiGet.mockResolvedValue({ feedback_enabled: true, assistant_enabled: true });
+  vi.stubGlobal("visualViewport", Object.assign(new EventTarget(), { offsetTop: 500, height: 200 }));
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.hasAttribute("data-support-fixed-anchor")) return { top: 786, bottom: 830, right: 376, height: 44 } as DOMRect;
+    return { top: 0, bottom: 0, height: 0 } as DOMRect;
+  });
+  const { rerender } = render(<><main /><SupportWidget /></>);
+  await screen.findByTestId("support-widget-trigger");
+
+  rerender(<><main><div data-chat-composer><div data-chat-support-slot /></div></main><SupportWidget /></>);
+  await waitFor(() => expect(document.querySelector("[data-chat-support-slot]"))
+    .toContainElement(screen.getByTestId("support-widget-trigger")));
 });
 
 it("lifts the launcher into the visual viewport on a page without the Chat composer", async () => {

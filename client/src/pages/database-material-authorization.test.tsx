@@ -121,40 +121,55 @@ it("skips a previous reader's material rows during initial navigation and failed
   expect(screen.queryAllByText("Previous reader material")).toHaveLength(0);
 });
 
-it("keeps an in-flight previous reader prefetch out of the next reader's page", async () => {
-  route("prefetch during reader change");
-  const previousPrefetch = deferred<{ files: ReturnType<typeof row>[]; total: number }>();
-  let previousPrefetches = 0;
-  let nextReaderPrefetches = 0;
+it("fetches adjacent pages only when a reader selects them", async () => {
+  route("reader selects next page");
+  const previousResponse = deferred<{ files: ReturnType<typeof row>[]; total: number }>();
+  const pageRequests: string[] = [];
   responds((params) => {
     const offset = params.get("offset");
-    if (reader.id === 1) {
-      if (offset === "20") {
-        previousPrefetches += 1;
-        return previousPrefetch.promise;
-      }
-      return { files: [row("Previous reader first page")], total: 21 };
-    }
-    if (offset === "20") {
-      nextReaderPrefetches += 1;
-      throw new ApiError("Adjacent page unavailable", 503);
-    }
-    return { files: [row("Current reader first page")], total: 21 };
+    pageRequests.push(`${reader.id}:${offset}`);
+    if (reader.id === 1 && offset === "20") return previousResponse.promise;
+    if (offset === "20") throw new ApiError("Next page unavailable", 503);
+    return { files: [row("First page of materials")], total: 21 };
   });
   const { rerender } = render(<Page />);
-  await screen.findAllByText("Previous reader first page");
-  await waitFor(() => expect(previousPrefetches).toBe(1));
+  await screen.findAllByText("First page of materials");
+  expect(pageRequests).toEqual(["1:0"]);
+  await userEvent.click(screen.getByTestId("button-next-page"));
+  await waitFor(() => expect(pageRequests).toEqual(["1:0", "1:20"]));
   rerender(<Page show={false} />);
 
+  route("reader selects next page");
   await changeReader({ id: 2, markdown: false });
   rerender(<Page />);
-  await screen.findAllByText("Current reader first page");
-  await waitFor(() => expect(nextReaderPrefetches).toBeGreaterThan(0));
+  await screen.findAllByText("First page of materials");
+  expect(pageRequests).toEqual(["1:0", "1:20", "2:0"]);
 
   await act(async () => {
-    previousPrefetch.resolve({ files: [row("Previous reader prefetched page")], total: 21 });
+    previousResponse.resolve({ files: [row("Previous reader next page")], total: 21 });
   });
   await userEvent.click(screen.getByTestId("button-next-page"));
   expect(await screen.findByTestId("database-load-error")).toBeInTheDocument();
-  expect(screen.queryAllByText("Previous reader prefetched page")).toHaveLength(0);
+  expect(pageRequests).toEqual(["1:0", "1:20", "2:0", "2:20"]);
+  expect(screen.queryAllByText("Previous reader next page")).toHaveLength(0);
+});
+
+it("preserves deep links and requests only the first page when a search changes", async () => {
+  route("deep link");
+  window.history.replaceState(null, "", window.location.href + "&page=2");
+  const requests: Array<[string | null, string | null]> = [];
+  responds((params) => {
+    const query = params.get("query");
+    requests.push([query, params.get("offset")]);
+    return { files: [row(query ?? "all materials")], total: 21 };
+  });
+  render(<Page />);
+  await screen.findAllByText("deep link");
+  expect(requests).toEqual([["deep link", "20"]]);
+
+  const user = userEvent.setup();
+  await user.clear(screen.getByTestId("input-search"));
+  await user.type(screen.getByTestId("input-search"), "new search");
+  await screen.findAllByText("new search");
+  expect(requests).toEqual([["deep link", "20"], ["new search", "0"]]);
 });

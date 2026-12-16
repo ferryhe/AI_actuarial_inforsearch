@@ -639,16 +639,27 @@ def source_fields(connection: Any, key: str) -> dict[str, Any]:
     }
 
 
+_WEB_SOURCE_URL = "lower(split_part(f.url, '://', 1)) IN ('http','https')"
+_SOURCE_ALIAS_MATCH = f"""
+    a.resolution_status='verified'
+    AND a.alias_kind=CASE WHEN {_WEB_SOURCE_URL} THEN 'hostname' ELSE 'name' END
+    AND a.alias_norm=CASE WHEN {_WEB_SOURCE_URL}
+        THEN lower(substring(f.url from '(?i)^https?://([^/?#:@]+)'))
+        ELSE lower(trim(COALESCE(f.source_site,''))) END
+"""
+SOURCE_JOIN = f"""
+    LEFT JOIN source_projection p ON p.url=f.url AND p.raw_sha256=f.sha256
+    LEFT JOIN source_aliases a ON p.url IS NULL AND {_SOURCE_ALIAS_MATCH}
+"""
+JOINED_SOURCE_KEY = "COALESCE(p.source_key, a.source_key, 'pending')"
+
+
 def source_sql() -> str:
-    """Equivalent to resolve_source for the app's exact SQL filtering/counting."""
-    return """COALESCE(
+    """Canonical source key for an unjoined files row."""
+    return f"""COALESCE(
         (SELECT COALESCE(p.source_key, 'pending') FROM source_projection p WHERE p.url=f.url AND p.raw_sha256=f.sha256),
-        (SELECT a.source_key FROM source_aliases a
-         WHERE a.resolution_status='verified' AND (
-           (a.alias_kind='hostname' AND lower(split_part(f.url, '://', 1)) IN ('http','https')
-            AND a.alias_norm=lower(substring(f.url from '(?i)^https?://([^/?#:@]+)')))
-           OR (a.alias_kind='name' AND lower(split_part(f.url, '://', 1)) NOT IN ('http','https')
-               AND a.alias_norm=lower(trim(COALESCE(f.source_site,'')))))), 'pending')"""
+        (SELECT a.source_key FROM source_aliases a WHERE {_SOURCE_ALIAS_MATCH}),
+        'pending')"""
 
 
 def correct_sources(

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+from functools import lru_cache
+from pathlib import Path
 
 from .content_hub import _sha256_file
 from .report_materials import _url
@@ -118,18 +121,36 @@ def _json(data):
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _local_original_matches(path, sha, download_dir):
+def _file_signature(path: Path) -> tuple[int, int, int, int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=1024)
+def _list_original_checksum(path: Path, signature: tuple[int, int, int, int, int]) -> str:
+    checksum, _ = _sha256_file(path)
+    if _file_signature(path) != signature:
+        raise OSError("report original changed during checksum verification")
+    return checksum
+
+
+def _local_original_matches(path, sha, download_dir, *, reuse_raw_checksum=False):
     from .api.services.files_write import FileWriteError, resolve_local_original_path
 
     try:
         path = resolve_local_original_path(path, download_dir=download_dir)
+        # Windows ctime is creation time, so it cannot detect a restored mtime.
+        if reuse_raw_checksum and os.name == "posix":
+            signature = _file_signature(path)
+            checksum = _list_original_checksum(path, signature)
+            return checksum == sha and _file_signature(path) == signature
         checksum, _ = _sha256_file(path)
         return checksum == sha
     except (FileWriteError, ValueError, OSError):
         return False
 
 
-def _site_raw_available(storage, local):
+def _site_raw_available(storage, local, *, reuse_raw_checksum=False):
     if not local or not local.get("local_path") or local.get("deleted_at"):
         return False
     from .api.services.files_write import _download_dir
@@ -141,11 +162,18 @@ def _site_raw_available(storage, local):
         except (ValueError, OSError):
             return False
         storage._report_original_download_dir = download_dir
-    return _local_original_matches(local["local_path"], local.get("sha256"), download_dir)
+    return _local_original_matches(
+        local["local_path"],
+        local.get("sha256"),
+        download_dir,
+        reuse_raw_checksum=reuse_raw_checksum,
+    )
 
 
-def site_report_member_readable(storage, path, sha, proof):
-    if _site_raw_available(storage, {"local_path": path, "sha256": sha}):
+def site_report_member_readable(storage, path, sha, proof, *, reuse_raw_checksum=False):
+    if _site_raw_available(
+        storage, {"local_path": path, "sha256": sha}, reuse_raw_checksum=reuse_raw_checksum
+    ):
         return True
     if not proof:
         return False
