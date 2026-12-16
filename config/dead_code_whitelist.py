@@ -48,9 +48,12 @@ SectionEvidence.index_version  # reason: Pydantic includes the Ready/Standard in
 SectionEvidence.index_stale  # reason: Pydantic includes Standard index freshness in section tool JSON.
 RecentArgs.window_days  # reason: Pydantic exposes this optional tool argument to the model and serializes it into the executor's argument dictionary.
 
+from scripts.pytest_shard import pytest_addoption, pytest_collection_finish
 from tests.test_assistant_feature_matrix import pytest_plugins as _assistant_matrix_plugins
 from tests.test_assistant_knowledge import pytest_plugins as _assistant_knowledge_plugins
 
+pytest_addoption  # reason: Pytest calls this hook to register the CI shard option.
+pytest_collection_finish  # reason: Pytest calls this hook to select the CI shard.
 _assistant_knowledge_plugins  # reason: Pytest discovers shared routing fixtures through this module variable.
 _assistant_matrix_plugins  # reason: Pytest discovers shared feedback fixtures through this module variable.
 
