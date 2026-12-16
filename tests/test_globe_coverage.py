@@ -1,6 +1,9 @@
 import json
 import os
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
@@ -17,7 +20,14 @@ def test_globe_rejects_unbounded_or_invalid_filters():
     app = FastAPI()
     app.include_router(router, prefix="/api")
     with TestClient(app) as client:
-        for params in ({"year": "all"}, {"location": "anywhere"}, {"offset": -1}, {"q": "x" * 201}):
+        for params in (
+            {"year": "all"},
+            {"period": "any"},
+            {"year": 2026, "period": "today"},
+            {"location": "anywhere"},
+            {"offset": -1},
+            {"q": "x" * 201},
+        ):
             assert client.get("/api/globe", params=params).status_code == 422
 
 
@@ -124,3 +134,26 @@ def test_globe_counts_publishers_and_pages_only_the_selected_year(tmp_path):
         assert translated["files"][0]["title_zh"] == "智能费率研究"
         assert translated["sources"][0]["count"] == 1
         assert read(q="machine learning")["files"][0]["title_en"] == "Machine learning rates"
+
+        with patch("ai_actuarial.api.services.globe.datetime") as clock:
+            clock.now.return_value = datetime(2026, 1, 1)
+            today = read(period="today")
+            clock.now.assert_called_with(ZoneInfo("America/New_York"))
+            assert today["year"] is None and today["current_year"] == 2026
+            assert today["total"] == 17
+            assert {s["location"]: s["count"] for s in today["sources"]} == {"US": 16, "CA": 1}
+            assert read(period="today", location="CA")["files"][0]["url"] == canada
+            clock.now.return_value = datetime(2026, 1, 6)
+            week = read(period="last-7-days", offset=15)
+            assert week["total"] == 18 and week["files"][-1]["url"] == previous
+            clock.now.return_value = datetime(2026, 1, 7)
+            assert read(period="last-7-days")["total"] == 17
+            clock.now.return_value = datetime(2026, 1, 31)
+            assert read(period="last-month", q="December")["total"] == 1
+            clock.now.return_value = datetime(2026, 2, 1)
+            assert read(period="last-month")["total"] == 17
+            clock.now.return_value = datetime(2026, 3, 31)
+            month = read(period="last-month")
+            assert month["total"] == 1 and month["files"][0]["url"] == unknown
+            empty = read(period="today")
+            assert empty["sources"] == empty["files"] == [] and empty["total"] == 0

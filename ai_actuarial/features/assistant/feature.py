@@ -1108,7 +1108,7 @@ class AssistantFeature:
                             pass
                     if weekly_access and has_snapshot:
                         dashboard_entry = (
-                            "首页显示周报卡片时，也可点击‘查看全部’进入周报页。"
+                            "仪表盘显示周报卡片时，也可点击‘查看全部’进入周报页。"
                             if locale.startswith("zh")
                             else "If the Dashboard shows the weekly card, its View all link also opens Weekly. "
                         )

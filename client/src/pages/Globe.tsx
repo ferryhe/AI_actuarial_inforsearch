@@ -10,6 +10,7 @@ import { buildFileDetailPath, useRawSearchParams } from "@/lib/navigation";
 type GlobeData = {
   years: number[];
   year: number | null;
+  current_year: number;
   sources: { key: string; name_en: string | null; name_zh: string | null; location: string; count: number }[];
   files: {
     url: string; title: string; title_zh?: string | null; title_en?: string | null;
@@ -19,18 +20,20 @@ type GlobeData = {
 };
 
 const PAGE_SIZE = 15;
+const PERIODS = ["today", "last-7-days", "last-month"];
 const FIELD = "min-h-10 w-full min-w-0 rounded-md border border-border bg-background px-3 text-sm text-foreground";
 const CONTROL = "min-h-10 rounded-md border border-border px-3 text-sm font-medium transition-colors hover:bg-muted";
 
 export default function Globe() {
   const { t, lang } = useTranslation();
-  const [, navigate] = useLocation();
+  const [path, navigate] = useLocation();
   const params = useRawSearchParams();
   const [load, setLoad] = useState<{ key: string; data?: GlobeData }>();
   const [categories, setCategories] = useState<string[]>([]);
   const [retry, setRetry] = useState(0);
 
-  const rawYear = params.get("year") || "";
+  const period = PERIODS.find((item) => item === params.get("period"));
+  const rawYear = period ? "" : params.get("year") || "";
   const year = /^[1-9]\d{0,3}$/.test(rawYear) ? rawYear : "";
   const rawLocation = params.get("location") || "";
   const location = /^(?:[A-Z]{2}|GLOBAL|UNKNOWN)$/.test(rawLocation) ? rawLocation : "";
@@ -39,6 +42,7 @@ export default function Globe() {
   const rawOffset = Number(params.get("offset"));
   const offset = Number.isInteger(rawOffset) && rawOffset > 0 && rawOffset <= 1_000_000 ? rawOffset : 0;
   const filters = new URLSearchParams();
+  if (period) filters.set("period", period);
   if (year) filters.set("year", year);
   if (location) filters.set("location", location);
   if (category) filters.set("category", category);
@@ -66,8 +70,9 @@ export default function Globe() {
   const data = load?.key === requestKey ? load.data : undefined;
   const loading = load?.key !== requestKey;
   const previous = load?.data;
-  const years = previous?.years ?? [];
   const activeYear = year || (previous?.year ? String(previous.year) : "");
+  const years = [...new Set([...(previous?.years ?? []), previous?.current_year, Number(year)])]
+    .filter((item): item is number => Boolean(item)).sort((a, b) => b - a);
   const counts = new Map<string, number>();
   const sources = new Map<string, string>();
   const names = new Intl.DisplayNames(lang === "zh" ? "zh-CN" : "en", { type: "region" });
@@ -90,31 +95,35 @@ export default function Globe() {
     .sort((a, b) => categoryDisplayName(a, lang).localeCompare(categoryDisplayName(b, lang), lang));
 
   function update(field: string, value: string) {
-    if (activeYear) filters.set("year", activeYear);
+    if (field === "time") {
+      filters.delete("year");
+      filters.delete("period");
+      field = PERIODS.includes(value) ? "period" : "year";
+    } else if (!period && activeYear) filters.set("year", activeYear);
     if (field !== "offset") filters.delete("offset");
     if (value) filters.set(field, value);
     else filters.delete(field);
     const next = filters.toString();
-    navigate(next ? `/globe?${next}` : "/globe");
+    navigate(next ? `${path}?${next}` : path);
   }
 
-  const returnPath = search ? `/globe?${search}` : "/globe";
+  const returnPath = search ? `${path}?${search}` : path;
 
   return (
-    <div className="mx-auto max-w-[1360px] space-y-6 p-4 sm:p-6 lg:p-8">
+    <div className="@container space-y-6">
       <header className="space-y-1.5">
         <h1 id="globe-title" className="font-serif text-2xl font-bold tracking-tight sm:text-3xl">{t("globe.heading")}</h1>
         <p className="text-sm text-muted-foreground">{t("globe.description")}</p>
       </header>
 
-      <div className="grid min-w-0 gap-4 md:grid-cols-[12rem_minmax(0,1fr)] xl:grid-cols-[13rem_minmax(0,1fr)_13rem]">
+      <div aria-busy={loading} className="grid min-w-0 gap-4 @min-[40rem]:grid-cols-[12rem_minmax(0,1fr)] @min-[56rem]:grid-cols-[13rem_minmax(0,1fr)_13rem]">
         <section className="min-w-0 space-y-4 rounded-xl border border-border bg-card p-4" aria-labelledby="globe-filters">
           <h2 id="globe-filters" className="text-sm font-semibold">{t("globe.filters")}</h2>
           <div className="grid gap-1.5 text-xs font-medium">
-            <label htmlFor="globe-year">{t("globe.year")}</label>
-            <select id="globe-year" className={FIELD} value={activeYear} disabled={!years.length} onChange={(event) => update("year", event.target.value)}>
-              {!years.length && !activeYear && <option value="">—</option>}
-              {activeYear && !years.includes(Number(activeYear)) && <option value={activeYear}>{activeYear}</option>}
+            <label htmlFor="globe-time">{t("globe.time")}</label>
+            <select id="globe-time" className={FIELD} value={period || activeYear} onChange={(event) => update("time", event.target.value)}>
+              {!period && !activeYear && <option value="" disabled>—</option>}
+              {PERIODS.map((item) => <option key={item} value={item}>{t(`globe.${item}`)}</option>)}
               {years.map((item) => <option key={item} value={item}>{item}</option>)}
             </select>
           </div>
@@ -144,11 +153,11 @@ export default function Globe() {
           </form>
         </section>
 
-        <div className="min-w-0 rounded-xl border border-border bg-card">
+        <div className="order-first min-w-0 rounded-xl border border-border bg-card @min-[40rem]:order-none">
           <GlobeMap counts={counts} selection={location} name={locationName} onSelect={(code) => update("location", location === code ? "" : code)} />
         </div>
 
-        <section className="min-w-0 rounded-xl border border-border bg-card p-4 md:col-span-2 xl:col-span-1" aria-labelledby="globe-locations">
+        <section className="min-w-0 rounded-xl border border-border bg-card p-4 @min-[40rem]:col-span-2 @min-[56rem]:col-span-1" aria-labelledby="globe-locations">
           <h2 id="globe-locations" className="text-sm font-semibold">{t("globe.locations")}</h2>
           <ul className="mt-2 max-h-[23rem] space-y-0.5 overflow-y-auto">
             {ranked.map(([code, count]) => (

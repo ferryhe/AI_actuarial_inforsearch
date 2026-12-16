@@ -71,7 +71,7 @@ function Router() {
       <Route>
         <Layout>
           <Switch>
-            <Route path="/">
+            <Route path="/dashboard">
               <RequirePermission permission="stats.read">
                 <Dashboard />
               </RequirePermission>
@@ -79,7 +79,7 @@ function Router() {
             <Route path="/database" component={Database} />
             <Route path="/source-portals/:portalKey" component={SourcePortalDetail} />
             <Route path="/source-portals" component={SourcePortals} />
-            <Route path="/globe">
+            <Route path={/^\/(?:globe\/?)?$/}>
               <RequirePermission permission="files.read">
                 <Suspense fallback={null}><Globe /></Suspense>
               </RequirePermission>

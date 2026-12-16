@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -152,13 +153,17 @@ def api_categories(
 def api_globe(
     request: Request,
     year: int | None = Query(None, ge=1, le=9999),
+    period: Literal["today", "last-7-days", "last-month"] | None = None,
     location: str = Query("", pattern=r"^(?:[A-Z]{2}|GLOBAL|UNKNOWN)?$"),
     category: str = Query("", max_length=128),
     q: str = Query("", max_length=200),
     offset: int = Query(0, ge=0, le=1_000_000),
     _auth: AuthContext = Depends(require_permissions("files.read")),
 ) -> dict[str, object]:
+    if year is not None and period is not None:
+        raise HTTPException(status_code=422, detail="Choose either year or period")
     return read_globe(
+        period=period,
         db_path=_get_db_path(request),
         year=year,
         location=location,

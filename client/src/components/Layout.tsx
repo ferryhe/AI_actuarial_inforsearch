@@ -38,10 +38,10 @@ export function useTranslation() {
 }
 
 const baseNavItems = [
-  { path: "/", icon: LayoutDashboard, labelKey: "nav.dashboard", permission: "stats.read" },
+  { path: "/", icon: Globe2, labelKey: "nav.globe", permission: "files.read" },
+  { path: "/dashboard", icon: LayoutDashboard, labelKey: "nav.dashboard", permission: "stats.read" },
   { path: "/database", icon: Database, labelKey: "nav.database", permission: "files.read" },
   { path: "/source-portals", icon: Compass, labelKey: "nav.source_portals", permission: "files.read" },
-  { path: "/globe", icon: Globe2, labelKey: "nav.globe", permission: "files.read" },
   { path: "/categories", icon: Tags, labelKey: "nav.categories", permission: "files.read" },
   { path: "/chat", icon: MessageSquare, labelKey: "nav.chat", permission: "chat.view" },
   { path: "/tasks", icon: ListTodo, labelKey: "nav.tasks", permission: "tasks.view" },
@@ -90,7 +90,7 @@ function Sidebar({ collapsed, onClose, showClose = false, testIdPrefix = "" }: {
 
       <nav className="flex-1 py-3 px-2 space-y-0.5 overflow-y-auto">
         {navItems.map(({ path, icon: Icon, labelKey }) => {
-          const active = location === path || (path !== "/" && location.startsWith(path));
+          const active = path === "/" ? ["/", "/globe", "/globe/"].includes(location) : location.startsWith(path);
           return (
             <Link key={path} href={path}>
               <div
