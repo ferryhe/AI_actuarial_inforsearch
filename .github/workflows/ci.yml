@@ -7,6 +7,10 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -74,16 +78,21 @@ jobs:
           name: dead-code-symbols
           path: reports/dead-code-symbols/
 
-  quality-gate:
+  quality-pytest:
     needs: dead-code-symbols
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       POSTGRES_TEST_URL: postgresql://postgres:postgres@127.0.0.1:55432/ai_actuarial_test
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - &python-test-setup
+        name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -99,15 +108,6 @@ jobs:
           node-version: '20.19.0'
           cache: npm
 
-      - name: Prepare Caddy for deployment tests
-        run: |
-          if docker pull mirror.gcr.io/library/caddy:2-alpine; then
-            docker tag mirror.gcr.io/library/caddy:2-alpine caddy:2-alpine
-          else
-            docker pull caddy:2-alpine
-          fi
-          docker run --rm caddy:2-alpine caddy version
-
       - &postgres16
         name: Start isolated PostgreSQL 16
         run: |
@@ -119,9 +119,12 @@ jobs:
           /usr/lib/postgresql/16/bin/pg_dump --version | grep -E '^pg_dump \(PostgreSQL\) 16\.'
           psql "$POSTGRES_TEST_URL" -Atc 'SHOW server_version' | grep -E '^16\.'
 
-      - name: Install quality dependencies
+      - name: Install Node dependencies
+        run: npm ci
+
+      - &python-test-deps
+        name: Install Python test dependencies
         run: |
-          npm ci
           python -m pip install --upgrade pip
           python - <<'PY'
           from pathlib import Path
@@ -148,19 +151,89 @@ jobs:
           PY
           python -m pip install -r .github/ci-requirements.txt -r requirements-dev.txt
 
-      - name: Run unified quality gate
+      - name: Run pytest shard
+        shell: bash
         env:
           FASTAPI_SESSION_SECRET: ci-fastapi-session-secret
           TOKEN_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
           PYTEST_ADDOPTS: "-o faulthandler_timeout=120"
-        run: python scripts/quality_gate.py
+          COVERAGE_FILE: reports/quality-pytest/coverage.data
+        run: |
+          mkdir -p reports/quality-pytest
+          python -m pytest -o addopts='' --verbose -q --strict-markers --tb=short \
+            -p scripts.pytest_shard --ci-shard ${{ matrix.shard }} \
+            --cov=ai_actuarial --cov-config=pytest.ini --cov-fail-under=0 --cov-report= \
+            --junitxml=reports/quality-pytest/junit.xml | tee reports/quality-pytest/pytest.log
 
-      - name: Upload quality report
+      - name: Upload pytest shard report
         if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-part-pytest-${{ matrix.shard }}
+          path: reports/quality-pytest/
+          overwrite: true
+
+  quality-static:
+    needs: dead-code-symbols
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - *python-test-setup
+      - *python-test-deps
+      - name: Run Python static checks
+        run: python scripts/quality_gate.py --static-only
+
+      - name: Upload static report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-part-static
+          path: reports/quality-gate/
+          overwrite: true
+
+  quality-gate:
+    needs: [dead-code-symbols, quality-pytest, quality-static]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all quality jobs to pass
+        env:
+          DEAD_CODE: ${{ needs.dead-code-symbols.result }}
+          PYTEST: ${{ needs.quality-pytest.result }}
+          STATIC: ${{ needs.quality-static.result }}
+        run: |
+          echo "Dead code: $DEAD_CODE, pytest: $PYTEST, static: $STATIC"
+          test "$DEAD_CODE/$PYTEST/$STATIC" = "success/success/success"
+
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install coverage
+        run: python -m pip install 'coverage>=7.10'
+
+      - name: Download quality reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: quality-part-*
+          path: reports/quality-gate/
+
+      - name: Verify the pytest collection and combine coverage
+        shell: bash
+        run: |
+          python -m scripts.pytest_shard reports/quality-gate
+          python -m coverage combine --rcfile=pytest.ini reports/quality-gate/quality-part-pytest-{1,2,3}/coverage.data
+          python -m coverage report --rcfile=pytest.ini --show-missing --skip-covered \
+            | tee reports/quality-gate/coverage.txt
+          python -m coverage html --rcfile=pytest.ini --directory=reports/quality-gate/htmlcov
+
+      - name: Upload combined quality report
         uses: actions/upload-artifact@v4
         with:
           name: quality-gate
           path: reports/quality-gate/
+          if-no-files-found: error
+          overwrite: true
 
   frontend-check:
     needs: dead-code-symbols
@@ -199,45 +272,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
-            pyproject.toml
-
+      - *python-test-setup
       - *postgres16
-
-      - name: Install test dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python - <<'PY'
-          from pathlib import Path
-
-          skip = {
-              'opendataloader-pdf',
-              'markitdown',
-              'docling',
-              'marker-pdf',
-          }
-          filtered = []
-          for raw in Path('requirements.txt').read_text(encoding='utf-8').splitlines():
-              line = raw.strip()
-              if not line or line.startswith('#'):
-                  continue
-              package = line.split('==', 1)[0].split('>=', 1)[0].split('[', 1)[0]
-              package = package.strip().lower().replace('_', '-').replace('.', '-')
-              if package in skip:
-                  continue
-              filtered.append(line)
-          Path('.github/ci-requirements.txt').write_text(
-              '\n'.join(filtered) + '\n', encoding='utf-8'
-          )
-          PY
-          python -m pip install -r .github/ci-requirements.txt -r requirements-dev.txt
+      - *python-test-deps
 
       - name: Run local collection flow contract tests
         run: python -m unittest discover -s .agents/skills/local-actuarial-flow/scripts -p test_local_flow.py -v

@@ -96,7 +96,14 @@ operations; CI only runs check mode and never deletes or rewrites source files.
 
 ## CI order
 
-The `dead-code-files` job is the first gate. `dead-code-symbols` depends on it. The unified
-quality job, frontend lint/type-check/build, and the existing Python smoke checks depend on the
-symbol job. A file-level failure therefore stops deeper checks while preserving the report
-artifact needed to review it.
+The `dead-code-files` job runs first, followed by `dead-code-symbols`. The symbol check
+gates the three pytest jobs, Python static checks, frontend checks, and smoke tests.
+
+Each pytest job starts its own PostgreSQL 16 cluster and collects the full suite. Pytest assigns
+each file to one job using historical timings in `.github/pytest-durations.json`. New files
+are assigned automatically. The required `quality-gate` job verifies that every collected
+test belongs to exactly one group, checks that all groups and static checks passed, and uploads
+the combined coverage report with the group logs and results. To diagnose a failed run, use
+the group's individual artifacts.
+
+Locally, `python scripts/quality_gate.py` still runs the whole suite and the static checks.

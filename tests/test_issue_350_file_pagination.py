@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from psycopg2.extras import execute_values
 
 from ai_actuarial.api.services import rag_admin
 from ai_actuarial.rag.knowledge_base import KnowledgeBaseManager
@@ -27,32 +28,39 @@ def paged_client(tmp_path, monkeypatch):
     storage = Storage(postgres_url_for_path(str(db_path)))
     try:
         urls = [f"https://fixture.test/{i:04d}.pdf" for i in range(1101)]
-        storage._conn.executemany(
-            "INSERT INTO files(url,title,original_filename,source_site) VALUES(?,?,?,?)",
-            [
-                (
-                    url,
-                    f"  REPORT {i // 2:04d}  " if i % 2 else f"Report {i // 2:04d}",
-                    f"{i:04d}.pdf",
-                    "fixture",
-                )
-                for i, url in enumerate(urls)
-            ],
-        )
-        storage._conn.executemany(
-            "INSERT INTO catalog_items(file_url,sha256,pipeline_version,category,markdown_content,markdown_updated_at) VALUES(?,?,?,?,?,?)",
-            [
-                (url, str(i), "fixture", "A; B" if i % 2 else "A", "# Report", "2026-01-01")
-                for i, url in enumerate(urls)
-            ],
-        )
-        storage._conn.executemany(
-            "INSERT INTO rag_kb_files(kb_id,file_url,added_at,indexed_at,chunk_count) VALUES(?,?,?,?,?)",
-            [
-                ("kb-350", url, "2026-01-01", None if i % 3 else "2025-12-31", 0)
-                for i, url in enumerate(urls)
-            ],
-        )
+        with storage._conn.cursor() as cursor:
+            execute_values(
+                cursor,
+                "INSERT INTO files(url,title,original_filename,source_site) VALUES %s",
+                [
+                    (
+                        url,
+                        f"  REPORT {i // 2:04d}  " if i % 2 else f"Report {i // 2:04d}",
+                        f"{i:04d}.pdf",
+                        "fixture",
+                    )
+                    for i, url in enumerate(urls)
+                ],
+                page_size=len(urls),
+            )
+            execute_values(
+                cursor,
+                "INSERT INTO catalog_items(file_url,sha256,pipeline_version,category,markdown_content,markdown_updated_at) VALUES %s",
+                [
+                    (url, str(i), "fixture", "A; B" if i % 2 else "A", "# Report", "2026-01-01")
+                    for i, url in enumerate(urls)
+                ],
+                page_size=len(urls),
+            )
+            execute_values(
+                cursor,
+                "INSERT INTO rag_kb_files(kb_id,file_url,added_at,indexed_at,chunk_count) VALUES %s",
+                [
+                    ("kb-350", url, "2026-01-01", None if i % 3 else "2025-12-31", 0)
+                    for i, url in enumerate(urls)
+                ],
+                page_size=len(urls),
+            )
         # Two versions of the selected profile plus one other-profile version.
         profile = storage.get_chunk_profile(seed["default_chunk_profile_id"])
         other = storage.create_chunk_profile(name="Other", chunk_size=200, chunk_overlap=20)

@@ -5,6 +5,7 @@ import json
 import shutil
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -661,100 +662,96 @@ def _write_config_files(base_dir: Path) -> tuple[Path, Path, Path, Path]:
     return db_path, config_path, categories_path, files_dir
 
 
-def _seed_storage(db_path: Path, files_dir: Path) -> dict[str, object]:
+def _seed_storage(storage: Storage, files_dir: Path) -> dict[str, object]:
     alpha_path = files_dir / "alpha.pdf"
     alpha_path.write_bytes(PDF_BYTES)
     beta_path = files_dir / "beta.pdf"
     beta_path.write_bytes(PDF_BYTES + b"\n% beta")
 
-    storage = Storage(postgres_url_for_path(str(db_path)))
-    try:
-        alpha_url = "https://alpha.example/doc-a.pdf"
-        beta_url = "https://beta.example/doc-b.pdf"
-        alpha_sha = hashlib.sha256(alpha_path.read_bytes()).hexdigest()
-        beta_sha = hashlib.sha256(beta_path.read_bytes()).hexdigest()
+    alpha_url = "https://alpha.example/doc-a.pdf"
+    beta_url = "https://beta.example/doc-b.pdf"
+    alpha_sha = hashlib.sha256(alpha_path.read_bytes()).hexdigest()
+    beta_sha = hashlib.sha256(beta_path.read_bytes()).hexdigest()
 
-        storage.insert_file(
-            url=alpha_url,
-            sha256=alpha_sha,
-            title="Alpha Document",
-            source_site="alpha.example",
-            source_page_url="https://alpha.example",
-            original_filename="doc-a.pdf",
-            local_path=str(alpha_path),
-            bytes=alpha_path.stat().st_size,
-            content_type="application/pdf",
-        )
-        storage.insert_file(
-            url=beta_url,
-            sha256=beta_sha,
-            title="Beta Document",
-            source_site="beta.example",
-            source_page_url="https://beta.example",
-            original_filename="doc-b.pdf",
-            local_path=str(beta_path),
-            bytes=beta_path.stat().st_size,
-            content_type="application/pdf",
-        )
+    storage.insert_file(
+        url=alpha_url,
+        sha256=alpha_sha,
+        title="Alpha Document",
+        source_site="alpha.example",
+        source_page_url="https://alpha.example",
+        original_filename="doc-a.pdf",
+        local_path=str(alpha_path),
+        bytes=alpha_path.stat().st_size,
+        content_type="application/pdf",
+    )
+    storage.insert_file(
+        url=beta_url,
+        sha256=beta_sha,
+        title="Beta Document",
+        source_site="beta.example",
+        source_page_url="https://beta.example",
+        original_filename="doc-b.pdf",
+        local_path=str(beta_path),
+        bytes=beta_path.stat().st_size,
+        content_type="application/pdf",
+    )
 
-        storage.upsert_catalog_item(
-            item={
-                "url": alpha_url,
-                "sha256": alpha_sha,
-                "keywords": ["ai"],
-                "summary": "Alpha summary",
-                "category": "AI",
-            },
-            pipeline_version="v1",
-            status="ok",
-        )
-        storage.upsert_catalog_item(
-            item={
-                "url": beta_url,
-                "sha256": beta_sha,
-                "keywords": ["risk"],
-                "summary": "Beta summary",
-                "category": "Risk",
-            },
-            pipeline_version="v1",
-            status="ok",
-        )
-        storage.update_file_markdown(alpha_url, "# Alpha\n\nAlpha markdown.", "manual")
-        storage.update_file_markdown(beta_url, "# Beta\n\nBeta markdown.", "manual")
-        operator_token = "operator-token"
-        storage.upsert_auth_token_by_hash(
-            subject="operator-token",
-            group_name="operator",
-            token_hash=hashlib.sha256(operator_token.encode("utf-8")).hexdigest(),
-            is_active=True,
-        )
-        admin_token = "admin-token"
-        storage.upsert_auth_token_by_hash(
-            subject="admin-token",
-            group_name="admin",
-            token_hash=hashlib.sha256(admin_token.encode("utf-8")).hexdigest(),
-            is_active=True,
-        )
-        registered_user_id = storage.create_user(
-            "registered@example.com",
-            "registered-password-hash",
-            role="registered",
-            display_name="Registered",
-        )
-        operator_user_id = storage.create_user(
-            "operator@example.com",
-            "operator-password-hash",
-            role="operator",
-            display_name="Operator",
-        )
-        admin_user_id = storage.create_user(
-            "admin@example.com",
-            "admin-password-hash",
-            role="admin",
-            display_name="Admin",
-        )
-    finally:
-        storage.close()
+    storage.upsert_catalog_item(
+        item={
+            "url": alpha_url,
+            "sha256": alpha_sha,
+            "keywords": ["ai"],
+            "summary": "Alpha summary",
+            "category": "AI",
+        },
+        pipeline_version="v1",
+        status="ok",
+    )
+    storage.upsert_catalog_item(
+        item={
+            "url": beta_url,
+            "sha256": beta_sha,
+            "keywords": ["risk"],
+            "summary": "Beta summary",
+            "category": "Risk",
+        },
+        pipeline_version="v1",
+        status="ok",
+    )
+    storage.update_file_markdown(alpha_url, "# Alpha\n\nAlpha markdown.", "manual")
+    storage.update_file_markdown(beta_url, "# Beta\n\nBeta markdown.", "manual")
+    operator_token = "operator-token"
+    storage.upsert_auth_token_by_hash(
+        subject="operator-token",
+        group_name="operator",
+        token_hash=hashlib.sha256(operator_token.encode("utf-8")).hexdigest(),
+        is_active=True,
+    )
+    admin_token = "admin-token"
+    storage.upsert_auth_token_by_hash(
+        subject="admin-token",
+        group_name="admin",
+        token_hash=hashlib.sha256(admin_token.encode("utf-8")).hexdigest(),
+        is_active=True,
+    )
+    registered_user_id = storage.create_user(
+        "registered@example.com",
+        "registered-password-hash",
+        role="registered",
+        display_name="Registered",
+    )
+    operator_user_id = storage.create_user(
+        "operator@example.com",
+        "operator-password-hash",
+        role="operator",
+        display_name="Operator",
+    )
+    admin_user_id = storage.create_user(
+        "admin@example.com",
+        "admin-password-hash",
+        role="admin",
+        display_name="Admin",
+    )
 
     return {
         "alpha_url": alpha_url,
@@ -769,29 +766,20 @@ def _seed_storage(db_path: Path, files_dir: Path) -> dict[str, object]:
 
 def _build_test_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, object, dict[str, object]]:
     db_path, config_path, categories_path, files_dir = _write_config_files(tmp_path)
-    seed = _seed_storage(db_path, files_dir)
-    storage = Storage(postgres_url_for_path(str(db_path)))
-    try:
+    with closing(Storage(postgres_url_for_path(str(db_path)))) as storage:
+        seed = _seed_storage(storage, files_dir)
         default_profile = storage.create_chunk_profile(
             name="issue-238-api-default",
             chunk_size=256,
             chunk_overlap=32,
         )
-    finally:
-        storage.close()
-    default_profile_id = str(default_profile["profile_id"])
-    _seed_ready_chunk_set(
-        db_path,
-        str(seed["alpha_url"]),
-        default_profile_id,
-        text="Alpha fixture chunk",
-    )
-    _seed_ready_chunk_set(
-        db_path,
-        str(seed["beta_url"]),
-        default_profile_id,
-        text="Beta fixture chunk",
-    )
+        default_profile_id = str(default_profile["profile_id"])
+        _write_ready_chunk_set(
+            storage, str(seed["alpha_url"]), default_profile_id, text="Alpha fixture chunk"
+        )
+        _write_ready_chunk_set(
+            storage, str(seed["beta_url"]), default_profile_id, text="Beta fixture chunk"
+        )
     seed["default_chunk_profile_id"] = default_profile_id
     monkeypatch.setenv("CONFIG_PATH", str(config_path))
     monkeypatch.setenv("CATEGORIES_CONFIG_PATH", str(categories_path))
@@ -865,29 +853,32 @@ def test_rag_task_auth_preserves_legacy_config_token_fallback(monkeypatch) -> No
 def _seed_ready_chunk_set(
     db_path: Path, file_url: str, profile_id: str, *, text: str = "Chunk"
 ) -> dict[str, object]:
-    storage = Storage(postgres_url_for_path(str(db_path)))
-    try:
-        chunk_set = storage.get_or_create_file_chunk_set(
-            file_url=file_url,
-            profile_id=profile_id,
-            markdown_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
-            status="building",
-        )
-        storage.replace_global_chunks(
-            chunk_set_id=chunk_set["chunk_set_id"],
-            chunks=[
-                {
-                    "chunk_index": 0,
-                    "content": text,
-                    "token_count": 2,
-                    "section_hierarchy": "Root",
-                }
-            ],
-            overwrite=True,
-        )
-        return chunk_set
-    finally:
-        storage.close()
+    with closing(Storage(postgres_url_for_path(str(db_path)))) as storage:
+        return _write_ready_chunk_set(storage, file_url, profile_id, text=text)
+
+
+def _write_ready_chunk_set(
+    storage: Storage, file_url: str, profile_id: str, *, text: str
+) -> dict[str, object]:
+    chunk_set = storage.get_or_create_file_chunk_set(
+        file_url=file_url,
+        profile_id=profile_id,
+        markdown_hash=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        status="building",
+    )
+    storage.replace_global_chunks(
+        chunk_set_id=chunk_set["chunk_set_id"],
+        chunks=[
+            {
+                "chunk_index": 0,
+                "content": text,
+                "token_count": 2,
+                "section_hierarchy": "Root",
+            }
+        ],
+        overwrite=True,
+    )
+    return chunk_set
 
 
 def test_fastapi_rag_admin_routes_are_listed_in_native_inventory(

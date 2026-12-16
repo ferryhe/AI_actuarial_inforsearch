@@ -162,7 +162,9 @@ def _pylint_scan(root: Path) -> tuple[list[str], str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report-dir", default="reports/quality-gate")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--static-only", action="store_true", help="run the static checks only")
+    mode.add_argument(
         "--update-baseline",
         action="store_true",
         help="remove resolved formatting violations; additions are always rejected",
@@ -176,7 +178,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_dir = root / args.report_dir
     report_dir.mkdir(parents=True, exist_ok=True)
 
-    pytest_result = _run([sys.executable, "-m", "pytest", "-q"], root)
+    pytest_result = None if args.static_only else _run([sys.executable, "-m", "pytest", "-q"], root)
     try:
         black_violations, black_output = _format_scan(root, "black", "--check", parse_black_output)
         isort_violations, isort_output = _format_scan(
@@ -203,7 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
 
     direct_failures = []
-    if pytest_result.returncode:
+    if pytest_result is not None and pytest_result.returncode:
         direct_failures.append("pytest")
     if args.update_baseline and not direct_failures:
         try:
@@ -247,8 +249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 isort_output,
                 "Pylint output:",
                 pylint_output,
-                "Pytest output:",
-                pytest_result.stdout,
+                *(["Pytest output:", pytest_result.stdout] if pytest_result is not None else []),
             ]
         ),
         encoding="utf-8",
