@@ -755,6 +755,64 @@ def test_annotation_cursor_persists_queue_before_advancing_and_retries_after_cra
     ) == [("cia-publications", "2026-11-06")]
 
 
+@pytest.mark.parametrize("backlog", [32, 899])
+def test_annotation_scan_advances_with_full_projection_backlog(tmp_path, monkeypatch, backlog):
+    state_path = tmp_path / "runtime-state.json"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", state_path)
+    start = "2026-11-16T03:50:00+00:00"
+    updated = "2026-12-15T21:00:00+00:00"
+    pending = list(range(1, backlog + 1))
+    cursors = {"1": ["cia-publications", "2026-11-25"], "2": ["soa-research-topics", "2026-11-20"]}
+    state = {
+        "pending_source_portal_projection_versions": pending.copy(),
+        "source_portal_projection_date_cursors": cursors.copy(),
+        "source_portal_annotation_scan": {"cursor": [start, backlog]},
+    }
+    runtime._atomic_json(state_path, state)
+    updates = [(updated, 1), *((updated, version) for version in range(backlog + 1, backlog + 21))]
+    queries = []
+
+    def annotation_versions(*, after_at, after_id, limit, database_url):
+        queries.append((after_at, after_id, limit))
+        return [row for row in updates if row > (after_at, after_id)][:limit]
+
+    monkeypatch.setattr(
+        runtime, "content_hub_source_portal_annotation_versions", annotation_versions
+    )
+    monkeypatch.setattr(
+        runtime, "content_hub_source_portal_dates_for_versions", lambda *args, **kwargs: [True]
+    )
+    write = runtime._atomic_json
+
+    def interrupted(path, value):
+        if value["source_portal_annotation_scan"]["cursor"] != [start, backlog]:
+            raise OSError("cursor checkpoint interrupted")
+        write(path, value)
+
+    monkeypatch.setattr(runtime, "_atomic_json", interrupted)
+    with pytest.raises(OSError, match="cursor checkpoint interrupted"):
+        runtime._queue_source_portal_annotation_changes("cia-ica", state, None)
+    checkpoint = json.loads(state_path.read_text(encoding="utf-8"))
+    assert checkpoint["source_portal_annotation_scan"]["cursor"] == [start, backlog]
+    assert checkpoint["pending_source_portal_projection_versions"] == pending
+    assert checkpoint["source_portal_projection_date_cursors"] == {"2": cursors["2"]}
+
+    monkeypatch.setattr(runtime, "_atomic_json", write)
+    runtime._queue_source_portal_annotation_changes("cia-ica", checkpoint, None)
+    assert queries == [(start, backlog, 16)] * 2
+    assert checkpoint["pending_source_portal_projection_versions"] == pending + list(
+        range(backlog + 1, backlog + 16)
+    )
+    assert checkpoint["source_portal_annotation_scan"]["cursor"] == [updated, backlog + 15]
+    checkpoint = json.loads(state_path.read_text(encoding="utf-8"))
+    runtime._queue_source_portal_annotation_changes("cia-ica", checkpoint, None)
+    assert queries[-1] == (updated, backlog + 15, 16)
+    assert checkpoint["pending_source_portal_projection_versions"] == pending + list(
+        range(backlog + 1, backlog + 21)
+    )
+    assert checkpoint["source_portal_annotation_scan"]["cursor"] == [updated, backlog + 20]
+
+
 def test_more_than_32_saved_dates_page_and_resume_after_target_failure(tmp_path: Path, monkeypatch):
     hub_url, schema = _hub(tmp_path)
     root = tmp_path / "originals"
