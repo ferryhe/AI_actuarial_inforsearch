@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "client" / "src"
@@ -78,9 +79,12 @@ def test_weekly_lib_loads_list_and_detail_without_write_ops():
 
 def test_weekly_route_registered():
     app = APP_TSX.read_text(encoding="utf-8")
-    assert 'import Weekly from "@/pages/Weekly"' in app
-    assert 'path="/weekly"' in app
-    assert "<Weekly />" in app
+    assert 'const Weekly = lazy(() => import("@/pages/Weekly"))' in app
+    assert re.search(
+        r'<Route path="/weekly">\s*<RequirePermission permission="files.read">\s*'
+        r"<Weekly />\s*</RequirePermission>\s*</Route>",
+        app,
+    )
 
 
 def test_weekly_page_master_detail_read_only():

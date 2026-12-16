@@ -10,7 +10,10 @@ const { apiGet, apiPost } = vi.hoisted(() => ({ apiGet: vi.fn(), apiPost: vi.fn(
 vi.mock("@/lib/api", () => ({ apiGet, apiPost }));
 vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ readerScope: 1, permissions: ["catalog.read", "files.delete", "files.download"] }) }));
 vi.mock("@/hooks/use-theme", () => ({ useTheme: () => ({ theme: "light", toggleTheme: vi.fn() }) }));
-beforeEach(() => { window.scrollTo = vi.fn(); apiGet.mockImplementation((url: string) => Promise.resolve(url.includes("/sources") ? { sources: ["smoke"], source_options: [{ source_key: "smoke", source_name_zh: "示例出版来源", source_name_en: "Smoke Publisher", count: 1 }] } : url.includes("/categories") ? { categories: ["General"] } : { files: [], total: 40 })); });
+beforeEach(() => { window.scrollTo = vi.fn(); apiGet.mockImplementation((url: string) => Promise.resolve(url.includes("/sources") ? { sources: ["smoke"], source_options: [{ source_key: "smoke", source_name_zh: "示例出版来源", source_name_en: "Smoke Publisher", count: 1 }, {
+    source_key: "cas", source_name_zh: "美国产险精算协会",
+    source_name_en: "Casualty Actuarial Society", count: 1, aliases: ["casualty actuarial society"],
+  }] } : url.includes("/categories") ? { categories: ["General"] } : { files: [], total: 40 })); });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 it("labels the real Database search and filter controls with no axe violations", async () => {
@@ -60,6 +63,27 @@ it("renders bilingual publisher identity and filters with its exact stable key",
   await user.click(screen.getByTestId("toggle-lang"));
   expect((await screen.findAllByText("示例出版来源")).length).toBeGreaterThan(0);
   localStorage.setItem("lang", "en");
+});
+
+
+it("translates a bookmarked publisher in the summary without reloading its results", async () => {
+  const bookmark = "Casualty Actuarial Society";
+  localStorage.setItem("lang", "en");
+  window.history.pushState({}, "", "/database?source=" + encodeURIComponent(bookmark));
+  apiGet.mockClear();
+  const user = userEvent.setup();
+  render(<Layout><DatabasePage /></Layout>);
+
+  expect(await screen.findByText("Casualty Actuarial Society · Grouped materials"))
+    .toBeInTheDocument();
+  await user.click(screen.getByTestId("button-toggle-filters"));
+  expect(screen.getByTestId("select-source")).toHaveValue("cas");
+  await user.click(screen.getByTestId("toggle-lang"));
+  expect(await screen.findByText("美国产险精算协会 · 同一资料合并"))
+    .toBeInTheDocument();
+  const fileRequests = apiGet.mock.calls.filter(([url]) => url.startsWith("/api/files?"));
+  expect(fileRequests).toHaveLength(1);
+  expect(new URL(fileRequests[0][0], window.location.origin).searchParams.get("source")).toBe(bookmark);
 });
 
 
