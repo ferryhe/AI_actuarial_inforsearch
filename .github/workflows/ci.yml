@@ -99,6 +99,15 @@ jobs:
           node-version: '20.19.0'
           cache: npm
 
+      - name: Prepare Caddy for deployment tests
+        run: |
+          if docker pull mirror.gcr.io/library/caddy:2-alpine; then
+            docker tag mirror.gcr.io/library/caddy:2-alpine caddy:2-alpine
+          else
+            docker pull caddy:2-alpine
+          fi
+          docker run --rm caddy:2-alpine caddy version
+
       - &postgres16
         name: Start isolated PostgreSQL 16
         run: |
