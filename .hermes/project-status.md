@@ -1,3 +1,8 @@
+## 2026-12-16 国内站 ICP 页脚
+
+- AI_actuarial_inforsearch / codex/icp-footer 从 3ae1fa61 合入 Hermes 的 0335857a。仅 aiactuary.cn 和 www.aiactuary.cn 显示京ICP备2026005464号-2，链接在新窗口打开工信部备案系统。
+- 5 项域名测试、类型检查、相关文件 ESLint 和构建通过。Chrome 以本地构建分别验证国内外根域和 www，桌面与手机宽度均通过。独立复核通过，等待主线检查和国内发布。
+
 ## 2026-12-16 美东 小助手专业问题调用 Chat
 
 - AI_actuarial_inforsearch / codex/assistant-chat-routing，基于 6c57e8d0。按复杂改动处理，涉及助手首轮路由、共享 Chat 检索、计费与会话写入。专业问题默认使用获准的 AI 知识库、Agentic 和专家模式，沿用 Chat 的同库回退。助手展示答案与资料引用，单次计费，不写 Chat 历史。双语帮助已更新至 1.1.6。
