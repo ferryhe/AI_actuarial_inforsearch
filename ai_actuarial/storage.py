@@ -3376,6 +3376,7 @@ class Storage:
                 MATERIAL_KEY,
                 MATERIAL_SORT_TIME,
                 MEMBER_BINDINGS,
+                SUPPLEMENT_BINDING,
                 VISIBLE,
                 site_report_member_readable,
             )
@@ -3383,7 +3384,7 @@ class Storage:
         # Get total count
         count_value = "COUNT(*)"
         if material_view:
-            join_clause = catalog_join_clause + MEMBER_BINDINGS
+            join_clause = catalog_join_clause + MEMBER_BINDINGS + SUPPLEMENT_BINDING
             count_value = f"COUNT(DISTINCT {MATERIAL_KEY})"
             members = self._conn.execute(
                 f"SELECT f.url, f.local_path, f.sha256, {INTRODUCTION_MARKDOWN}, rm.role "

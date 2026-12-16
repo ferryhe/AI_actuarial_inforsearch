@@ -20,9 +20,26 @@ MEMBER_BINDINGS = """
     LEFT JOIN report_material_members rm ON rm.url = f.url AND rm.sha256 = f.sha256
         AND rm.version_id = rv.version_id
 """
+SUPPLEMENT_BINDING = """
+    LEFT JOIN LATERAL (
+        SELECT MIN(page.material_id) AS material_id
+        FROM report_attachment_evidence e
+        JOIN report_material_members page
+            ON page.version_id = e.page_version_id AND page.role = 'introduction'
+        JOIN files source ON source.url = page.url AND source.sha256 = page.sha256
+            AND source.deleted_at IS NULL AND NULLIF(source.local_path, '') IS NOT NULL
+        JOIN report_material_binding_evidence proof ON proof.version_id = page.version_id
+            AND proof.url = page.url AND proof.sha256 = page.sha256 AND proof.status = 'bound'
+        WHERE e.target_version_id = rv.version_id
+            AND e.payload->>'status' = 'confirmed' AND e.payload->>'role' = 'supplement'
+            AND e.payload->>'resolved_url' = f.url AND e.payload->>'target_sha256' = f.sha256
+        HAVING COUNT(DISTINCT page.material_id) = 1
+    ) supplement ON rm.material_id IS NULL
+"""
 CURRENT_VERSION = "rv.version_id"
 MATERIAL_KEY = (
-    f"COALESCE('hub:' || rm.material_id::text, 'hub:' || {CURRENT_VERSION}::text, 'url:' || f.url)"
+    f"COALESCE('hub:' || COALESCE(rm.material_id, supplement.material_id)::text, "
+    f"'hub:' || {CURRENT_VERSION}::text, 'url:' || f.url)"
 )
 _URL_REPLACED = (
     "EXISTS (SELECT 1 FROM report_material_url_changes changed WHERE changed.url = f.url)"
@@ -519,14 +536,32 @@ def site_material_links(storage, local, *, allow_material_markdown=True):
     if version is None:
         return []
     rows = storage._conn.execute(
-        "SELECT page_version_id, target_version_id, payload FROM report_attachment_evidence "
-        "WHERE page_version_id = ? OR target_version_id = ? ORDER BY evidence_key",
-        (version, version),
+        """
+        SELECT page_version_id, target_version_id, payload FROM report_attachment_evidence
+        WHERE page_version_id = ? OR target_version_id = ?
+            OR (payload->>'role' = 'supplement' AND page_version_id IN (
+                SELECT page.version_id
+                FROM report_material_members body
+                JOIN report_material_members page
+                    ON page.material_id = body.material_id AND page.role = 'introduction'
+                JOIN files source ON source.url = page.url AND source.sha256 = page.sha256
+                    AND source.deleted_at IS NULL AND NULLIF(source.local_path, '') IS NOT NULL
+                JOIN report_material_binding_evidence proof ON proof.version_id = page.version_id
+                    AND proof.url = page.url AND proof.sha256 = page.sha256 AND proof.status = 'bound'
+                WHERE body.version_id = ? AND body.role = 'body'
+            ))
+        ORDER BY evidence_key
+        """,
+        (version, version, version),
     ).fetchall()
     links = {}
     for page_id, target_id, evidence in rows:
-        to_intro = version != page_id
-        role = "introduction" if to_intro and evidence["role"] == "primary" else evidence["role"]
+        to_intro = version == target_id
+        role = evidence["role"]
+        if to_intro and role in {"primary", "supplement"}:
+            role = "introduction"
+        elif role == "supplement":
+            role = "attachment"
         peer = page_id if to_intro else target_id
         status = evidence["status"]
         url = None

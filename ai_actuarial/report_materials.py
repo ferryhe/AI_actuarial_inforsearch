@@ -1072,6 +1072,12 @@ def _attachment_role(link, page_language):
         return "compilation_part"
     if re.search(r"related|references?|further reading|相关|参考", label):
         return "related"
+    if (
+        link.get("soa_report_card")
+        and not link.get("download_restriction")
+        and link["anchor"].casefold() == "supplementary materials"
+    ):
+        return "supplement"
     if link.get("download_restriction") or re.search(
         r"\b(?:appendix|supplement|data table|spreadsheet)\b|附录|补充材料", label
     ):
@@ -1087,7 +1093,8 @@ def report_download_candidate(link, page_language):
             or link.get("opaque_download")
             or _DOCUMENT.search(link["target_url"])
         )
-        and _attachment_role(link, page_language) in {None, "attachment", "translation"}
+        and _attachment_role(link, page_language)
+        in {None, "attachment", "supplement", "translation"}
     )
 
 
@@ -1116,7 +1123,7 @@ def _soa_report_cover_matches(reader, page_title, card_title):
     # SOA precedes the title with a folio or a printed month on these covers.
     for _ in range(2):
         if cover and (
-            re.fullmatch(r"[0-9]{1,3}", cover[0])
+            re.fullmatch(r"(?:[0-9]{1,3}|[A-Z])", cover[0])
             or _COVER_MONTH.fullmatch(_text(cover[0].replace("|", " ")))
         ):
             cover.pop(0)
