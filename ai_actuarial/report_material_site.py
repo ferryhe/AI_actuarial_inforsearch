@@ -593,6 +593,7 @@ def site_material_links(storage, local, *, allow_material_markdown=True):
         peer = page_id if to_intro else target_id
         status = evidence["status"]
         url = None
+        external = False
         if peer is not None and status == "confirmed":
             expected_url = evidence["page_url"] if to_intro else evidence["resolved_url"]
             expected_hash = evidence["page_sha256"] if to_intro else evidence["target_sha256"]
@@ -621,6 +622,7 @@ def site_material_links(storage, local, *, allow_material_markdown=True):
                     and evidence.get("reason") == "operator_verified_source_and_pdf_cover"
                 ):
                     url = expected_url
+                    external = True
                 else:
                     status = "pending" if conflict else "unavailable"
         relation = {
@@ -629,6 +631,7 @@ def site_material_links(storage, local, *, allow_material_markdown=True):
             "url": url,
             "label": evidence["page_title"] if to_intro else evidence["anchor"],
             "language": evidence["page_language"] if to_intro else evidence["language"],
+            **({"external": True} if external else {}),
         }
         # Keep distinct reader actions while collapsing older observations of the same action.
         key = (

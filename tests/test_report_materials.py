@@ -880,9 +880,8 @@ def test_two_target_failure_replay_and_current_file_operations(tmp_path, monkeyp
             (page["content_version_id"], body["content_version_id"]),
         )
         remote_storage._conn.commit()
-    assert (
-        get_file_detail(db_path=target_db["overseas"], url=PAGE)["material_links"][0]["url"] == PDF
-    )
+    external_link = get_file_detail(db_path=target_db["overseas"], url=PAGE)["material_links"][0]
+    assert external_link["url"] == PDF and external_link["external"] is True
 
     _serve(
         target_db["overseas"],
