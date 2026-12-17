@@ -1122,7 +1122,7 @@ def _pdf_evidence(raw, title, url):
 
 
 def extract_original_dates(raw, url, title, *, normalize_html_url=None):
-    """Return evidence without deriving a publication date from a directory or capture timestamp."""
+    """Extract dates, preferring a PDF cover and then a date in the URL."""
     kind = _kind(raw)
     if kind == "html":
         language, evidence, reason = _html_evidence(
@@ -1133,11 +1133,52 @@ def extract_original_dates(raw, url, title, *, normalize_html_url=None):
     else:
         language, evidence, reason = "", [], "unsupported_original_format"
     facts = [item for item in evidence if item]
+    path = urlsplit(url).path
+    match = re.search(
+        r"(?<!\d)((?:19|20)\d{2})[-/](0[1-9]|1[0-2])(?:[-/](0[1-9]|[12]\d|3[01]))?(?!\d)", path
+    )
+    url_date = normalize_date("-".join(part for part in match.groups() if part)) if match else None
+    cover_date = kind == "pdf" and any(
+        fact["semantic"] == "publication" and fact.get("value") for fact in facts
+    )
+    if url_date and not cover_date:
+        facts = [
+            fact
+            for fact in facts
+            if (fact["semantic"], fact["scope"]) != ("publication", "original")
+        ]
+        facts.append(_fact("publication", url_date, match.group(), "source URL"))
     return {
         "kind": kind,
         "language": language,
         "evidence": facts,
         "reason": reason or (None if facts else "original_publication_date_unconfirmed"),
+    }
+
+
+def operator_publication_decision(event):
+    """Return an explicitly registered date for this exact original version."""
+    value = event.get("operator_publication_date")
+    if not isinstance(value, str) or normalize_date(value) != value:
+        return None
+    identity = event["source_version"]
+    return {
+        "status": "verified",
+        "value": value,
+        "precision": _PRECISION[len(value)],
+        "evidence": [
+            {
+                "value": value,
+                "precision": _PRECISION[len(value)],
+                "semantic": "publication",
+                "scope": "original",
+                "excerpt": value,
+                "location": "user registration",
+                "source_format": "operator",
+                "source_version": identity,
+                "describes_version": identity,
+            }
+        ],
     }
 
 
@@ -1170,10 +1211,22 @@ def select_original_date_title(raw, url, titles):
     }
 
 
-def date_decision(evidence, reason=None):
+def date_decision(evidence, reason=None, *, prioritize_sources=True):
     dates = {}
     for semantic in ("publication", "revision", "document_version"):
         facts = [fact for fact in evidence if fact["semantic"] == semantic]
+        if semantic == "publication" and prioritize_sources:
+            cover = [
+                fact
+                for fact in facts
+                if fact.get("location", "").startswith("page 1, text line ")
+                and (fact.get("value") or fact.get("review_reason"))
+            ]
+            url = [
+                fact for fact in facts if fact.get("location") == "source URL" and fact.get("value")
+            ]
+            source = [fact for fact in facts if fact.get("source_format") != "markdown"]
+            facts = cover or url or source or facts
         if not facts:
             continue
         eligible = [

@@ -610,7 +610,19 @@ def site_material_links(storage, local, *, allow_material_markdown=True):
                     "WHERE version_id = ? AND status = 'conflict'",
                     (peer,),
                 ).fetchone()
-                status = "pending" if conflict else "unavailable"
+                changed_url = storage._conn.execute(
+                    "SELECT 1 FROM files WHERE url = ? AND sha256 <> ? AND deleted_at IS NULL",
+                    (expected_url, expected_hash),
+                ).fetchone()
+                if (
+                    not conflict
+                    and not changed_url
+                    and not to_intro
+                    and evidence.get("reason") == "operator_verified_source_and_pdf_cover"
+                ):
+                    url = expected_url
+                else:
+                    status = "pending" if conflict else "unavailable"
         relation = {
             "role": role,
             "status": status,

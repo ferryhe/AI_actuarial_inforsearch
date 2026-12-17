@@ -24,11 +24,16 @@ from ai_actuarial.api.services.weekly_updates import (
     get_weekly_update_summary_files,
     shadow_weekly_dates,
 )
-from ai_actuarial.publication_date_hub import backfill_original_dates, date_projection_page
-from ai_actuarial.publication_date_site import apply_date_projection
+from ai_actuarial.publication_date_hub import (
+    backfill_original_dates,
+    date_projection_page,
+    register_operator_publication_date,
+)
+from ai_actuarial.publication_date_site import apply_date_projection, site_file_date_projection
 from ai_actuarial.publication_dates import (
     date_decision,
     extract_original_dates,
+    operator_publication_decision,
     pending_date_decisions,
     report_date_bindings,
 )
@@ -46,6 +51,115 @@ from tests.test_report_materials import PAGE, PDF, _database, _schema
 
 URL = "https://www.soa.org/resources/research-reports/2026/ai-defined-contribution-plans/"
 TITLE = "Artificial Intelligence and Defined Contribution Plans"
+
+
+def test_publication_date_prefers_pdf_cover_then_url():
+    url = "https://example.org/2026/10/report.pdf"
+    proof = extract_original_dates(_cover(TITLE, TITLE, "November 2026"), url, TITLE)
+    assert date_decision(proof["evidence"])["publication"]["value"] == "2026-11"
+    proof = extract_original_dates(_cover(TITLE, TITLE), url, TITLE)
+    assert date_decision(proof["evidence"])["publication"]["value"] == "2026-10"
+
+
+def test_url_date_precedes_webpage_date():
+    url = "https://example.org/2025/10/report/"
+    proof = extract_original_dates(_html("<p>Published: November 2026</p>", url=url), url, TITLE)
+    assert date_decision(proof["evidence"])["publication"]["value"] == "2025-10"
+
+
+def test_url_and_cover_dates_take_precedence_over_markdown_dates():
+    markdown = {
+        "semantic": "publication",
+        "value": "2024-01",
+        "precision": "month",
+        "location": "Markdown character 10",
+        "source_format": "markdown",
+    }
+    url = {
+        "semantic": "publication",
+        "value": "2026-10",
+        "precision": "month",
+        "location": "source URL",
+    }
+    cover = {
+        "semantic": "publication",
+        "value": "2026-11",
+        "precision": "month",
+        "location": "page 1, text line 4",
+    }
+    assert date_decision([markdown, url])["publication"]["value"] == "2026-10"
+    assert date_decision([markdown, url, cover])["publication"]["value"] == "2026-11"
+    web = {
+        "semantic": "publication",
+        "value": "2025-09",
+        "precision": "month",
+        "location": "/html/body/time",
+        "source_format": "html",
+    }
+    assert date_decision([markdown, web])["publication"]["value"] == "2025-09"
+
+
+def test_operator_publication_date_is_bound_to_original():
+    identity = {"version_id": 1, "url": URL, "sha256": "a" * 64}
+    event = {"source_version": identity, "operator_publication_date": "2026-01-22"}
+    decision = operator_publication_decision(event)
+    assert decision["value"] == "2026-01-22"
+    assert decision["evidence"][0]["source_version"] == identity
+    assert operator_publication_decision({**event, "operator_publication_date": "2026-13"}) is None
+
+
+def test_registered_date_sync_preserves_first_seen_and_survives_backfill(tmp_path):
+    root = tmp_path / "hub"
+    hub_db = _database(tmp_path, "registered-date-hub")
+    options = {"database_url": hub_db, "schema": _schema(hub_db)}
+    hub.apply_content_hub_schema(**options)
+    site_root = tmp_path / "site"
+    db = postgres_url_for_path(site_root / "db")
+    raw = _html("<p>Published: January 2026</p>")
+    receipt = hub.ingest_live_article(
+        canonical_url=URL,
+        source_page_url=URL,
+        source_site="soa",
+        title=TITLE,
+        raw_bytes=raw,
+        markdown="# " + TITLE,
+        content_type="text/html",
+        data_root=root,
+        **options,
+    )
+    with closing(Storage(db, data_root=site_root)) as storage:
+        _write_original(storage, URL, raw, receipt, "2026-12-15T12:00:00+00:00")
+        before = storage.get_file_with_catalog(URL)["first_seen"]
+        before_public = get_file_detail(db_path=db, url=URL)["first_seen"]
+        result = register_operator_publication_date(
+            root, receipt["content_version_id"], URL, receipt["raw_sha256"], "2026-01-22", **options
+        )
+        assert result["changed"]
+        assert not register_operator_publication_date(
+            root, receipt["content_version_id"], URL, receipt["raw_sha256"], "2026-01-22", **options
+        )["changed"]
+        backfill_original_dates(
+            root, version_ids=[receipt["content_version_id"]], apply=True, **options
+        )
+        # A prior collector can append another automatic event for the same bytes.
+        with closing(hub._connect(hub_db)) as connection, connection.cursor() as cursor:
+            hub._require_current_schema(cursor, _schema(hub_db))
+            cursor.execute(
+                "INSERT INTO original_date_events (revision, version_id, payload) "
+                "SELECT (SELECT MAX(revision) + 1 FROM original_date_events), version_id, "
+                "payload - 'operator_publication_date' FROM original_date_events "
+                "WHERE version_id = %s ORDER BY revision DESC LIMIT 1",
+                (receipt["content_version_id"],),
+            )
+            connection.commit()
+        apply_date_projection(
+            {"schema_version": 1, "target": "china", "events": date_projection_page(0, **options)},
+            storage_factory=lambda: Storage(db, data_root=site_root),
+        )
+        local = storage.get_file_with_catalog(URL)
+        assert local["first_seen"] == before
+        assert get_file_detail(db_path=db, url=URL)["first_seen"] == before_public
+        assert site_file_date_projection(storage, local)["publication"]["value"] == "2026-01-22"
 
 
 def _html(body, *, url=URL, title=TITLE, head=""):
@@ -303,28 +417,21 @@ def test_later_introduction_cannot_change_earlier_weekly_report_date(report_date
     assert (new_report["published_time"], new_report["timing"]) == ("2024-10-01", "backfill")
 
 
-def test_pending_dates_includes_current_material_conflict(report_dates_at_site):
+def test_pdf_cover_date_takes_precedence_over_report_page_date(report_dates_at_site):
     storage, db, body, intro, sync = report_dates_at_site
     report = body(V2_SEEN, "2026-10-01")
-    page = intro(report, V1_SEEN, "2026-11-09", own_day="2026-11-15")
+    intro(report, V1_SEEN, "2026-11-09", own_day="2026-11-15")
     result = sync()
     (current,) = list_files(db_path=db, query=parse_file_list_query({"view": "materials"}))["files"]
-    assert (
-        current["url"] == PDF
-        and current["date_evidence"]["publication"]["reason"] == "conflicting_dates"
-    )
+    assert current["url"] == PDF
+    assert current["date_evidence"]["publication"]["value"] == "2026-10-01"
     assert get_file_detail(db_path=db, url=PDF)["published_time"] == "2026-10-01"
     assert get_file_detail(db_path=db, url=PAGE)["published_time"] == "2026-11-15"
-    (pending,) = result["pending_dates"]
-    assert (pending["version_id"], pending["reason"], pending["scope"]) == (
-        report["content_version_id"],
-        "conflicting_dates",
-        "material",
-    )
+    assert not any(item.get("scope") == "material" for item in result["pending_dates"])
     assert {
         fact["source_version"]["version_id"]
         for fact in current["date_evidence"]["publication"]["evidence"]
-    } == {report["content_version_id"], page["content_version_id"]}
+    } == {report["content_version_id"]}
     snapshot = generate_weekly_update_summary(db_path=db, storage=storage, now=WEEK_CLOSE, **WEEK)
     prior = next(
         item
@@ -2112,9 +2219,8 @@ def test_report_date_pending_review_recomputes_after_relationship_delivery(
     (material,) = list_files(db_path=db, query=parse_file_list_query({"view": "materials"}))[
         "files"
     ]
-    assert material["published_time"] == ("2026-11-10" if wrong_target else None)
-    if not wrong_target:
-        assert material["date_evidence"]["publication"]["reason"] == "conflicting_dates"
+    assert material["published_time"] == "2026-11-10"
+    assert material["date_evidence"]["publication"]["value"] == "2026-11-10"
 
 
 def test_report_date_needs_one_body_version_but_accepts_repeated_exact_links():
