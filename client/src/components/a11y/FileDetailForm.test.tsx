@@ -61,6 +61,21 @@ it.each([
   );
 });
 
+it("opens a verified publisher-only PDF directly", async () => {
+  localStorage.setItem("lang", "en");
+  const getFixture = apiGet.getMockImplementation()!;
+  apiGet.mockImplementation(async (url) => {
+    const response = await getFixture(url);
+    return url.includes("/files/detail?")
+      ? { file: { ...response.file, material_links: [{ role: "primary", status: "confirmed", url: "https://example.test/report.pdf", label: "Report", external: true }] } }
+      : response;
+  });
+  render(<Layout><FileDetail /></Layout>);
+  const link = within(await screen.findByTestId("report-material-links")).getByRole("link", { name: "Read the report" });
+  expect(link).toHaveAttribute("href", "https://example.test/report.pdf");
+  expect(link).toHaveAttribute("target", "_blank");
+});
+
 it.each([
   { lang: "en", date: "2024-02", label: "Original publication date", shown: "Feb 2024" },
   { lang: "zh", date: "2025-01-01", label: "原始发布日期", shown: "2025年1月1日" },

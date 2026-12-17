@@ -8,6 +8,8 @@ from psycopg2.extras import DictCursor, Json
 from . import content_hub as hub
 from .publication_dates import (
     date_decision,
+    normalize_date,
+    operator_publication_decision,
     pending_date_decisions,
     pending_report_date_subjects,
     report_date_bindings,
@@ -18,7 +20,8 @@ from .report_materials import _kind, _read_raw, _url, _version
 
 def _latest(cursor, version_id):
     cursor.execute(
-        "SELECT payload FROM original_date_events WHERE version_id = %s ORDER BY revision DESC LIMIT 1",
+        "SELECT payload FROM original_date_events WHERE version_id = %s "
+        "ORDER BY jsonb_exists(payload, 'operator_publication_date') DESC, revision DESC LIMIT 1",
         (version_id,),
     )
     row = cursor.fetchone()
@@ -78,7 +81,14 @@ def _lock_date_events(cursor, schema):
 
 def _append(cursor, finding):
     version_id = finding["source_version"]["version_id"]
-    if _latest(cursor, version_id) == finding:
+    prior = _latest(cursor, version_id)
+    if (
+        prior
+        and "operator_publication_date" not in finding
+        and "operator_publication_date" in prior
+    ):
+        finding = {**finding, "operator_publication_date": prior["operator_publication_date"]}
+    if prior == finding:
         return False
     cursor.execute(
         "INSERT INTO original_date_events(revision, version_id, payload) "
@@ -99,6 +109,34 @@ def original_date_record(cursor, version_id):
     return _latest(cursor, version_id)
 
 
+def register_operator_publication_date(
+    root, version_id, url, sha256, value, *, database_url=None, schema=hub.HUB_SCHEMA
+):
+    """Register an operator-supplied date without changing the original or intake time."""
+    if (
+        type(version_id) is not int
+        or version_id < 1
+        or not isinstance(value, str)
+        or normalize_date(value) != value
+    ):
+        raise ValueError("invalid version or publication date")
+    with (
+        closing(hub._connect(database_url)) as connection,
+        connection.cursor(cursor_factory=DictCursor) as cursor,
+    ):
+        hub._require_current_schema(cursor, hub._validate_schema(schema))
+        _lock_date_events(cursor, schema)
+        version = _version(cursor, {"url": url, "sha256": sha256})
+        raw, status = _read_raw(root, version)
+        if not version or version["version_id"] != version_id or status != "verified":
+            raise ValueError("exact original version could not be verified")
+        finding = _plan(cursor, version_id, url, sha256, raw, status)
+        finding["operator_publication_date"] = value
+        changed = _append(cursor, finding)
+        connection.commit()
+        return {"version_id": version_id, "value": value, "changed": changed}
+
+
 def catalog_original_publications(version_ids, database_url, *, schema=hub.HUB_SCHEMA):
     if not version_ids:
         return {}
@@ -106,14 +144,18 @@ def catalog_original_publications(version_ids, database_url, *, schema=hub.HUB_S
         hub._require_current_schema(cursor, hub._validate_schema(schema))
         cursor.execute(
             "SELECT DISTINCT ON (version_id) version_id, payload FROM original_date_events "
-            "WHERE version_id = ANY(%s) ORDER BY version_id, revision DESC",
+            "WHERE version_id = ANY(%s) ORDER BY version_id, "
+            "jsonb_exists(payload, 'operator_publication_date') DESC, revision DESC",
             (list(version_ids),),
         )
         publications = {}
         for version, event in cursor.fetchall():
             extraction = event["extraction"]
             own = [fact for fact in extraction["evidence"] if fact["scope"] == "original"]
-            publications[str(version)] = date_decision(own, extraction["reason"])["publication"]
+            publications[str(version)] = (
+                operator_publication_decision(event)
+                or date_decision(own, extraction["reason"])["publication"]
+            )
         return publications
 
 
@@ -193,9 +235,13 @@ def backfill_original_dates(
             prior = _latest(cursor, version_id)
             if raw is None and prior and prior["extraction"]["kind"] in {"html", "pdf"}:
                 finding = prior
+            if prior and "operator_publication_date" in prior:
+                finding["operator_publication_date"] = prior["operator_publication_date"]
             extraction = finding["extraction"]
             own = [fact for fact in extraction["evidence"] if fact["scope"] == "original"]
             dates = date_decision(own, extraction["reason"])
+            if registered := operator_publication_decision(finding):
+                dates["publication"] = registered
             output["versions"].append({**finding, "archive_status": status, "dates": dates})
             output["pending"].extend(
                 pending_report_date_subjects(finding, _report_bindings(cursor, finding))

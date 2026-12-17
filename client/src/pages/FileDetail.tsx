@@ -76,7 +76,7 @@ interface FileData {
   rag_indexed_at?: string;
   deleted_at?: string;
   sha256?: string;
-  material_links?: Array<{ role: string; status: string; url: string | null; label: string; language: string }>;
+  material_links?: Array<{ role: string; status: string; url: string | null; label: string; language: string; external?: boolean }>;
 }
 
 interface MarkdownData {
@@ -882,8 +882,8 @@ export default function FileDetail() {
   const effectiveMarkdownSource = markdown?.markdown_source || file.markdown_source || "";
   const effectiveMarkdownUpdatedAt = markdown?.markdown_updated_at || file.markdown_updated_at || "";
   const markdownContent = markdown?.markdown_content || "";
-  const reportLinks = (file.material_links ?? []).flatMap(({ role, url, label }) =>
-    url && ["primary", "introduction", "attachment"].includes(role) ? [{ role, url, label }] : [],
+  const reportLinks = (file.material_links ?? []).flatMap(({ role, url, label, external }) =>
+    url && ["primary", "introduction", "attachment"].includes(role) ? [{ role, url, label, external }] : [],
   );
   const candidateInterpretation = !isDeleted && interpretation?.identity === interpretationIdentity
     ? interpretation.item : null;
@@ -1033,6 +1033,9 @@ export default function FileDetail() {
                 ? t("fv.report_intro")
                 : relation.label || t("fv.report_attachment");
             const key = `${relation.role}-${relation.url}-${index}`;
+            if (relation.external) {
+              return <a key={key} href={relation.url} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-[44px] items-center text-sm font-medium text-primary underline">{label}</a>;
+            }
             return (
               <Link key={key} href={buildFileDetailPath(relation.url, fromParam)} className="inline-flex min-h-[44px] items-center text-sm font-medium text-primary underline">
                 {label}

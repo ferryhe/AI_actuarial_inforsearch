@@ -741,6 +741,8 @@ def _serve(db, root, url, raw, receipt, time, markdown, *, version=True):
 
 
 def test_two_target_failure_replay_and_current_file_operations(tmp_path, monkeypatch):
+    from contextlib import closing
+
     from ai_actuarial import local_collection_runtime as runtime
     from ai_actuarial import report_materials as materials
     from ai_actuarial.api.services.read import get_file_detail, get_file_markdown
@@ -869,6 +871,17 @@ def test_two_target_failure_replay_and_current_file_operations(tmp_path, monkeyp
         get_file_detail(db_path=target_db["overseas"], url=PAGE)["material_links"][0]["status"]
         == "unavailable"
     )
+    with closing(
+        Storage(target_db["overseas"], data_root=target_root["overseas"])
+    ) as remote_storage:
+        remote_storage._conn.execute(
+            "UPDATE report_attachment_evidence SET payload = jsonb_set(payload, '{reason}', '\"operator_verified_source_and_pdf_cover\"'::jsonb) "
+            "WHERE page_version_id = ? AND target_version_id = ?",
+            (page["content_version_id"], body["content_version_id"]),
+        )
+        remote_storage._conn.commit()
+    external_link = get_file_detail(db_path=target_db["overseas"], url=PAGE)["material_links"][0]
+    assert external_link["url"] == PDF and external_link["external"] is True
 
     _serve(
         target_db["overseas"],

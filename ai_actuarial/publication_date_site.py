@@ -9,6 +9,7 @@ from .publication_dates import (
     markdown_publication_quote_offset,
     markdown_quote_dates_report,
     normalize_date,
+    operator_publication_decision,
     pending_date_decisions,
     pending_report_date_subjects,
     report_date_bindings,
@@ -16,6 +17,11 @@ from .publication_dates import (
 )
 from .report_material_site import LEGACY_URL_FIRST_SEEN, _catalog_version, _digest, _json, _positive
 from .report_materials import _title, _url
+
+_NEWER_DATE_EVENT = (
+    "(jsonb_exists(newer.payload, 'operator_publication_date')::int, newer.revision) > "
+    "(jsonb_exists(e.payload, 'operator_publication_date')::int, e.revision)"
+)
 
 
 def _identity(owned):
@@ -150,7 +156,8 @@ def apply_date_projection(payload, *, storage_factory=None):
             for revision, event, multiple in storage._conn.execute(
                 "SELECT e.revision, e.payload, e.hub_multiple_versions FROM original_date_events e "
                 "WHERE e.verification IS DISTINCT FROM 'verified' AND NOT EXISTS ("
-                "SELECT 1 FROM original_date_events newer WHERE newer.version_id = e.version_id AND newer.revision > e.revision) "
+                "SELECT 1 FROM original_date_events newer WHERE newer.version_id = e.version_id AND "
+                f"{_NEWER_DATE_EVENT}) "
                 "ORDER BY e.checked_at NULLS FIRST, e.revision LIMIT 100"
             ).fetchall():
                 if multiple is False:
@@ -168,7 +175,8 @@ def apply_date_projection(payload, *, storage_factory=None):
                 )
         reviewed_page = storage._conn.execute(
             "SELECT e.payload, e.verification FROM original_date_events e WHERE e.version_id > ? AND NOT EXISTS ("
-            "SELECT 1 FROM original_date_events newer WHERE newer.version_id = e.version_id AND newer.revision > e.revision) "
+            "SELECT 1 FROM original_date_events newer WHERE newer.version_id = e.version_id AND "
+            f"{_NEWER_DATE_EVENT}) "
             "ORDER BY e.version_id LIMIT 101",
             (pending_after,),
         ).fetchall()
@@ -234,7 +242,8 @@ def _latest(storage, *, version_id=None, url=None, sha256=None):
     else:
         where, values = "url = ? AND sha256 = ?", (url, sha256)
     row = storage._conn.execute(
-        f"SELECT payload, verification FROM original_date_events WHERE {where} ORDER BY revision DESC LIMIT 1",
+        f"SELECT payload, verification FROM original_date_events WHERE {where} "
+        "ORDER BY jsonb_exists(payload, 'operator_publication_date') DESC, revision DESC LIMIT 1",
         values,
     ).fetchone()
     if not row:
@@ -463,6 +472,12 @@ def version_date_decision(
 ):
     if not event or status == "local_version_conflict":
         return date_decision([], status)
+    if (
+        snapshot is None
+        and status == "verified"
+        and (registered := operator_publication_decision(event))
+    ):
+        return {"publication": registered}
     identity = event["source_version"]
     extraction = event["extraction"]
     if extraction["reason"] in {"original_title_ambiguous", "original_page_identity_conflict"}:
@@ -494,7 +509,7 @@ def version_date_decision(
     )
     if material:
         facts += _report_facts(storage, event, snapshot=snapshot, frozen_dates=frozen_dates)
-    return date_decision(facts, extraction["reason"])
+    return date_decision(facts, extraction["reason"], prioritize_sources=snapshot is None)
 
 
 def _introduction_body_date(storage, page, material_id, *, page_title, page_language):
@@ -549,6 +564,8 @@ def site_file_date_projection(storage, local, *, material=False):
     if not local.get("local_path") or local.get("deleted_at"):
         return None
     event, status = _latest(storage, url=local["url"], sha256=local["sha256"])
+    if event and status == "verified" and operator_publication_decision(event):
+        return version_date_decision(storage, event, status, local=local)
     if material:
         introductions = storage._conn.execute(
             "SELECT m.version_id, m.material_id, v.version_id = m.version_id AND rb.status = 'bound' "
