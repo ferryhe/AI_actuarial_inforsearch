@@ -3448,8 +3448,11 @@ class ArticleInterpretationService:
                     receipt["status"] = "budget_exhausted"
                     break
                 unconsumed = draft and draft["status"] in {"queued", "running"} and not consumed
-                if unconsumed or not slot.get("interpretation_id"):
-                    used_content, used_sources = self._other_slot_choices(receipt, slot)
+                used_content, used_sources = (
+                    self._other_slot_choices(receipt, slot)
+                    if unconsumed or not slot.get("interpretation_id")
+                    else ({}, set())
+                )
                 if unconsumed:
                     choice = slot.get("selection") or {
                         **{
