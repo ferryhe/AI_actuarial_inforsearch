@@ -8,8 +8,8 @@ from psycopg2.extras import DictCursor, Json
 from . import content_hub as hub
 from .publication_dates import (
     date_decision,
-    operator_publication_decision,
     normalize_date,
+    operator_publication_decision,
     pending_date_decisions,
     pending_report_date_subjects,
     report_date_bindings,
