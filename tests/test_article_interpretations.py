@@ -154,6 +154,760 @@ def service(storage, **kwargs):
     )
 
 
+def select_fixture_candidate(runner, key):
+    ranked, audit = runner._rank_candidates([key])
+    for decision, row in runner._eligible_candidates(ranked, {}, set()):
+        decision.update(selected=True, reason="highest_actuarial_ai_value")
+        return row, audit
+    return None, audit
+
+
+def applied_ai_body(label):
+    return source_body(label) + (
+        "\n\nThis machine learning study uses a random forest for claim severity prediction. "
+        "The authors use cross-validation on out-of-sample claims and report RMSE and a "
+        "confidence interval against the regression benchmark on the same holdout data."
+    )
+
+
+def test_daily_ranks_across_pages_and_uses_verified_date_to_break_value_ties(storage):
+    today = datetime(2026, 12, 17, tzinfo=timezone.utc)
+    winner = seed(
+        storage,
+        "a",
+        url="https://a.example/z.pdf",
+        date="2026-11",
+        body=applied_ai_body("recent"),
+    )
+    for name, date in (
+        ("historical", "2026-03-01"),
+        ("future", "2027-01-01"),
+        ("future-month", "2027-01"),
+        ("invalid-month", "2026-13"),
+        ("malformed", "2026-12-99"),
+    ):
+        seed(
+            storage,
+            "a",
+            url=f"https://a.example/a-{name}.pdf",
+            date=date,
+            body=applied_ai_body(name),
+        )
+    for i in range(16):
+        seed(storage, "a", url=f"https://a.example/b-{i}.pdf", body=source_body(f"generic-{i}"))
+    storage._conn.execute("UPDATE catalog_items SET category='AI', summary='Insurance research'")
+    receipt = service(storage, now=lambda: today).run(round_key="rank-over-pages")
+    first = receipt["slots"][0]
+    assert first["selection"]["file_url"] == winner
+    assert first["selection"]["reason"] == "highest_actuarial_ai_value"
+    assert first["selection"]["score_components"]["actuarial_application"] > 0
+    assert first["selection"]["score_components"]["measured_results"] > 0
+    assert len(first["decisions"]) == 22
+    assert [d["file_url"] for d in first["decisions"] if d["selected"]] == [winner]
+    assert receipt["outer_attempts"] == 1
+
+
+@pytest.mark.parametrize(
+    ("calendar_zone", "expected_day"),
+    [(None, "2026-12-17"), ("America/New_York", "2026-12-16")],
+)
+def test_daily_rank_uses_publication_calendar_without_changing_round_key(
+    storage,
+    calendar_zone,
+    expected_day,
+):
+    for day in ("2026-12-16", "2026-12-17"):
+        seed(
+            storage,
+            "a",
+            url=f"https://a.example/{day}.pdf",
+            date=day,
+            body=applied_ai_body(day),
+        )
+    current_time = datetime(2026, 12, 16, 22, tzinfo=timezone.utc)
+    receipt = service(storage, now=lambda: current_time, config={"timezone": calendar_zone}).run()
+    assert receipt["round_key"] == "2026-12-17" and receipt["timezone"] == "Asia/Shanghai"
+    assert receipt["slots"][0]["selection"]["published_time"] == expected_day
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "primary",
+        "legacy",
+        "fallback",
+        "empty",
+        "consumed",
+        "running",
+        "running_reassigned",
+        "duplicate_ready",
+    ],
+)
+def test_daily_releases_only_unconsumed_ineligible_draft(storage, monkeypatch, scenario):
+    old_key = "a" if scenario in {"primary", "legacy"} else "d"
+    original = applied_ai_body("stale queued draft")
+    old_url = seed(storage, old_key, body=original)
+    replacement = None
+    if scenario != "empty":
+        replacement_key = "a" if scenario in {"primary", "legacy"} else "e"
+        replacement = seed(
+            storage,
+            replacement_key,
+            url=f"https://{replacement_key}.example/remaining.pdf",
+        )
+    seed(storage, "b")
+    seed(storage, "c")
+    stopped = [False]
+    runner = service(storage, stop_check=lambda: stopped[0])
+    prepare = runner._prepare
+
+    def stop_after_prepare(row, key, reason):
+        draft = prepare(row, key, reason)
+        if row["url"] == old_url:
+            stopped[0] = True
+        return draft
+
+    if scenario.startswith("running"):
+        save = runner._save
+
+        def crash_after_running(draft):
+            save(draft)
+            if draft["file_url"] == old_url and draft["status"] == "running":
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(runner, "_save", crash_after_running)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run(round_key="queued-stale")
+        stopped_receipt = storage._conn.execute(
+            "SELECT receipt_json FROM article_interpretation_rounds WHERE round_key='queued-stale'"
+        ).fetchone()[0]
+    else:
+        monkeypatch.setattr(runner, "_prepare", stop_after_prepare)
+        stopped_receipt = runner.run(round_key="queued-stale")
+        assert stopped_receipt["status"] == "stopped"
+    before = stopped_receipt["slots"][0]
+    if scenario == "legacy":
+        stopped_receipt.pop("fallback_sources")
+        before.pop("selection")
+        runner._receipt(stopped_receipt)
+    draft_id = before["interpretation_id"]
+    draft = runner._get(draft_id)
+    if scenario.startswith("running"):
+        assert draft["status"] == "running" and len(draft["attempts"]) == 1
+        assert not draft["attempts"][0]["calls"]
+    else:
+        assert draft["status"] == "queued" and not draft["attempts"]
+    if scenario == "consumed":
+        attempt = runner._start_generation_attempt(draft)
+        attempt.update(calls=[{"status": "failed"}], provider_seconds=1, outer_attempts=1)
+        articles._record_outer_attempt(stopped_receipt, draft)
+        runner._save(draft)
+        runner._receipt(stopped_receipt)
+    manual_draft = None
+    if scenario == "running_reassigned":
+        storage._conn.execute(
+            "UPDATE source_aliases SET source_key='f' WHERE alias_norm='d.example'"
+        )
+    elif scenario == "duplicate_ready":
+        duplicate = seed(storage, "f", body=original)
+        manual = service(storage).run(file_url=duplicate)
+        manual_draft = runner._get(manual["slots"][0]["interpretation_id"])
+        assert manual_draft["status"] == "ready"
+    else:
+        storage._conn.execute("UPDATE files SET deleted_at='2026-12-17' WHERE url=?", (old_url,))
+
+    generator = Generator()
+    resumed = service(storage, generator=generator)
+    final = resumed.run(round_key="next-day")
+    slot = final["slots"][0]
+    assert final["status"] == "complete" and final["round_key"] == "queued-stale"
+    assert (
+        storage._conn.execute(
+            "SELECT last_source_key FROM article_interpretation_state"
+        ).fetchone()[0]
+        == "c"
+    )
+    saved = resumed._get(draft_id)
+    if scenario == "consumed":
+        assert slot["source_key"] == "d" and slot["interpretation_id"] == draft_id
+        assert "invalidated_selections" not in slot
+        budget = resumed._content_budget(draft["content_key"])
+        assert budget["calls"] == 1 and budget["provider_seconds"] == 1
+        assert final["outer_attempts"] == 3 and not generator.calls
+    else:
+        assert slot["invalidated_selections"][0]["interpretation_id"] == draft_id
+        assert saved["status"] == "skipped" and saved["attempts"] == draft["attempts"]
+        if manual_draft:
+            assert saved["error"] == "content_version_already_interpreted"
+            assert resumed._get(manual_draft["interpretation_id"]) == manual_draft
+            assert resumed._content_budget(draft["content_key"])["calls"] == 1
+        else:
+            assert saved["error"] == "source_version_no_longer_current"
+        if scenario == "empty":
+            assert slot["source_key"] == "a" and slot["status"] == "skipped"
+            assert {
+                "interpretation_id",
+                "source",
+                "prompt_version",
+                "input_fingerprint",
+                "generation_options",
+                "provider_calls_before",
+                "outer_attempts_before",
+            }.isdisjoint(slot)
+            assert not generator.calls
+        else:
+            assert slot["status"] == "ready" and slot["selection"]["file_url"] == replacement
+            assert slot["interpretation_id"] != draft_id
+            assert slot["input_fingerprint"] != before["input_fingerprint"]
+            assert len(generator.calls) == (3 if scenario in {"primary", "legacy"} else 1)
+    assert resumed.run(round_key="queued-stale") == final
+
+
+def test_expired_preparation_pin_cannot_retry_same_content_at_another_url(storage, monkeypatch):
+    original = applied_ai_body("expired selection")
+    pinned_url = seed(storage, "d", body=original)
+    duplicate = seed(storage, "f", body=original)
+    replacement = seed(storage, "e")
+    last_replacement = seed(storage, "g")
+    seed(storage, "b")
+    tick = [datetime(2026, 12, 17, 15, tzinfo=timezone.utc)]
+    runner = service(storage, now=lambda: tick[0])
+    prepare = runner._prepare
+
+    def crash_after_pin(row, key, reason):
+        if row["url"] == pinned_url:
+            raise KeyboardInterrupt
+        return prepare(row, key, reason)
+
+    monkeypatch.setattr(runner, "_prepare", crash_after_pin)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(round_key="expired-pin")
+    tick[0] += timedelta(minutes=5)
+    stop = [False]
+    generator = Generator(on_call=lambda: stop.__setitem__(0, True))
+    paused = service(storage, generator=generator, now=lambda: tick[0], stop_check=lambda: stop[0])
+    receipt = paused.run(round_key="later")
+    first = receipt["slots"][0]
+    assert receipt["status"] == "stopped"
+    assert first["selection"]["file_url"] == replacement
+    invalidated = first["invalidated_selections"][0]
+    assert invalidated["file_url"] == pinned_url
+    assert invalidated["reason"] == "content_selection_deadline_exhausted"
+    assert tick[0] - datetime.fromisoformat(invalidated["selected_at"]) == timedelta(minutes=5)
+
+    generator = Generator()
+    completed = service(storage, generator=generator, now=lambda: tick[0]).run(round_key="later")
+    assert completed["status"] == "complete" and completed["round_key"] == "expired-pin"
+    assert completed["slots"][2]["selection"]["file_url"] == last_replacement
+    assert len(generator.calls) == 1 and completed["outer_attempts"] == 3
+    assert (
+        storage._conn.execute(
+            "SELECT count(*) FROM article_interpretations WHERE file_url IN (?,?)",
+            (pinned_url, duplicate),
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_daily_fills_two_holes_by_value_and_preserves_scheduled_cursor(storage):
+    primary_body = applied_ai_body("primary")
+    seed(storage, "a", body=primary_body)
+    seed(storage, "c", title="Webinar registration")
+    seed(storage, "d")
+    seed(storage, "e", body=primary_body)
+    f = seed(storage, "f", url="https://f.example/000.pdf", body=applied_ai_body("first alternate"))
+    seed(storage, "f", url="https://f.example/another.pdf", body=applied_ai_body("same source"))
+    g = seed(storage, "g", body=applied_ai_body("second alternate"))
+    generator = Generator()
+    runner = service(storage, generator=generator)
+    result = runner.run(round_key="holes")
+    first, second, third = result["slots"]
+    assert result["status"] == "complete" and result["outer_attempts"] == 3
+    assert [slot["source_key"] for slot in result["slots"]] == list("afg")
+    assert [slot["scheduled_source_key"] for slot in (second, third)] == list("bc")
+    assert second["scheduled_source_reason"] == "no_qualified_candidate"
+    assert third["scheduled_source_decisions"][0]["reason"] == "notice_directory_or_promotion"
+    assert {second["selection"]["file_url"], third["selection"]["file_url"]} == {f, g}
+    assert second["selection"]["reason"] == "highest_actuarial_ai_value_fallback"
+    assert first["selection"]["content_key"] != second["selection"]["content_key"]
+    assert (
+        storage._conn.execute(
+            "SELECT last_source_key FROM article_interpretation_state"
+        ).fetchone()[0]
+        == "c"
+    )
+    assert runner.run(round_key="holes") == result
+    assert len(generator.calls) == 3
+    following = runner.run(round_key="following")
+    assert following["slots"][0]["source_key"] == "d"
+
+
+def test_daily_resumes_pinned_fallback_without_reopening_completed_round(storage, monkeypatch):
+    seed(storage, "a")
+    generator = Generator()
+    runner = service(storage, generator=generator)
+    completed = runner.run(round_key="completed")
+    seed(storage, "d")
+    replacement = seed(
+        storage, "a", url="https://a.example/replacement.pdf", body=source_body("replacement")
+    )
+    prepare = runner._prepare
+
+    def crash(row, key, reason):
+        if reason.endswith("_fallback"):
+            raise KeyboardInterrupt
+        return prepare(row, key, reason)
+
+    monkeypatch.setattr(runner, "_prepare", crash)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(round_key="pinned")
+    saved = storage._conn.execute(
+        "SELECT receipt_json FROM article_interpretation_rounds WHERE round_key='pinned'"
+    ).fetchone()[0]
+    assert saved["slots"][1]["selection"]["file_url"] == replacement
+    assert saved["slots"][1]["scheduled_source_key"] == "e"
+    seed(storage, "b", body=applied_ai_body("new stronger alternative"))
+    assert runner.run(round_key="completed") == completed
+
+    stopped = [False]
+    resumed_generator = Generator(on_call=lambda: stopped.__setitem__(0, True))
+    resumed_runner = service(storage, generator=resumed_generator, stop_check=lambda: stopped[0])
+    stopped_receipt = resumed_runner.run(round_key="next-key")
+    assert stopped_receipt["status"] == "stopped" and len(resumed_generator.calls) == 1
+    assert stopped_receipt["slots"][1]["selection"] == saved["slots"][1]["selection"]
+    assert stopped_receipt["slots"][1]["status"] == "ready"
+    assert (
+        storage._conn.execute(
+            "SELECT last_source_key FROM article_interpretation_state"
+        ).fetchone()[0]
+        == "f"
+    )
+    stopped[0] = False
+    final = service(storage).run(round_key="next-key")
+    assert final["round_key"] == "pinned" and final["status"] == "complete"
+    assert final["slots"][2]["source_key"] == "b"
+    assert final["outer_attempts"] == 3
+
+
+@pytest.mark.parametrize(
+    "change", ["deleted", "changed_version", "reassigned", "fallback", "retired"]
+)
+def test_daily_recovers_unconsumed_pin_when_current_source_changes(storage, monkeypatch, change):
+    key = "d" if change == "fallback" else "a"
+    old = seed(
+        storage,
+        key,
+        body=applied_ai_body("stale pin"),
+        url="https://moved.example/pin.pdf" if change == "reassigned" else None,
+    )
+    survivor_key = "e" if change in {"fallback", "retired"} else "a"
+    survivor = seed(
+        storage,
+        survivor_key,
+        url=f"https://{survivor_key}.example/remaining.pdf",
+        body=source_body("underwriting survivor"),
+    )
+    if change == "reassigned":
+        storage._conn.execute(
+            "INSERT INTO source_aliases VALUES ('moved.example','hostname','a','verified','{}'::jsonb)"
+        )
+    seed(storage, "b")
+    seed(storage, "c")
+    runner = service(storage)
+    prepare = runner._prepare
+
+    def crash(row, key, reason):
+        if row["url"] == old:
+            raise KeyboardInterrupt
+        return prepare(row, key, reason)
+
+    monkeypatch.setattr(runner, "_prepare", crash)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(round_key="invalidated-pin")
+    saved = storage._conn.execute(
+        "SELECT receipt_json FROM article_interpretation_rounds WHERE round_key='invalidated-pin'"
+    ).fetchone()[0]
+    assert saved["slots"][0]["selection"]["file_url"] == old
+    assert "interpretation_id" not in saved["slots"][0]
+    if change == "changed_version":
+        body = source_body("replacement version")
+        digest = articles._hash(body)
+        storage._conn.execute("UPDATE files SET sha256=? WHERE url=?", (digest, old))
+        storage._conn.execute(
+            "UPDATE catalog_items SET sha256=?,markdown_content=? WHERE file_url=?",
+            (digest, body, old),
+        )
+    elif change == "reassigned":
+        storage._conn.execute(
+            "UPDATE source_aliases SET source_key='d' WHERE alias_norm='moved.example'"
+        )
+    elif change == "retired":
+        storage._conn.execute("UPDATE canonical_sources SET status='retired' WHERE source_key='a'")
+    else:
+        storage._conn.execute("UPDATE files SET deleted_at='2026-12-17' WHERE url=?", (old,))
+
+    generator = Generator()
+    restarted = service(storage, generator=generator)
+    result = restarted.run(round_key="following")
+    slot = result["slots"][0]
+    assert result["round_key"] == "invalidated-pin" and result["status"] == "complete"
+    assert slot["selection"]["file_url"] == survivor and slot["status"] == "ready"
+    assert slot["invalidated_selections"][0]["file_url"] == old
+    assert slot["invalidated_selections"][0]["reason"] == "source_version_no_longer_current"
+    assert slot["invalidated_selections"][0]["selected"] is False
+    if change in {"fallback", "retired"}:
+        assert slot["scheduled_source_key"] == "a"
+    assert len(generator.calls) == (1 if change == "fallback" else 3)
+    assert (
+        storage._conn.execute(
+            "SELECT last_source_key FROM article_interpretation_state"
+        ).fetchone()[0]
+        == "c"
+    )
+    assert restarted.run(round_key="invalidated-pin") == result
+
+
+def test_daily_favors_ai_applied_to_underwriting_over_catalog_category(storage):
+    seed(
+        storage,
+        "a",
+        url="https://a.example/a.pdf",
+        body=source_body("ordinary")
+        + (
+            "\n\nThe underwriting study uses regression on historical policy observations. "
+            "The comparison includes a holdout cohort and reports RMSE and the confidence "
+            "interval for risk estimates on the historical observations."
+        ),
+    )
+    expected = seed(
+        storage,
+        "a",
+        url="https://a.example/z.pdf",
+        body=source_body("applied")
+        + (
+            "\n\nFor this underwriting application, AI assigns cases to a risk tier using "
+            "case records and sends uncertain applications to a reviewer. The approach is "
+            "evaluated in an insurer's existing underwriting workflow."
+        ),
+    )
+    storage._conn.execute("UPDATE catalog_items SET category='AI'")
+    result = service(storage).run(round_key="explicit-ai")
+    assert result["slots"][0]["selection"]["file_url"] == expected
+    assert result["slots"][0]["selection"]["score_components"]["applied_ai"] > 0
+
+
+def oversized_ai_evidence():
+    return "\n\n".join(
+        "Results. " + applied_ai_body("bad").split("\n\n")[-1] + " Unusable extraction." * 205
+        for _ in range(6)
+    )
+
+
+@pytest.mark.parametrize("rejection", ["ready", "exhausted", "evidence"])
+def test_daily_rechecks_a_preparation_pin_and_tries_next_fallback(storage, monkeypatch, rejection):
+    seed(storage, "b")
+    seed(storage, "c")
+    pinned_url = seed(
+        storage,
+        "d",
+        body=oversized_ai_evidence() if rejection == "evidence" else applied_ai_body("preferred"),
+    )
+    alternate = seed(storage, "e")
+    runner = service(storage)
+    prepare = runner._prepare
+
+    def crash_before_preparation(row, key, reason):
+        if row["url"] == pinned_url:
+            raise KeyboardInterrupt
+        return prepare(row, key, reason)
+
+    monkeypatch.setattr(runner, "_prepare", crash_before_preparation)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(round_key="recheck-preparation")
+    stopped = storage._conn.execute(
+        "SELECT receipt_json FROM article_interpretation_rounds WHERE round_key='recheck-preparation'"
+    ).fetchone()[0]
+    assert stopped["slots"][0]["selection"]["file_url"] == pinned_url
+    assert "interpretation_id" not in stopped["slots"][0]
+    prior_draft = None
+    if rejection != "evidence":
+        manual_generator = Generator(output="invalid-json" if rejection == "exhausted" else None)
+        manual = service(storage, generator=manual_generator).run(file_url=pinned_url)
+        prior_draft = runner._get(manual["slots"][0]["interpretation_id"])
+        assert len(manual_generator.calls) == (1 if rejection == "ready" else 2)
+
+    generator = Generator()
+    resolver = Resolver()
+    resumed = service(storage, generator=generator, resolver=resolver)
+    finished = resumed.run(round_key="following")
+    slot = finished["slots"][0]
+    assert finished["round_key"] == "recheck-preparation" and finished["status"] == "complete"
+    assert slot["selection"]["file_url"] == alternate and slot["scheduled_source_key"] == "a"
+    assert slot["invalidated_selections"][0]["file_url"] == pinned_url
+    assert (
+        slot["invalidated_selections"][0]["reason"]
+        == {
+            "ready": "content_version_already_interpreted",
+            "exhausted": "content_provider_calls_exhausted",
+            "evidence": "insufficient_evidence_within_model_budget",
+        }[rejection]
+    )
+    assert len(generator.calls) == len(resolver.calls) == 1
+    if prior_draft:
+        assert resumed._get(prior_draft["interpretation_id"]) == prior_draft
+    assert (
+        storage._conn.execute(
+            "SELECT last_source_key FROM article_interpretation_state"
+        ).fetchone()[0]
+        == "c"
+    )
+    assert resumed.run(round_key="recheck-preparation") == finished
+
+
+def test_daily_tries_next_ranked_candidate_when_evidence_cannot_fit(storage):
+    too_long = oversized_ai_evidence()
+    bad = seed(storage, "a", url="https://a.example/0.pdf", body=too_long)
+    good = seed(storage, "a", url="https://a.example/1.pdf")
+    result = service(storage).run(round_key="usable-evidence")
+    slot = result["slots"][0]
+    assert slot["selection"]["file_url"] == good and slot["status"] == "ready"
+    assert next(d["reason"] for d in slot["decisions"] if d["file_url"] == bad) == (
+        "insufficient_evidence_within_model_budget"
+    )
+
+
+def test_daily_requires_own_research_before_bibliography(storage):
+    bibliography = "\n\n## References\n\n" + "\n\n".join(
+        f"{index}. Author, A., Coauthor, B., and Contributor, C. "
+        + (
+            "Regression Methods and Results for Machine Learning in Insurance Underwriting. "
+            if index == 1
+            else "Selected Topics in Insurance Practice. "
+        )
+        + "Journal of Insurance, vol. 18, no. 3, pp. 231–255. University Press. "
+        "International Insurance Research Series, 2025."
+        for index in range(1, 7)
+    )
+    seed(storage, "a", title="Reading List", body="# Reading List" + bibliography)
+    overview = "\n\n".join(
+        "This research overview introduces topics for readers interested in insurance. Its scope "
+        "includes introductory material and a collection of documents for background reading. "
+        "The intended audience includes students and industry participants."
+        for _ in range(6)
+    )
+    seed(storage, "b", title="Research overview", body=overview + bibliography)
+    fallback_list = seed(
+        storage, "d", title="Further Reading", body="# Further Reading" + bibliography
+    )
+    body = source_body("original") + bibliography
+    research = seed(storage, "e", body=body)
+
+    runner = service(storage)
+    receipt = runner.run(round_key="research-before-references")
+    first, second, third = receipt["slots"]
+    assert first["source_key"] == "e" and first["selection"]["file_url"] == research
+    assert first["selection"]["score"] == 2 and receipt["outer_attempts"] == 1
+    reason = "insufficient_research_method_or_case_evidence"
+    assert first["scheduled_source_decisions"][0]["reason"] == reason
+    assert second["status"] == third["status"] == "skipped"
+    assert second["decisions"][0]["reason"] == reason
+    assert runner._get(first["interpretation_id"])["markdown_sha256"] == articles._hash(body)
+    assert (
+        storage._conn.execute(
+            "SELECT count(*) FROM article_interpretations WHERE file_url=?", (fallback_list,)
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_daily_score_uses_research_body_without_promotional_claims(storage):
+    published = "2026-12-16"
+    ordinary = source_body("renewal regression") + (
+        "\n\nRegistration is now open. In the next webinar, the instructors will demonstrate "
+        "a machine learning case study in insurance underwriting and pricing with a random forest, "
+        "including cross-validation, comparison against a regression benchmark, reporting RMSE "
+        "and a confidence interval."
+    )
+    promoted = seed(
+        storage,
+        "a",
+        url="https://a.example/a-renewal.pdf",
+        body=ordinary,
+        date=published,
+    )
+    genuine = seed(
+        storage,
+        "a",
+        url="https://a.example/z-claims.pdf",
+        date=published,
+        body=source_body("claims triage")
+        + (
+            "\n\nThe case study uses AI for claims triage. The experiment compares classifications "
+            "against the observed claim outcomes and evaluates calibration across a holdout cohort."
+        ),
+    )
+
+    receipt = service(storage).run(round_key="promotional-score")
+    slot = receipt["slots"][0]
+    assert slot["status"] == "ready" and slot["selection"]["file_url"] == genuine
+    assert slot["selection"]["score"] == 14
+    comparison = next(
+        decision for decision in slot["decisions"] if decision["file_url"] == promoted
+    )
+    assert comparison["score_components"] == {
+        "catalog_ai_topic": 0,
+        "body_ai_topic": 0,
+        "actuarial_application": 0,
+        "research_method": 2,
+        "measured_results": 0,
+        "applied_ai": 0,
+    }
+    assert comparison["score"] == 2
+    original_hash = articles._hash(ordinary)
+    assert comparison["content_key"] == articles._hash(original_hash + original_hash)
+
+
+def test_daily_rejects_registration_agenda_with_any_title_and_keeps_completed_research(storage):
+    booking = "Registration is now open. [Register here](https://example.com/register) to reserve your seat."
+    outline = "\n\n".join(
+        f"## {heading}\n\n"
+        "The masterclass will cover research methods for insurance pricing. The instructor will "
+        "demonstrate a machine learning case study and discuss future results using RMSE and "
+        "cross-validation, including limitations of the planned examples and regression comparisons."
+        for heading in (
+            "About",
+            "Learning objectives",
+            "Morning session",
+            "Afternoon session",
+            "Audience",
+            "Booking",
+        )
+    )
+    notices = [
+        seed(
+            storage,
+            "a",
+            url=f"https://a.example/0-outline-{i}.pdf",
+            title=title,
+            body=f"{outline}\n\n{booking}",
+        )
+        for i, title in enumerate(
+            (
+                "Masterclass: Machine Learning for Insurance Pricing",
+                "Machine Learning for Insurance Pricing",
+            )
+        )
+    ]
+    paper = seed(
+        storage,
+        "a",
+        url="https://a.example/completed-study.pdf",
+        title="Machine Learning for Insurance Pricing",
+        body=applied_ai_body("completed insurance pricing research").replace(
+            "Limitations require", "This model will inform future pricing. Limitations require"
+        )
+        + "\n\n"
+        + booking,
+    )
+    receipt = service(storage).run(round_key="registration-body")
+    slot = receipt["slots"][0]
+    assert slot["status"] == "ready" and slot["selection"]["file_url"] == paper
+    assert receipt["outer_attempts"] == 1
+    assert {
+        decision["file_url"]: decision["reason"]
+        for decision in slot["decisions"]
+        if decision["file_url"] in notices
+    } == dict.fromkeys(notices, "notice_directory_or_promotion")
+
+
+def test_daily_accepts_italian_case_study_from_webinar_and_rejects_promotion(storage):
+    italian = "\n\n".join(
+        f"## {heading}\n\n"
+        "Questo lavoro presenta un modello di apprendimento automatico per la tariffazione. "
+        "La simulazione di regressione considera le polizze osservate e confronta le stime "
+        "con l'intervallo di confidenza calcolato su un campione indipendente."
+        for heading in (
+            "Sommario",
+            "Problema",
+            "Metodi",
+            "Applicazione",
+            "Risultati",
+            "Conclusioni",
+        )
+    )
+    # No English method/results cues in the original evidence.
+    notices = [
+        seed(
+            storage,
+            "a",
+            url=f"https://a.example/0-{i}.pdf",
+            body=applied_ai_body(title),
+            title=title,
+        )
+        for i, title in enumerate(
+            (
+                "Join our webinar",
+                "Free webinar: machine learning for underwriting",
+                "Upcoming webinar: AI methods and results",
+            )
+        )
+    ]
+    registration = "Registration is open. Please reserve a place."
+    agenda = "\n\n".join(
+        f"## {heading}\n\n"
+        "We will discuss machine learning for insurance underwriting and cover regression "
+        "methods and sample results. We will introduce a case study including RMSE and validation."
+        for heading in ("Overview", "Research", "Method", "Case Study", "Results", "Summary")
+    )
+    for i, body in enumerate(
+        [registration + "\n\n" + agenda, agenda.replace("We will", f"{registration} We will", 1)]
+    ):
+        notices.append(
+            seed(
+                storage,
+                "a",
+                url=f"https://a.example/0-agenda-{i}.pdf",
+                body=body,
+                title="Webinar: Machine learning for insurance underwriting",
+            )
+        )
+    prospective = "\n\n".join(
+        f"## {heading}\n\n"
+        "We will review methods for applying machine learning in insurance underwriting, "
+        "demonstrate a future case study and walk through risk prediction results with RMSE. "
+        "The webinar will describe methods and expected limitations."
+        for heading in ("Overview", "Abstract", "Method", "Application", "Results", "Summary")
+    )
+    for i, title in enumerate(
+        ("Webinar: Applying ML to Insurance Underwriting", "Webinar case study preview")
+    ):
+        notices.append(
+            seed(
+                storage,
+                "a",
+                url=f"https://a.example/0-prospective-{i}.pdf",
+                body="Register here.\n\n" + prospective,
+                title=title,
+            )
+        )
+    ordinary = seed(storage, "b", body=applied_ai_body("ordinary paper") + "\n\n" + agenda)
+    research = seed(
+        storage,
+        "a",
+        body=italian + "\n\nRegistration is open for the separate workshop.",
+        url="https://a.example/study.pdf",
+        title="Webinar case study on Italian insurance pricing",
+    )
+    result = service(storage).run(round_key="italian")
+    slot = result["slots"][0]
+    assert slot["selection"]["file_url"] == research and slot["status"] == "ready"
+    assert result["slots"][1]["selection"]["file_url"] == ordinary
+    assert slot["selection"]["score_components"]["body_ai_topic"] == 4
+    assert {
+        d["file_url"]: d["reason"] for d in slot["decisions"] if d["file_url"] in notices
+    } == dict.fromkeys(notices, "notice_directory_or_promotion")
+
+
 def test_fair_three_source_rotation_and_old_success_dedupe(storage):
     for key in "abcdefg":
         seed(storage, key)
@@ -263,20 +1017,68 @@ def test_stop_and_restart_keep_completed_slot_and_cursor(storage):
     assert len(articles.read_interpretations(storage.database)) == 3
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("source_changed", [False, True])
 def test_crash_after_ready_before_cursor_resumes_without_provider_or_double_advance(
-    storage, monkeypatch
+    storage,
+    monkeypatch,
+    fallback,
+    source_changed,
 ):
-    seed(storage, "a")
-    generator = Generator()
-    runner = service(storage, generator=generator)
-    original = runner._advance
-    monkeypatch.setattr(runner, "_advance", lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    key = "d" if fallback else "a"
+    url = seed(storage, key)
+    if fallback:
+        seed(storage, "b")
+        seed(storage, "c")
+        seed(storage, "e")
+    generator, resolver = Generator(), Resolver()
+    runner = service(storage, generator=generator, resolver=resolver)
+    save_receipt = runner._receipt
+
+    def crash_before_slot_is_stored(receipt):
+        if receipt["slots"][0]["status"] == "ready":
+            raise KeyboardInterrupt
+        save_receipt(receipt)
+
+    if fallback:
+        monkeypatch.setattr(runner, "_receipt", crash_before_slot_is_stored)
+    else:
+
+        def crash_before_advance(*_):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(runner, "_advance", crash_before_advance)
     with pytest.raises(KeyboardInterrupt):
         runner.run(round_key="crash")
-    assert len(generator.calls) == 1
-    monkeypatch.setattr(runner, "_advance", original)
-    resumed = runner.run(round_key="crash")
-    assert resumed["status"] == "complete" and len(generator.calls) == 1
+    saved = storage._conn.execute(
+        "SELECT payload_json FROM article_interpretations WHERE file_url=?", (url,)
+    ).fetchone()[0]
+    assert saved["status"] == "ready"
+    calls, links = len(generator.calls), len(resolver.calls)
+    resolver.fail = True
+    if source_changed:
+        body = source_body("current replacement version")
+        sha256 = articles._hash(body)
+        storage._conn.execute("UPDATE files SET sha256=? WHERE url=?", (sha256, url))
+        storage._conn.execute(
+            "UPDATE catalog_items SET sha256=?,markdown_content=? WHERE file_url=?",
+            (sha256, body, url),
+        )
+    assert articles._current(storage._conn, saved) is not source_changed
+
+    restart = service(storage, generator=generator, resolver=resolver)
+    resumed = restart.run(round_key="crash")
+    assert resumed["status"] == "complete" and resumed["outer_attempts"] == calls
+    slot = resumed["slots"][0]
+    assert slot["source_key"] == key and slot["interpretation_id"] == saved["interpretation_id"]
+    assert (slot["status"], slot["reason"]) == (
+        ("skipped", "source_version_no_longer_current")
+        if source_changed
+        else ("ready", "draft_and_evidence_valid")
+    )
+    assert restart.run(round_key="crash") == resumed
+    assert runner._get(saved["interpretation_id"]) == saved
+    assert len(generator.calls) == calls and len(resolver.calls) == links
     assert (
         storage._conn.execute(
             "SELECT last_source_key FROM article_interpretation_state"
@@ -562,8 +1364,8 @@ def test_expired_article_resumes_without_starting_provider(storage):
     seed(storage, "a")
     generator = Generator()
     runner = service(storage, generator=generator)
-    row, decisions = runner._select("a")
-    draft, _ = runner._prepare(row, "a", decisions[-1]["reason"])
+    row, decisions = select_fixture_candidate(runner, "a")
+    draft, _ = runner._prepare(row, "a", next(d["reason"] for d in decisions if d["selected"]))
     draft["selection_started_at"] = "2000-01-01T00:00:00+00:00"
     runner._save(draft)
     result = runner._generate(draft, round_deadline=runner.clock() + 900, origin_receipt=None)
@@ -1075,6 +1877,147 @@ def test_daily_round_resume_validates_saved_body_after_six_calls(storage):
     assert resumed["status"] == "complete" and resumed["provider_calls"] == 6
     assert generator.calls == 6 and len(retry_resolver.calls) == 1
     assert service(storage)._get(draft_id)["status"] == "ready"
+
+
+@pytest.mark.parametrize(
+    ("change", "interrupt_at"),
+    [(None, "link"), ("b", "link"), ("e", "link"), ("retired", "link"), ("b", "ready")],
+)
+def test_daily_recovers_consumed_fallback_only_under_its_current_source(
+    storage,
+    monkeypatch,
+    change,
+    interrupt_at,
+):
+    for key in "bcde":
+        seed(storage, key)
+    generator = Generator()
+    runner = service(storage, generator=generator)
+    verify_link, write_receipt = runner._verify_link, runner._receipt
+
+    def stop_at_link(draft, deadline, **kwargs):
+        if draft["source_key"] == "d" and interrupt_at == "link":
+            raise KeyboardInterrupt
+        verify_link(draft, deadline, **kwargs)
+
+    def stop_at_ready(receipt):
+        slot = receipt["slots"][0]
+        if slot["source_key"] == "d" and slot["status"] == "ready" and interrupt_at == "ready":
+            raise KeyboardInterrupt
+        write_receipt(receipt)
+
+    monkeypatch.setattr(runner, "_verify_link", stop_at_link)
+    monkeypatch.setattr(runner, "_receipt", stop_at_ready)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run(round_key="fallback-source-recovery")
+    pending = storage._conn.execute(
+        "SELECT receipt_json FROM article_interpretation_rounds WHERE round_key='fallback-source-recovery'"
+    ).fetchone()[0]
+    original = pending["slots"][0]
+    draft_id = original["interpretation_id"]
+    before = runner._get(draft_id)
+    budget = runner._content_budget(before["content_key"])
+    assert original["scheduled_source_key"] == "a" and original["source_key"] == "d"
+    assert before["body_markdown_zh"] and budget["calls"] == 1
+    assert before["status"] == ("ready" if interrupt_at == "ready" else "running")
+    if change == "retired":
+        storage._conn.execute("UPDATE canonical_sources SET status='retired' WHERE source_key='d'")
+    elif change:
+        storage._conn.execute(
+            "UPDATE source_aliases SET source_key=? WHERE alias_norm='d.example'", (change,)
+        )
+    assert articles._current(storage._conn, before)
+
+    resolver = Resolver()
+    restart = service(storage, generator=generator, resolver=resolver)
+    resumed = restart.run(round_key="following")
+    slot = resumed["slots"][0]
+    assert resumed["status"] == "complete" and resumed["round_key"] == "fallback-source-recovery"
+    assert slot["scheduled_source_key"] == "a" and slot["source_key"] == "d"
+    assert slot["interpretation_id"] == draft_id
+    assert resumed["outer_attempts"] == pending["outer_attempts"] == len(generator.calls) == 3
+    assert restart._content_budget(before["content_key"]) == budget
+    if change:
+        assert (
+            slot["status"] == "skipped" and slot["reason"] == "canonical_source_no_longer_current"
+        )
+        assert restart._get(draft_id) == before and not resolver.calls
+    else:
+        assert slot["status"] == "ready" and restart._get(draft_id)["status"] == "ready"
+        assert len(resolver.calls) == 1
+    assert (
+        storage._conn.execute(
+            "SELECT last_source_key FROM article_interpretation_state"
+        ).fetchone()[0]
+        == "c"
+    )
+    assert restart.run(round_key="fallback-source-recovery") == resumed
+
+
+@pytest.mark.parametrize("resume_during_link", [False, True])
+def test_daily_fallback_checks_source_again_after_resolver_returns(
+    storage,
+    monkeypatch,
+    resume_during_link,
+):
+    seed(storage, "b")
+    changed = seed(storage, "d")
+    alternate = seed(storage, "e")
+    generator = Generator()
+
+    class ReassigningResolver(Resolver):
+        def resolve(self, identity, *, timeout_seconds):
+            binding = super().resolve(identity, timeout_seconds=timeout_seconds)
+            if identity["file_url"] == changed:
+                storage._conn.execute(
+                    "UPDATE source_aliases SET source_key='e' WHERE alias_norm='d.example'"
+                )
+            return binding
+
+    resolver = ReassigningResolver()
+    runner = service(storage, generator=generator, resolver=resolver)
+    if resume_during_link:
+        verify_link = runner._verify_link
+
+        def interrupt_link(draft, deadline, **kwargs):
+            if draft["file_url"] == changed:
+                raise KeyboardInterrupt
+            return verify_link(draft, deadline, **kwargs)
+
+        monkeypatch.setattr(runner, "_verify_link", interrupt_link)
+        with pytest.raises(KeyboardInterrupt):
+            runner.run(round_key="reassigned-during-link")
+        runner = service(storage, generator=generator, resolver=resolver)
+
+    receipt = runner.run(round_key="reassigned-during-link")
+    skipped, original, replacement = receipt["slots"]
+    assert receipt["status"] == "complete" and receipt["outer_attempts"] == 3
+    assert skipped["scheduled_source_key"] == "a" and skipped["source_key"] == "d"
+    assert (
+        skipped["status"] == "skipped" and skipped["reason"] == "canonical_source_no_longer_current"
+    )
+    assert original["status"] == replacement["status"] == "ready"
+    assert (
+        replacement["scheduled_source_key"] == "c"
+        and replacement["selection"]["file_url"] == alternate
+    )
+    discarded = runner._get(skipped["interpretation_id"])
+    assert discarded["status"] == "skipped" and discarded["body_markdown_zh"]
+    assert not discarded["china_article_url"] and not discarded.get("reference_footer_added")
+    assert runner._content_budget(discarded["content_key"])["calls"] == 1
+    assert len(generator.calls) == len(resolver.calls) == 3
+    assert sorted(
+        draft["source_key"]
+        for draft in articles.read_interpretations(storage.database)
+        if draft["reader_eligible"]
+    ) == ["b", "e"]
+    assert (
+        storage._conn.execute(
+            "SELECT last_source_key FROM article_interpretation_state"
+        ).fetchone()[0]
+        == "c"
+    )
+    assert runner.run(round_key="reassigned-during-link") == receipt
 
 
 def test_manual_retry_deadline_includes_preparation_time(storage):
@@ -2141,8 +3084,10 @@ def test_declared_chat_model_limits_cannot_be_raised_by_article_settings(storage
             "max_tokens": 999999,
         },
     )
-    row, decisions = runner._select("a")
-    draft, actual_runtime = runner._prepare(row, "a", decisions[-1]["reason"])
+    row, decisions = select_fixture_candidate(runner, "a")
+    draft, actual_runtime = runner._prepare(
+        row, "a", next(d["reason"] for d in decisions if d["selected"])
+    )
     assert draft["coverage"]["context_tokens"] == 16000
     assert draft["coverage"]["max_output_tokens"] == 2000
     assert draft["coverage"]["generation_options"]["extra_body"] == {
@@ -2777,7 +3722,7 @@ def test_same_content_new_prompt_and_route_fingerprint_cannot_renew_budget(stora
         base_url=None,
         raw_config={},
     )
-    row, decisions = runner._select("a")
+    row, decisions = select_fixture_candidate(runner, "a")
     assert row is None and decisions[0]["reason"].startswith("content_")
     new, _ = runner._prepare(
         articles._load_file(storage._conn, old["file_url"]), "a", "manual fixture"
@@ -2824,8 +3769,8 @@ def test_generation_retry_cannot_refresh_any_original_budget(storage, exhaustion
 def test_provider_seconds_and_calls_accumulate_across_legacy_attempts(storage):
     seed(storage, "a")
     runner = service(storage)
-    row, audit = runner._select("a")
-    draft, _ = runner._prepare(row, "a", audit[-1]["reason"])
+    row, audit = select_fixture_candidate(runner, "a")
+    draft, _ = runner._prepare(row, "a", next(d["reason"] for d in audit if d["selected"]))
     draft["attempts"] = [
         {
             "started_at": draft["selection_started_at"],
@@ -3076,8 +4021,8 @@ def test_genuine_new_content_version_gets_its_own_budget(storage):
     storage._conn.execute(
         "UPDATE catalog_items SET sha256=?,markdown_content=? WHERE file_url=?", (digest, body, url)
     )
-    row, audit = runner._select("a")
-    new, _ = runner._prepare(row, "a", audit[-1]["reason"])
+    row, audit = select_fixture_candidate(runner, "a")
+    new, _ = runner._prepare(row, "a", next(d["reason"] for d in audit if d["selected"]))
     assert new["content_key"] != old["content_key"] and new["origin_round_key"] is None
     generator.output = None
     result = runner._generate(new, round_deadline=runner.clock() + 900, origin_receipt=None)
@@ -3419,7 +4364,7 @@ def test_exhausted_candidate_advances_to_next_article_without_new_budget(storage
     storage._conn.execute(
         "UPDATE canonical_sources SET name_zh='更新的规范来源名' WHERE source_key='a'"
     )
-    selected, decisions = runner._select("a")
+    selected, decisions = select_fixture_candidate(runner, "a")
     print(
         json.dumps(
             {

@@ -19,7 +19,7 @@ import tempfile
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -45,7 +45,7 @@ from ai_actuarial.chatbot.llm import (
 )
 from ai_actuarial.codex_environment import codex_environment
 from ai_actuarial.postgres import PostgresConnection
-from ai_actuarial.source_registry import source_sql
+from ai_actuarial.source_registry import JOINED_SOURCE_KEY, SOURCE_JOIN, source_sql
 
 PROMPT_VERSION = "article-interpretation-v8-numeric-feedback-reserve"
 MAX_SOURCE_CHARS = 24_000
@@ -866,19 +866,33 @@ def _identity(row: dict) -> dict:
     }
 
 
-def _load_file(connection, url: str) -> dict | None:
+def _load_file(connection, url: str, *, include_source=False) -> dict | None:
+    source = ", s.source_key AS resolved_source_key" if include_source else ""
+    active_source = (
+        f"LEFT JOIN canonical_sources s ON s.source_key={source_sql()} AND s.status='active' "
+        if include_source
+        else ""
+    )
     row = connection.execute(
         "SELECT f.*, c.markdown_content, c.status, c.error, c.file_sha256, "
-        "c.sha256 AS catalog_sha256 FROM files f "
-        "LEFT JOIN catalog_items c ON c.file_url=f.url WHERE f.url=?",
+        f"c.sha256 AS catalog_sha256{source} FROM files f "
+        f"LEFT JOIN catalog_items c ON c.file_url=f.url {active_source}WHERE f.url=?",
         (url,),
     ).fetchone()
     return dict(row) if row else None
 
 
+def _current_file(connection, draft: dict, *, include_source=False) -> dict | None:
+    row = _load_file(connection, draft["file_url"], include_source=include_source)
+    if row and _visible(row):
+        identity = _identity(row)
+        if identity == {key: draft[key] for key in identity}:
+            return row
+    return None
+
+
 def _current(connection, draft: dict) -> bool:
-    row = _load_file(connection, draft["file_url"])
-    return bool(row and _visible(row) and _identity(row) == {k: draft[k] for k in _identity(row)})
+    return _current_file(connection, draft) is not None
 
 
 def article_content_warning_codes(draft: dict) -> list[str]:
@@ -911,17 +925,22 @@ def article_content_warning_codes(draft: dict) -> list[str]:
     return sorted(set(codes))
 
 
-def assess_article(row: dict) -> tuple[bool, str]:
+def assess_article(row: dict, *, daily=False) -> tuple[bool, str]:
+    eligible, reason, _ = _assess_article(row, daily=daily)
+    return eligible, reason
+
+
+def _assess_article(row: dict, *, daily: bool) -> tuple[bool, str, str]:
     """Fail closed on material type and extraction; never infer full text from a summary."""
     if not _visible(row):
-        return False, "not_current_visible"
+        return False, "not_current_visible", ""
     body = str(row.get("markdown_content") or "")
     if not re.fullmatch(r"[0-9a-f]{64}", str(row.get("sha256") or "")):
-        return False, "raw_identity_missing"
+        return False, "raw_identity_missing", ""
     if (row.get("file_sha256") or row.get("catalog_sha256")) != row["sha256"]:
-        return False, "catalog_version_mismatch"
+        return False, "catalog_version_mismatch", ""
     if len(body.strip()) < 1000 or len(body) > 2_000_000:
-        return False, "full_text_missing_or_size_limit"
+        return False, "full_text_missing_or_size_limit", ""
     if (
         row.get("error")
         or re.search(
@@ -931,14 +950,70 @@ def assess_article(row: dict) -> tuple[bool, str]:
         )
         or body.count("\ufffd") > len(body) / 100
     ):
-        return False, "extraction_failed"
+        return False, "extraction_failed", ""
     title = str(row.get("title") or row.get("original_filename") or "")
+    notice = r"\b(vacancy|recruitment|registration|newsletter|contents|directory)\b|招聘|报名|活动通知|目录|链接清单"
+    webinar = (
+        r"\bwebinar\b"
+        if not daily
+        else (
+            r"^\s*(?:(?:upcoming|free|live)\s+webinar\b"
+            r"(?!\s+(?:slides|handouts?|recording|transcript)\b)|webinar\s*$)"
+            r"|\b(?:join|register for|sign up for)\b.{0,35}\bwebinar\b"
+            r"|\bwebinar\b.{0,50}\b(?:register now|sign up|save your seat)\b"
+        )
+    )
     if re.search(
-        r"\b(webinar|vacancy|recruitment|registration|newsletter|contents|directory)\b|招聘|报名|活动通知|目录|链接清单",
+        f"{notice}|{webinar}",
         title,
         re.I,
     ):
-        return False, "notice_directory_or_promotion"
+        return False, "notice_directory_or_promotion", ""
+    if daily:
+        body = re.split(
+            r"(?im)^#{1,6}\s+(?:references|bibliography|références|referencias|参考文献)\s*$",
+            body,
+            maxsplit=1,
+        )[0]
+    paragraphs = re.split(r"\n\s*\n", body)
+    if daily:
+        webinar_material = re.search(r"\bwebinars?\b|网络研讨会|线上研讨会|网络讲座", title, re.I)
+        promotion = (
+            r"\b(?:registration is (?:now )?open|register (?:now|here)|sign up (?:now|for)|"
+            r"reserve (?:a|your) (?:seat|place|spot)|save your seat)\b|"
+            r"报名已开放|即刻报名|立即报名|预约席位"
+        )
+        promotion_present = re.search(promotion, body, re.I)
+        if webinar_material or promotion_present:
+            agenda = (
+                r"\bwill\b|['’]ll\b"
+                if promotion_present
+                else r"\b(?:we|you|attendees|participants|(?:the|this) (?:webinar|session|speaker)) will\b"
+            )
+            event_sentence = re.compile(f"{promotion}|{agenda}", re.I)
+            paragraphs = [
+                " ".join(
+                    sentence
+                    for sentence in re.split(r"(?<=[.!?。！？])\s+", paragraph)
+                    if not event_sentence.search(sentence)
+                )
+                for paragraph in paragraphs
+            ]
+            if sum(len(_prose(p)) > 120 for p in paragraphs) < 5:
+                return False, "notice_directory_or_promotion", ""
+            body = "\n\n".join(paragraphs)
+        if webinar_material and not (
+            re.search(
+                r"\b(?:study|paper|slides?|handouts?|transcript|results|findings)\b|讲义|研究报告",
+                title,
+                re.I,
+            )
+            or (
+                re.search(r"(?im)^#{1,6}\s+(?:abstract|sommario|摘要)\s*$", body)
+                and re.search(r"(?im)^#{1,6}\s+(?:results|findings|risultati|结果)\s*$", body)
+            )
+        ):
+            return False, "notice_directory_or_promotion", ""
     substantive = re.search(
         r"\b(method(?:ology)?|case study|experiment|regression|algorithm|estimat\w*|simulation|méthod\w*|modèl\w*|expérience)\b|方法|案例|实验|模型|算法|估计|模拟",
         body,
@@ -949,10 +1024,95 @@ def assess_article(row: dict) -> tuple[bool, str]:
         body,
         re.I,
     )
-    paragraphs = [p for p in re.split(r"\n\s*\n", body) if len(_prose(p)) > 120]
-    if not substantive or not research or len(paragraphs) < 5:
-        return False, "insufficient_research_method_or_case_evidence"
-    return True, "full_text_research_method_case"
+    if daily:
+        substantive = substantive or re.search(
+            r"\b(?:methoden?|(versuchs|simulations)modell|fallstudie|métodos?|modelos?|"
+            r"metodi?|modelli?|analisi|estudio de caso|étude de cas)\b|手法|実験|モデル|検証",
+            body,
+            re.I,
+        )
+        research = research or re.search(
+            r"\b(?:résultats?|conclusions?|forschung|ergebnisse?|zusammenfassung|"
+            r"resultados?|risultati|sommario|conclusioni|discussione)\b|要旨|実証|考察",
+            body,
+            re.I,
+        )
+    if not substantive or not research or sum(len(_prose(p)) > 120 for p in paragraphs) < 5:
+        return False, "insufficient_research_method_or_case_evidence", ""
+    return True, "full_text_research_method_case", body
+
+
+_AI_TOPIC = re.compile(
+    r"\b(?:machine learning|deep learning|neural networks?|generative AI|"
+    r"large language models?|LLMs?|random forests?|gradient boosting|XGBoost|"
+    r"natural language processing|retrieval.augmented generation|reinforcement learning|"
+    r"apprentissage (?:automatique|profond)|réseaux neuronaux|maschinelles Lernen|"
+    r"aprendizaje (?:automático|profundo)|aprendizado de máquina|apprendimento automatico)\b|"
+    r"机器学习|機器學習|深度学习|神经网络|生成式人工智能|大语言模型|随机森林|梯度提升|自然语言处理|機械学習|深層学習|生成AI|大規模言語モデル",
+    re.I,
+)
+_AI_GENERAL = re.compile(
+    r"\b(?:(?-i:AI)|artificial intelligence|intelligence artificielle|künstliche Intelligenz|"
+    r"inteligencia artificial|inteligência artificial|intelligenza artificiale)\b|人工(?:智能|智慧|知能)",
+    re.I,
+)
+_ACTUARIAL_APPLICATION = re.compile(
+    r"\b(?:ratemaking|reserving|underwriting|pricing|mortality|longevity|lapse|"
+    r"loss development|claim[s]? (?:frequency|severity|prediction|triage|fraud)|"
+    r"solvency|capital requirements?|pension valuation|provisionnement|tarification|"
+    r"souscription|mortalité|longévité|Schadenreservierung|mortalidad|tarificación|tariffazione|riservazione)\b|"
+    r"定价|定價|准备金|準備金|核保|理赔|理賠|赔付率|损失率|死亡率|退保率|长寿风险|偿付能力|养老金估值|保険料|責任準備金|支払備金|支払査定|ソルベンシー",
+    re.I,
+)
+_RESEARCH_METHOD = re.compile(
+    r"\b(?:regression|simulation|calibration|feature selection|training data|"
+    r"cross.validation|backtest\w*|benchmark\w*|holdout|out.of.sample|"
+    r"régression|validation croisée|simulación|regresión|Kalibrierung|Kreuzvalidierung|simulazione|regressione)\b|"
+    r"回归|回歸|模拟|校准|交叉验证|训练集|特征选择|回测|样本外|回帰|シミュレーション|交差検証|検証データ",
+    re.I,
+)
+_RESEARCH_RESULTS = re.compile(
+    r"\b(?:mean (?:absolute|squared) error|AUC|RMSE|MAE|Brier score|"
+    r"confidence interval|statistically significant|prediction error|"
+    r"intervalle de confiance|intervalo de confianza|taux d.erreur|Konfidenzintervall|intervallo di confidenza)\b|"
+    r"均方根误差|平均绝对误差|置信区间|预测误差|显著优于|信頼区間|予測誤差",
+    re.I,
+)
+
+
+def _actuarial_ai_value(row, research_body):
+    metadata = " ".join(
+        str(row[field] or "")
+        for field in ("title", "catalog_title", "category", "summary", "keywords", "keywords_json")
+    )
+    paragraphs = [
+        text
+        for paragraph in re.split(r"\n\s*\n", research_body)
+        if len(text := _prose(paragraph)) > 120
+    ]
+    evidence = "\n".join(paragraphs)
+    ai_method = bool(_AI_TOPIC.search(evidence))
+    ai_topic = ai_method or bool(_AI_GENERAL.search(evidence))
+    application = bool(_ACTUARIAL_APPLICATION.search(evidence))
+    applied = (
+        ai_topic
+        and application
+        and any(
+            _ACTUARIAL_APPLICATION.search(paragraph)
+            and (_AI_TOPIC.search(paragraph) or _AI_GENERAL.search(paragraph))
+            for paragraph in paragraphs
+        )
+    )
+    return {
+        "catalog_ai_topic": (
+            3 if _AI_TOPIC.search(metadata) else int(bool(_AI_GENERAL.search(metadata)))
+        ),
+        "body_ai_topic": 4 if ai_method else 2 * ai_topic,
+        "actuarial_application": 4 * application,
+        "research_method": 2 * int(bool(_RESEARCH_METHOD.search(evidence))),
+        "measured_results": 3 * int(bool(_RESEARCH_RESULTS.search(evidence))),
+        "applied_ai": 6 * applied,
+    }
 
 
 def extract_evidence(body: str, *, limit: int = MAX_SOURCE_CHARS) -> tuple[list[dict], list[str]]:
@@ -2017,56 +2177,270 @@ class ArticleInterpretationService:
                 (slot["source_key"],),
             )
 
-    def _select(self, key):
-        candidates = self.connection.execute(
-            f"SELECT f.url, f.published_time FROM files f WHERE {source_sql()}=? "
-            "ORDER BY COALESCE(f.published_time,'') DESC, f.url",
-            (key,),
-        ).fetchall()
-        audit = []
-        recent = (self.now() - timedelta(days=180)).date().isoformat()
-        candidates = sorted(
-            candidates,
-            key=lambda r: (
-                not (recent <= str(r[1] or "") <= self.now().date().isoformat()),
-                str(r[1] or "") == "",
-                str(r[0]),
-            ),
+    def _selection_stopped(self):
+        return self.stop_check() or (
+            self.round_deadline is not None and self.clock() >= self.round_deadline
         )
-        for candidate in candidates:
-            if self.stop_check() or (
-                self.round_deadline is not None and self.clock() >= self.round_deadline
-            ):
+
+    def _rank_candidates(self, keys, *, visible_only=False):
+        if not keys:
+            return [], []
+        today = (
+            self.now().astimezone(ZoneInfo(self.config.get("timezone") or "Asia/Shanghai")).date()
+        )
+        recent = today - timedelta(days=180)
+        source_order = {key: index for index, key in enumerate(keys)}
+        audit, ranked = [], []
+        visible = (
+            "AND f.deleted_at IS NULL AND f.local_path<>'' AND c.status='ok'"
+            if visible_only
+            else ""
+        )
+        query = (
+            "SELECT f.id, f.url, f.title, f.original_filename, f.sha256, f.local_path, "
+            "f.deleted_at, f.published_time, c.markdown_content, c.status, c.error, "
+            "c.file_sha256, c.sha256 AS catalog_sha256, c.title AS catalog_title, "
+            "c.category, c.keywords, c.keywords_json, c.summary, "
+            f"{JOINED_SOURCE_KEY} AS source_key FROM files f {SOURCE_JOIN} "
+            f"JOIN canonical_sources s ON s.source_key={JOINED_SOURCE_KEY} AND s.status='active' "
+            "LEFT JOIN catalog_items c ON c.file_url=f.url "
+            f"WHERE s.source_key=ANY(?) {visible}"
+        )
+        # Read only a small page of bodies at a time, keeping scores and identities.
+        last_id = 0
+        while not self._selection_stopped():
+            batch = self.connection.execute(
+                query + " AND f.id>? ORDER BY f.id LIMIT 16", (list(keys), last_id)
+            ).fetchall()
+            if not batch:
                 break
-            selected_at = self.now().isoformat()
-            row = _load_file(self.connection, str(candidate[0]))
-            eligible, reason = assess_article(row)
-            if eligible:
-                identity = _identity(row)
-                content_key = _hash(identity["raw_sha256"] + identity["markdown_sha256"])
-                previous = self.connection.execute(
-                    "SELECT status FROM article_interpretations WHERE content_key=? "
-                    "AND status='ready' LIMIT 1",
-                    (content_key,),
-                ).fetchone()
-                if previous:
-                    eligible, reason = False, "content_version_already_interpreted"
-                else:
-                    exhausted = self._content_budget_reason(self._content_budget(content_key))
-                    if exhausted:
-                        eligible, reason = False, exhausted
-            audit.append(
-                {
+            for row in batch:
+                if self._selection_stopped():
+                    return [], audit
+                eligible, reason, research_body = _assess_article(row, daily=True)
+                decision = {
                     "file_url": row["url"],
-                    "selected": eligible,
+                    "source_key": row["source_key"],
+                    "selected": False,
                     "reason": reason,
                     "published_time": row.get("published_time") or None,
                 }
+                audit.append(decision)
+                if eligible:
+                    identity = _identity(row)
+                    value = _actuarial_ai_value(row, research_body)
+                    decision.update(
+                        content_key=_hash(identity["raw_sha256"] + identity["markdown_sha256"]),
+                        reason="lower_rank_not_examined",
+                        score=sum(value.values()),
+                        score_components=value,
+                    )
+                    ranked.append(decision)
+            last_id = batch[-1]["id"]
+        audit.sort(key=lambda item: item["file_url"])
+
+        def order(item):
+            value = item["published_time"] or ""
+            day = date.min
+            try:
+                if re.fullmatch(r"\d{4}(?:-\d{2})?", value):
+                    # Compare partial dates by their earliest possible day.
+                    day = date.fromisoformat(value + ("-01-01" if len(value) == 4 else "-01"))
+                elif re.match(r"^\d{4}-\d{2}-\d{2}(?:$|[T ])", value):
+                    day = datetime.fromisoformat(value.removesuffix("Z")).date()
+            except ValueError:
+                pass
+            if day > today:
+                day = date.min
+            return (
+                -item["score"],
+                not (len(value) >= 7 and recent <= day),
+                -day.toordinal(),
+                source_order[item["source_key"]],
+                item["file_url"],
             )
-            if eligible:
-                row["_selected_at"] = selected_at
-                return row, audit
-        return None, audit
+
+        ranked.sort(key=order)
+        return ranked, audit
+
+    def _selection_row(self, decision):
+        row = _load_file(self.connection, decision["file_url"], include_source=True)
+        if (
+            not row
+            or not assess_article(row, daily=True)[0]
+            or row["resolved_source_key"] != decision["source_key"]
+        ):
+            return None
+        identity = _identity(row)
+        return (
+            row
+            if decision["content_key"]
+            == _hash(identity["raw_sha256"] + identity["markdown_sha256"])
+            else None
+        )
+
+    def _candidate_row(self, decision, used_content):
+        content = decision["content_key"]
+        if self.connection.execute(
+            "SELECT 1 FROM article_interpretations WHERE content_key=? AND status='ready' LIMIT 1",
+            (content,),
+        ).fetchone():
+            return None, "content_version_already_interpreted"
+        if reason := used_content.get(content):
+            return None, reason
+        if (selected_at := decision.get("selected_at")) and (
+            self.now() - datetime.fromisoformat(selected_at)
+        ).total_seconds() >= MAX_ARTICLE_SECONDS:
+            return None, "content_selection_deadline_exhausted"
+        if exhausted := self._content_budget_reason(self._content_budget(content)):
+            return None, exhausted
+        row = self._selection_row(decision)
+        return (row, "") if row else (None, "source_version_no_longer_current")
+
+    def _eligible_candidates(self, ranked, used_content, used_sources, invalidated=()):
+        rejected = {(d["file_url"], d["content_key"]): d["reason"] for d in invalidated}
+        expired = {
+            d["content_key"]
+            for d in invalidated
+            if d["reason"] == "content_selection_deadline_exhausted"
+        }
+        for decision in ranked:
+            if self._selection_stopped():
+                return
+            if (
+                decision["reason"] != "lower_rank_not_examined"
+                or decision["source_key"] in used_sources
+            ):
+                continue
+            if decision["content_key"] in expired:
+                decision["reason"] = "content_selection_deadline_exhausted"
+                continue
+            if reason := rejected.get((decision["file_url"], decision["content_key"])):
+                decision["reason"] = reason
+                continue
+            row, reason = self._candidate_row(decision, used_content)
+            if row:
+                yield decision, row
+            else:
+                decision["reason"] = reason
+
+    def _other_slot_choices(self, receipt, slot):
+        used_content = {
+            invalidated["content_key"]: invalidated["reason"]
+            for other in receipt["slots"]
+            for invalidated in other.get("invalidated_selections", [])
+            if invalidated["reason"] == "content_selection_deadline_exhausted"
+        }
+        used_sources = set()
+        for other in receipt["slots"]:
+            if other is slot:
+                continue
+            choice = other.get("selection")
+            if not choice and other.get("interpretation_id"):
+                choice = self._get(other["interpretation_id"])
+            if choice:
+                used_content.setdefault(
+                    choice["content_key"], "content_version_already_selected_in_round"
+                )
+            used_sources.add(other["source_key"])
+        return used_content, used_sources
+
+    def _round_slots(self, receipt):
+        for slot in receipt["slots"]:
+            yield slot, False
+        if receipt.get("fallback_sources"):
+            for slot in receipt["slots"]:
+                if (
+                    slot["status"] == "skipped"
+                    and slot.get("reason")
+                    in {
+                        "no_qualified_candidate",
+                        "insufficient_evidence_within_model_budget",
+                    }
+                    and "scheduled_source_key" not in slot
+                ):
+                    yield slot, True
+
+    def _invalidate_selection(self, receipt, slot, reason, *, draft=None):
+        invalidated = {**slot["selection"], "selected": False, "reason": reason}
+        if draft:
+            invalidated["interpretation_id"] = draft["interpretation_id"]
+        history = [*slot.get("invalidated_selections", []), invalidated]
+        if scheduled_key := slot.get("scheduled_source_key"):
+            reset = {
+                "source_key": scheduled_key,
+                "status": "skipped",
+                "reason": slot["scheduled_source_reason"],
+                "decisions": slot["scheduled_source_decisions"],
+                "advanced": slot["advanced"],
+            }
+        else:
+            reset = {"source_key": slot["source_key"], "status": "queued", "decisions": []}
+        slot.clear()
+        slot.update(reset, invalidated_selections=history)
+        with self.storage.transaction():
+            if draft:
+                draft.update(
+                    status="skipped",
+                    error=reason,
+                    failure_stage="selection",
+                    origin_round_key=draft.get("origin_round_key") or receipt["round_key"],
+                )
+                self._save(draft)
+            self._receipt(receipt)
+
+    def _prepare_choice(self, row, slot):
+        choice = slot["selection"]
+        row["_selected_at"] = choice["selected_at"]
+        return self._prepare(row, slot["source_key"], choice["reason"])
+
+    def _prepare_slot(self, receipt, slot, scan, *, fallback, used_content, used_sources):
+        if pinned := slot.get("selection"):
+            row, reason = self._candidate_row(pinned, used_content)
+            if self._selection_stopped():
+                return None, None
+            if row:
+                try:
+                    return self._prepare_choice(row, slot)
+                except ValueError as exc:
+                    reason = str(exc)
+            self._invalidate_selection(receipt, slot, reason)
+            if slot["status"] == "skipped":
+                return None, None  # Revisit the original vacancy during the fallback pass.
+
+        ranked, audit = scan(slot, fallback)
+        for decision, row in self._eligible_candidates(
+            ranked, used_content, used_sources, slot.get("invalidated_selections", ())
+        ):
+            previous = dict(slot)
+            reason = (
+                "highest_actuarial_ai_value_fallback" if fallback else "highest_actuarial_ai_value"
+            )
+            decision.update(selected=True, reason=reason)
+            if fallback:
+                slot.update(
+                    scheduled_source_key=slot["source_key"],
+                    scheduled_source_reason=slot["reason"],
+                    scheduled_source_decisions=slot["decisions"],
+                    source_key=decision["source_key"],
+                    status="queued",
+                )
+                slot.pop("reason", None)
+            slot["decisions"] = [item for item in audit if item["source_key"] == slot["source_key"]]
+            slot["selection"] = {**decision, "selected_at": self.now().isoformat()}
+            self._receipt(receipt)
+            try:
+                return self._prepare_choice(row, slot)
+            except ValueError as exc:
+                decision.update(selected=False, reason=str(exc))
+                slot.clear()
+                slot.update(previous)
+                if not fallback and str(exc) != "insufficient_evidence_within_model_budget":
+                    slot.update(status="skipped", reason=str(exc))
+                    return None, None
+        if not fallback and not self._selection_stopped() and slot["status"] != "skipped":
+            slot.update(status="skipped", reason="no_qualified_candidate", decisions=audit)
+        return None, None
 
     def _prepare(self, row, key, reason):
         source = _canonical_source(self.connection, key)
@@ -2192,7 +2566,7 @@ class ArticleInterpretationService:
         )
         return draft, runtime
 
-    def _verify_link(self, draft, deadline):
+    def _verify_link(self, draft, deadline, *, expected_source_key=None):
         def remaining():
             value = deadline - self.clock()
             if value <= 0:
@@ -2214,8 +2588,17 @@ class ArticleInterpretationService:
             k: draft[k] for k in ("file_url", "raw_sha256", "markdown_sha256")
         }:
             raise ValueError("link_unavailable: resolver_identity")
-        if not _current(self.connection, draft):
+        current = _current_file(
+            self.connection, draft, include_source=expected_source_key is not None
+        )
+        if current is None:
             raise ValueError("source_version_no_longer_current")
+        if (
+            expected_source_key is not None
+            and current["resolved_source_key"] != expected_source_key
+        ):
+            draft.update(status="skipped", error="canonical_source_no_longer_current")
+            return
         saved_references = draft.get("references") or {}
         saved_authors = (
             {"authors": draft["authors"]}
@@ -2567,7 +2950,16 @@ class ArticleInterpretationService:
                 if not draft.get("body_markdown_zh"):
                     raise last_error
             draft["failure_stage"] = "link_validation"
-            self._verify_link(draft, deadline)
+            expected_source_key = next(
+                (
+                    slot["source_key"]
+                    for slot in (execution_receipt or {}).get("slots", ())
+                    if "scheduled_source_key" in slot
+                    and slot.get("interpretation_id") == draft["interpretation_id"]
+                ),
+                None,
+            )
+            self._verify_link(draft, deadline, expected_source_key=expected_source_key)
         except LLMAuthenticationError:
             draft.update(status="failed", error="authentication")
         except ArticleRequestCleanupError:
@@ -2924,19 +3316,19 @@ class ArticleInterpretationService:
                 }
             timezone_name = "Asia/Shanghai"
             key = round_key or self.now().astimezone(ZoneInfo(timezone_name)).date().isoformat()
+            saved_key = self.connection.execute(
+                "SELECT receipt_json FROM article_interpretation_rounds WHERE round_key=?",
+                (key,),
+            ).fetchone()
+            if saved_key and saved_key[0]["status"] in {"complete", "budget_exhausted"}:
+                return dict(saved_key[0])
             unfinished = self.connection.execute(
                 "SELECT receipt_json FROM article_interpretation_rounds "
                 "WHERE COALESCE(receipt_json->>'receipt_type','generation')='generation' "
                 "AND receipt_json->>'status' NOT IN ('complete','budget_exhausted','interrupted') "
                 "ORDER BY created_at LIMIT 1"
             ).fetchone()
-            saved = (
-                unfinished
-                or self.connection.execute(
-                    "SELECT receipt_json FROM article_interpretation_rounds WHERE round_key=?",
-                    (key,),
-                ).fetchone()
-            )
+            saved = unfinished or saved_key
             if saved:
                 receipt = dict(saved[0])
                 if receipt["status"] in {"complete", "budget_exhausted"}:
@@ -2967,6 +3359,7 @@ class ArticleInterpretationService:
                     "slots": [
                         {"source_key": k, "status": "queued", "decisions": []} for k in keys[:3]
                     ],
+                    "fallback_sources": keys[3:],
                     "provider_calls": 0,
                     "outer_attempts": 0,
                     "elapsed_seconds": 0,
@@ -2995,42 +3388,102 @@ class ArticleInterpretationService:
             if self._recover_reserved_attempt(receipt):
                 return receipt
             receipt["status"] = "running"
-            for slot in receipt["slots"]:
-                if slot["status"] in {"ready", "failed", "skipped"}:
+            alternate_scan = None
+
+            def scan(slot, fallback):
+                nonlocal alternate_scan
+                if not fallback:
+                    return self._rank_candidates([slot["source_key"]])
+                if alternate_scan is None:
+                    alternate_scan = self._rank_candidates(
+                        receipt["fallback_sources"], visible_only=True
+                    )
+                return alternate_scan
+
+            for slot, fallback in self._round_slots(receipt):
+                if not fallback and slot["status"] in {"ready", "failed", "skipped"}:
                     if not slot.get("advanced"):
                         self._advance(receipt, slot)
                     continue
-                if self.stop_check() or self.clock() >= deadline:
-                    receipt["status"] = "stopped" if self.stop_check() else "budget_exhausted"
-                    break
                 draft, runtime = None, None
                 if slot.get("interpretation_id"):
                     draft = self._get(slot["interpretation_id"])
                     if draft is None:
                         slot.update(status="skipped", reason="draft_missing")
+                consumed = draft and (
+                    draft.get("body_markdown_zh")
+                    or any(
+                        attempt.get("calls")
+                        or attempt.get("outer_attempts")
+                        or attempt.get("provider_seconds")
+                        for attempt in draft.get("attempts", [])
+                    )
+                )
+                if (
+                    consumed
+                    and "scheduled_source_key" in slot
+                    and draft.get("error") != "provider_cleanup"
+                ):
+                    row = _load_file(self.connection, draft["file_url"], include_source=True)
+                    if not row or row["resolved_source_key"] != slot["source_key"]:
+                        slot.update(status="skipped", reason="canonical_source_no_longer_current")
+                        self._receipt(receipt)
+                        continue
+                if draft and draft["status"] == "ready":
+                    if _current(self.connection, draft):
+                        slot.update(status="ready", reason="draft_and_evidence_valid")
+                    else:
+                        slot.update(status="skipped", reason="source_version_no_longer_current")
+                    if slot.get("advanced"):
+                        self._receipt(receipt)
+                    else:
+                        self._advance(receipt, slot)
+                    continue
+                if self.stop_check() or self.clock() >= deadline:
+                    receipt["status"] = "stopped" if self.stop_check() else "budget_exhausted"
+                    break
                 if _outer_attempt_count(receipt) >= 6 and not (
                     draft and draft.get("body_markdown_zh")
                 ):
                     receipt["status"] = "budget_exhausted"
                     break
+                unconsumed = draft and draft["status"] in {"queued", "running"} and not consumed
+                used_content, used_sources = (
+                    self._other_slot_choices(receipt, slot)
+                    if unconsumed or not slot.get("interpretation_id")
+                    else ({}, set())
+                )
+                if unconsumed:
+                    choice = slot.get("selection") or {
+                        **{
+                            field: draft[field]
+                            for field in ("file_url", "source_key", "content_key")
+                        },
+                        "selected_at": draft["selection_started_at"],
+                    }
+                    row, reason = self._candidate_row(choice, used_content)
+                    if row is None:
+                        slot["selection"] = choice
+                        self._invalidate_selection(receipt, slot, reason, draft=draft)
+                        draft = None
+                        if slot["status"] == "skipped":
+                            continue  # Revisit the restored vacancy after the scheduled slots.
                 if not slot.get("interpretation_id"):
-                    row, decisions = self._select(slot["source_key"])
-                    slot["decisions"] = decisions
-                    if self.stop_check() or self.clock() >= deadline:
+                    try:
+                        draft, runtime = self._prepare_slot(
+                            receipt,
+                            slot,
+                            scan,
+                            fallback=fallback,
+                            used_content=used_content,
+                            used_sources=used_sources,
+                        )
+                    except LLMAuthenticationError:
+                        receipt["status"] = "authentication"
+                        break
+                    if self._selection_stopped() and not draft:
                         receipt["status"] = "stopped" if self.stop_check() else "budget_exhausted"
                         break
-                    if row:
-                        try:
-                            draft, runtime = self._prepare(
-                                row, slot["source_key"], decisions[-1]["reason"]
-                            )
-                        except LLMAuthenticationError:
-                            receipt["status"] = "authentication"
-                            break
-                        except ValueError as exc:
-                            slot.update(status="skipped", reason=str(exc))
-                    else:
-                        slot.update(status="skipped", reason="no_qualified_candidate")
                     if draft:
                         slot["interpretation_id"] = draft["interpretation_id"]
                         slot["provider_calls_before"] = (
@@ -3056,12 +3509,14 @@ class ArticleInterpretationService:
                         slot["input_fingerprint"] = draft["input_fingerprint"]
                         slot["generation_options"] = draft["coverage"]["generation_options"]
                         slot["source"] = draft["coverage"]["source"]
-                    if draft:
                         self._receipt(receipt)
                 if draft:
                     if not draft.get("origin_round_key"):
                         draft["origin_round_key"] = receipt["round_key"]
                         self._save(draft)
+                    if self._selection_stopped() and not draft.get("body_markdown_zh"):
+                        receipt["status"] = "stopped" if self.stop_check() else "budget_exhausted"
+                        break
                     if (
                         draft["status"] in {"queued", "running"}
                         or draft.get("error") in {"authentication", "interrupted"}
@@ -3094,7 +3549,10 @@ class ArticleInterpretationService:
                         status=draft["status"],
                         reason=draft.get("error") or "draft_and_evidence_valid",
                     )
-                self._advance(receipt, slot)
+                if not slot.get("advanced"):
+                    self._advance(receipt, slot)
+                elif draft:
+                    self._receipt(receipt)
             else:
                 receipt["status"] = "complete"
             receipt["elapsed_seconds"] += max(0, self.clock() - started)
