@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 from ai_actuarial.api.app import create_app
+from ai_actuarial.api.routers import reg_prod
+from ai_actuarial.services.token_encryption import TokenEncryption
+from ai_actuarial.storage import Storage
 from tests.postgres_helpers import postgres_url_for_path
 
 
@@ -44,6 +50,49 @@ def test_fastapi_health_endpoint_returns_ok() -> None:
     body = response.json()
     assert body["status"] == "ok"
     assert body["backend"] == "fastapi"
+
+
+def test_internal_reg_prod_reaches_bound_chatbot_with_csrf_enabled(monkeypatch) -> None:
+    monkeypatch.setenv("ENABLE_CSRF", "1")
+    monkeypatch.setenv("REQUIRE_AUTH", "1")
+    monkeypatch.setenv("REG_PROD_INTERNAL_TOKEN", "internal-test-token")
+    monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(TokenEncryption, "_instance", None)
+    config = Path(os.environ["CONFIG_PATH"])
+    with config.open("a", encoding="utf-8") as stream:
+        stream.write(
+            "ai_config:\n  chatbot:\n    provider: openai\n    model: gpt-6-luna\n"
+            "    credential_id: openai:llm:instance:reg-qa-test\n"
+        )
+    app = create_app()
+    assert app.state.enable_csrf
+    storage = Storage(app.state.database)
+    try:
+        storage.upsert_llm_provider(
+            provider="openai",
+            api_key_encrypted=TokenEncryption().encrypt("fixture-key"),
+            base_url="https://fixture.invalid/v1",
+            instance_id="reg-qa-test",
+        )
+    finally:
+        storage.close()
+    upstream = Mock(side_effect=RuntimeError("Synthetic upstream failure"))
+    monkeypatch.setattr(reg_prod.openai, "AsyncOpenAI", upstream)
+    response = TestClient(app).post(
+        "/_internal/reg-prod/answer",
+        headers={"Authorization": "Bearer internal-test-token"},
+        json={
+            "question": "What applies?",
+            "locale": "en",
+            "records": [
+                {"number": 1, "title": "Example", "library": "regulations", "text": "Evidence"}
+            ],
+        },
+    )
+    assert response.status_code == 503
+    upstream.assert_called_once_with(
+        api_key="fixture-key", base_url="https://fixture.invalid/v1", max_retries=0, timeout=32.0
+    )
 
 
 def test_fastapi_migration_status_reports_gateway_state() -> None:

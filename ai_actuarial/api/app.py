@@ -50,6 +50,7 @@ from .routers.rag_admin import router as rag_admin_router
 from .routers.read import router as read_router
 from .routers.ready_data_automation import router as ready_data_automation_router
 from .routers.ready_data_publication import router as ready_data_publication_router
+from .routers.reg_prod import router as reg_prod_router
 from .routers.support import router as support_router
 from .routers.weekly_updates import router as weekly_updates_router
 
@@ -309,6 +310,7 @@ def create_app() -> FastAPI:
     )
     app.include_router(agentic_rag_router, prefix="/api", tags=["agentic-rag"])
     app.include_router(chat_router, prefix="/api", tags=["chat"])
+    app.include_router(reg_prod_router)
 
     app.state.fastapi_session_secret = os.getenv(
         "FASTAPI_SESSION_SECRET", settings.FASTAPI_SESSION_SECRET

@@ -1,23 +1,35 @@
 import { useState, useEffect, useCallback } from "react";
 
-function getInitialTheme(): string {
-  const saved = localStorage.getItem("theme");
-  if (saved) return saved;
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
+const SYSTEM_THEME = "(prefers-color-scheme: dark)";
 
 export function useTheme() {
-  const [theme, setTheme] = useState(getInitialTheme);
+  const [preference, setPreference] = useState(() => localStorage.getItem("theme"));
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia(SYSTEM_THEME).matches);
+  const theme = preference === "dark" || preference === "light" ? preference : systemDark ? "dark" : "light";
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.classList.toggle("dark", theme === "dark");
-    localStorage.setItem("theme", theme);
+    document.documentElement.classList.toggle("dark", theme === "dark");
   }, [theme]);
+  useEffect(() => {
+    const systemTheme = window.matchMedia(SYSTEM_THEME);
+    const updateSystem = () => setSystemDark(systemTheme.matches);
+    const restore = () => {
+      setPreference(localStorage.getItem("theme"));
+      updateSystem();
+    };
+    systemTheme.addEventListener("change", updateSystem);
+    window.addEventListener("pageshow", restore);
+    return () => {
+      systemTheme.removeEventListener("change", updateSystem);
+      window.removeEventListener("pageshow", restore);
+    };
+  }, []);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
-  }, []);
+    const next = theme === "dark" ? "light" : "dark";
+    localStorage.setItem("theme", next);
+    setPreference(next);
+  }, [theme]);
 
   return { theme, toggleTheme };
 }
