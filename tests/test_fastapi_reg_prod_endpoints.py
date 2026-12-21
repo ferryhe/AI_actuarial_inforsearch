@@ -24,13 +24,14 @@ HEADERS = {**SERVICE_HEADERS, "X-Reg-Prod-Turn": FAKE_TURN}
 RECORD = {"number": 1, "title": "Test law", "library": "regulations", "text": "Test evidence"}
 PAYLOAD = {"question": "What applies?", "locale": "en", "records": [RECORD]}
 BINDING = "openai:llm:instance:qa"
-GENERATE_PAYLOAD = {
+NEW_GENERATE_PAYLOAD = {
     "step": "plan",
     "system": "Select the provision and any exceptions. Return only search terms.",
     "input": '{"question":"What applies?","previousQuestions":["Which scope?"],"mode":"actuarial"}',
-    "max_output_tokens": 1,
     "reasoning_effort": "low",
 }
+GENERATE_PAYLOAD = {**NEW_GENERATE_PAYLOAD, "max_output_tokens": 1}
+OUTPUT_CAP_FIELDS = {"max_output_tokens", "max_tokens", "max_completion_tokens"}
 
 
 def _app_client() -> TestClient:
@@ -162,7 +163,7 @@ def test_internal_answer_uses_bound_responses_api(monkeypatch, provider_reply: s
         assert body["model"] == "gpt-6-luna"
         assert body["store"] is False
         assert body["reasoning"] == {"effort": "low"}
-        assert body["max_output_tokens"] == 1200
+        assert OUTPUT_CAP_FIELDS.isdisjoint(body)
         assert body["service_tier"] == "default"
         assert json.loads(body["input"]) == PAYLOAD
         assert "[1] [2]" in body["instructions"]
@@ -173,7 +174,7 @@ def test_internal_answer_uses_bound_responses_api(monkeypatch, provider_reply: s
             json={
                 "status": "completed" if provider_reply != "incomplete" else "incomplete",
                 "usage": (
-                    {"input_tokens": 42, "output_tokens": 12}
+                    {"input_tokens": 42, "output_tokens": 12_123}
                     if provider_reply != "missing-usage"
                     else None
                 ),
@@ -206,7 +207,7 @@ def test_internal_answer_uses_bound_responses_api(monkeypatch, provider_reply: s
         assert response.json() == {
             "answer": "Applies [1].",
             "input_tokens": 42,
-            "output_tokens": 12,
+            "output_tokens": 12_123,
         }
     else:
         assert response.status_code == 503
@@ -276,7 +277,7 @@ def test_generate_rejects_missing_or_wrong_bearer_before_reading_body(
     "payload",
     [
         {key: value for key, value in GENERATE_PAYLOAD.items() if key != missing}
-        for missing in GENERATE_PAYLOAD
+        for missing in NEW_GENERATE_PAYLOAD
     ]
     + [
         {**GENERATE_PAYLOAD, **override}
@@ -287,6 +288,7 @@ def test_generate_rejects_missing_or_wrong_bearer_before_reading_body(
             {"max_output_tokens": True},
             {"max_output_tokens": 1.0},
             {"max_output_tokens": "1"},
+            {"max_output_tokens": None},
             {"reasoning_effort": "minimal"},
             {"model": "other"},
             {"system": None},
@@ -321,8 +323,9 @@ def test_generate_rejects_non_json_media_type_and_non_utf8_json(generate_client)
 
 
 @pytest.mark.parametrize("step_case", ["plan", "checklist", "draft", "review"])
+@pytest.mark.parametrize("legacy_field", [True, False], ids=["legacy-field", "omitted-field"])
 def test_generate_preserves_legacy_engine_prompts_and_outputs(
-    monkeypatch, generate_client, step_case
+    monkeypatch, generate_client, step_case, legacy_field
 ) -> None:
     task = {
         "question": "概述示例条款",
@@ -389,17 +392,19 @@ def test_generate_preserves_legacy_engine_prompts_and_outputs(
         "step": step,
         "system": f"  {step_case}: preserve format.\n",
         "input": json.dumps(source_input, ensure_ascii=False),
-        "max_output_tokens": output_limit,
         "reasoning_effort": effort,
     }
+    if legacy_field:
+        payload["max_output_tokens"] = output_limit
     if step_case == "draft":
         assert len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 256 * 1024
-    transport = Mock(return_value=_generated_text(output))
+    usage = {"input_tokens": 42, "output_tokens": 12_123}
+    transport = Mock(return_value=_generated_text(output, usage=usage))
     upstream = _mock_responses(monkeypatch, transport)
     client, credentials = generate_client
     response = client.post(GENERATE_PATH, headers=HEADERS, json=payload)
     assert response.status_code == 200
-    assert response.json() == {"text": output, "input_tokens": 42, "output_tokens": 19}
+    assert response.json() == {"text": output, **usage}
     credentials.assert_called_once_with("test-db")
     upstream.assert_called_once_with(
         api_key="fixture-key",
@@ -418,7 +423,6 @@ def test_generate_preserves_legacy_engine_prompts_and_outputs(
         "input": payload["input"],
         "store": False,
         "reasoning": {"effort": effort},
-        "max_output_tokens": output_limit,
         "service_tier": "default",
     }
 
@@ -568,8 +572,9 @@ def test_generate_fails_closed_when_binding_is_unavailable(monkeypatch, generate
     [
         (PATH, PAYLOAD, "disabled"),
         (GENERATE_PATH, GENERATE_PAYLOAD, "disabled"),
+        (GENERATE_PATH, NEW_GENERATE_PAYLOAD, "disabled"),
         (GENERATE_PATH, {**GENERATE_PAYLOAD, "reasoning_effort": "medium"}, "enabled"),
-        (GENERATE_PATH, {**GENERATE_PAYLOAD, "reasoning_effort": "high"}, "enabled"),
+        (GENERATE_PATH, {**NEW_GENERATE_PAYLOAD, "reasoning_effort": "high"}, "enabled"),
     ],
 )
 @pytest.mark.parametrize("finish_reason", ["stop", "length"])
@@ -604,7 +609,7 @@ def test_internal_deepseek_uses_bound_model_and_chat_completions(
         assert body["model"] == "deepseek-flash"
         assert body["thinking"] == {"type": thinking}
         assert body.get("reasoning_effort") == ("high" if thinking == "enabled" else None)
-        assert body["max_tokens"] == (1200 if path == PATH else payload["max_output_tokens"])
+        assert OUTPUT_CAP_FIELDS.isdisjoint(body)
         assert body["stream"] is False
         assert body["messages"][0]["content"] == (
             reg_prod.INSTRUCTIONS if path == PATH else payload["system"]
@@ -627,7 +632,11 @@ def test_internal_deepseek_uses_bound_model_and_chat_completions(
                         "index": 0,
                     }
                 ],
-                "usage": {"prompt_tokens": 42, "completion_tokens": 31, "total_tokens": 73},
+                "usage": {
+                    "prompt_tokens": 42,
+                    "completion_tokens": 12_123,
+                    "total_tokens": 12_165,
+                },
             },
         )
 
@@ -641,4 +650,4 @@ def test_internal_deepseek_uses_bound_model_and_chat_completions(
     else:
         assert response.status_code == 200
         output = {"answer": "Evidence [1]."} if path == PATH else {"text": "  Evidence [1].  "}
-        assert response.json() == {**output, "input_tokens": 42, "output_tokens": 31}
+        assert response.json() == {**output, "input_tokens": 42, "output_tokens": 12_123}

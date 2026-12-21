@@ -35,10 +35,10 @@ Caddy 用原会话、`X-Forwarded-Method` 和 `X-Forwarded-Uri` 调用私网 `GE
 
 | 私网 POST | JSON 请求 | JSON 成功响应 |
 | --- | --- | --- |
-| `/_internal/reg-prod/generate` | `step` 为 plan、draft 或 review，`system`、`input`、`max_output_tokens` 在 1–8192 之间、`reasoning_effort` 为 low、medium 或 high | `text`、`input_tokens`、`output_tokens` |
+| `/_internal/reg-prod/generate` | `step` 为 plan、draft 或 review，`system`、`input`、`reasoning_effort` 为 low、medium 或 high。旧包可选传入 1–8192 的整数 `max_output_tokens` | `text`、`input_tokens`、`output_tokens` |
 | `/_internal/reg-prod/answer` | `question`、`locale` 为 en 或 zh、`records` 数组 | `answer`、`input_tokens`、`output_tokens` |
 
-简答正文上限 256 KiB，调用时限 32 秒。多步请求上限 1 MiB，单步时限 180 秒，调用方要留出转发、凭据读取和响应处理时间。OpenAI 保留 Responses 的思考级别、证据、输出上限及用量语义。DeepSeek 发送 system/user 消息、输出上限和显式 thinking 设置。low 关闭 thinking，medium 与 high 启用 thinking 并指定 high。两条兼容接口要求非空完整输出和整数 token 用量。详见[供应商思考模式说明](https://api-docs.deepseek.com/guides/thinking_mode/)。
+简答正文上限 256 KiB，调用时限 32 秒。多步请求上限 1 MiB，单步时限 180 秒，调用方要留出转发、凭据读取和响应处理时间。旧字段 `max_output_tokens` 只用于主站读取并验证旧包请求。两条接口均省略供应商的输出上限参数，由模型自身限制决定生成长度。OpenAI Responses 保留思考级别和证据。DeepSeek 显式设置 thinking，low 关闭，medium 与 high 启用并指定 high。两条接口要求非空完整输出，返回供应商报告的原始整数用量。供应商截断时返回 503，主站不自动重试。[OpenAI 请求协议](https://developers.openai.com/api/reference/python/resources/responses/methods/create) · [DeepSeek 请求协议](https://api-docs.deepseek.com/api/create-chat-completion/) · [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)
 
 主站首次调用模型前原子扣 1 次。凭证有效期 15 分钟。一次提问的并发步骤与重放共用同一扣额结果，每一步重新核对账号启用状态。读取、无效问题和生成之前的快照冲突不扣。已进入生成后的失败计费，调用方不自动重发。UTC 每天刷新，管理员重置与 Chat、Assistant 共用已使用次数。读者通过 `GET /api/user/me` 查询用量。
 
@@ -46,6 +46,6 @@ Caddy 用原会话、`X-Forwarded-Method` 和 `X-Forwarded-Uri` 调用私网 `GE
 
 ## 开通及回退顺序
 
-1. 采用同一问题和证据，分别验证国内 DeepSeek 与海外 OpenAI。核对 Quick、Deep、追问、单篇引用、版本、用量、模型调用次数及耗时。用 NAIC Model 275 第 6 节复核披露追问及三步之后的 503，用 Assurity Critical Illness PRO 的 30 天犹豫期核对产品证据。记录真实模型证据与夹具结果。
+1. 采用同一问题和证据，分别验证国内 DeepSeek 与海外 OpenAI。核对 Quick、Deep、追问、单篇引用、版本、用量、模型调用次数及耗时。使用兼容 [#69](https://github.com/ferryhe/US-actuarial-regulations/issues/69) 的制品，核对超过 8,192 token 且完整结束的输出可以通过两端，并保留供应商截断的拒绝行为。用 NAIC Model 275 第 6 节复核披露追问及三步之后的 503，用 Assurity Critical Illness PRO 的 30 天犹豫期核对产品证据。分别记录真实模型与夹具结果。
 2. 每次只接线一站。切换前暂时关闭旧市场问答。用更新后的主站迁移和模型接口、已支持提问凭证的法规制品以及新网关一起完成隔离验证。确认市场使用主站的日额，保留短时限流和并发保护。完成对应站点验收后再开放下级入口。
 3. 问答故障时让网关临时对市场问答返回 503，保留浏览。门禁故障时关闭受保护市场路由，保留地球和公开市场概览以及主站其余功能。回退时继续阻止旧匿名市场路由，不删除账号、额度和已导入内容。海外压缩可以独立移除 `overseas-detail` import。市场数据按其发布流程回退。

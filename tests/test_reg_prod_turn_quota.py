@@ -110,6 +110,7 @@ def test_same_turn_is_charged_once_across_both_model_paths(site):
     assert _generate(site, turn, payload={**GENERATE, "input": " "}).status_code == 422
     assert _quota(site, session)["used"] == 0
     site.model.assert_not_called()
+    site.model.return_value = ("Answer [1].", 5, 12_123)
 
     with closing(Storage(site.db)) as storage:
         chat._enforce_chat_quota(
@@ -120,11 +121,17 @@ def test_same_turn_is_charged_once_across_both_model_paths(site):
             ),
         )
     with ThreadPoolExecutor(max_workers=4) as pool:
+        review = {k: v for k, v in GENERATE.items() if k != "max_output_tokens"}
         requests = [
             pool.submit(_generate, site, turn, payload={**GENERATE, "step": step})
-            for step in ("plan", "draft", "review")
-        ] + [pool.submit(_generate, site, turn, path="answer", payload=ANSWER)]
-        assert [request.result().status_code for request in requests] == [200] * 4
+            for step in ("plan", "draft")
+        ] + [
+            pool.submit(_generate, site, turn, payload={**review, "step": "review"}),
+            pool.submit(_generate, site, turn, path="answer", payload=ANSWER),
+        ]
+        responses = [request.result() for request in requests]
+        assert [response.status_code for response in responses] == [200] * 4
+        assert [response.json()["output_tokens"] for response in responses] == [12_123] * 4
     assert _generate(site, turn).status_code == 200
     assert site.model.call_count == 5
     assert _quota(site, session)["used"] == 2

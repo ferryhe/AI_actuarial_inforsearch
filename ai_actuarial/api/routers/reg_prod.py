@@ -72,7 +72,8 @@ class GenerateRequest(BaseModel):
     step: Literal["plan", "draft", "review"]
     system: str
     input: str
-    max_output_tokens: int = Field(ge=1, le=8192)
+    # Older market bundles still send this field. It is only validated at the boundary.
+    max_output_tokens: int = Field(default=8192, ge=1, le=8192, exclude=True)
     reasoning_effort: ReasoningEffort
 
 
@@ -224,7 +225,6 @@ async def _generate(
     model: str,
     instructions: str,
     input_text: str,
-    max_output_tokens: int,
     reasoning_effort: ReasoningEffort,
     timeout: float,
     follow_redirects: bool = True,
@@ -253,7 +253,6 @@ async def _generate(
                         {"role": "system", "content": instructions},
                         {"role": "user", "content": input_text},
                     ],
-                    max_tokens=max_output_tokens,
                     stream=False,
                     extra_body=options,
                 ),
@@ -274,7 +273,6 @@ async def _generate(
                 input=input_text,
                 store=False,
                 reasoning={"effort": reasoning_effort},
-                max_output_tokens=max_output_tokens,
                 service_tier="default",
             ),
             timeout=timeout,
@@ -319,7 +317,6 @@ async def answer_reg_prod(request: Request) -> dict[str, str | int]:
             model=model,
             instructions=INSTRUCTIONS,
             input_text=payload.model_dump_json(exclude_unset=True),
-            max_output_tokens=1200,
             reasoning_effort="low",
             timeout=TIMEOUT_SECONDS,
         )
@@ -352,7 +349,6 @@ async def generate_reg_prod(request: Request) -> dict[str, str | int]:
             model=model,
             instructions=payload.system,
             input_text=payload.input,
-            max_output_tokens=payload.max_output_tokens,
             reasoning_effort=payload.reasoning_effort,
             timeout=GENERATE_TIMEOUT_SECONDS,
             follow_redirects=False,
