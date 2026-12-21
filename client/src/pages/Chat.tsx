@@ -494,6 +494,17 @@ export default function Chat() {
   const closeSidebarRef = useRef<HTMLButtonElement>(null);
   const mobileDrawerWasOpenRef = useRef(false);
   const routeExplainKeyRef = useRef<string | null>(null);
+  const routeDocument = routeState?.explainDocument;
+  const routeExplainKey = routeDocument?.file_url
+    ? `${routeDocument.file_url}\n${routeDocument.filename || ""}\n${routeDocument.title || ""}`
+    : "";
+  const currentRouteExplainKeyRef = useRef(routeExplainKey);
+  currentRouteExplainKeyRef.current = routeExplainKey;
+  const routeMountedRef = useRef(false);
+  useEffect(() => {
+    routeMountedRef.current = true;
+    return () => { routeMountedRef.current = false; };
+  }, []);
   const processedAskAiTargetKeyRef = useRef<string | null>(null);
   const sessionEpochRef = useRef(0);
   const scopeClearRequestRef = useRef(0);
@@ -745,10 +756,10 @@ export default function Chat() {
     }
   }
 
-  async function askAboutDocument(doc: AvailableDocument) {
+  async function askAboutDocument(doc: AvailableDocument, options?: SendMessageOptions) {
     const questionText = `${t("chat.explain_document")}: "${getChatDisplayName(doc, t("chat.document_fallback"))}"`;
     if (canUseConversations) setSidebarTab("conversations");
-    await sendMessage({ text: questionText, document: doc });
+    await sendMessage({ ...options, text: questionText, document: doc });
   }
 
   async function retryFailedMessage(message: Message) {
@@ -762,12 +773,14 @@ export default function Chat() {
     }));
     if (Array.isArray(retry?.kb_ids)) setSelectedKbs(retry.kb_ids);
     if (retry?.rag_mode === "agentic" || retry?.rag_mode === "standard") setRagMode(retry.rag_mode);
+    if (retry?.require_document_content) setMessages((current) => current.filter((item) => item !== message));
     await sendMessage({
       text: message.content,
       documents: documents.length ? documents : undefined,
       modeOverride: retry?.mode,
       kbIds: retry?.kb_ids,
       ragModeOverride: retry?.rag_mode,
+      requireDocumentContent: retry?.require_document_content,
     });
   }
 
@@ -833,16 +846,23 @@ export default function Chat() {
   }
 
   useEffect(() => {
-    const doc = routeState?.explainDocument;
-    if (!doc?.file_url) return;
-
-    const explainKey = `${doc.file_url}\n${doc.filename || ""}\n${doc.title || ""}`;
-    if (routeExplainKeyRef.current === explainKey) return;
-    routeExplainKeyRef.current = explainKey;
-
-    void askAboutDocument(doc);
-    navigate(location, { replace: true, state: null });
-  }, [location, navigate, routeState]);
+    if (!routeDocument || !routeExplainKey) {
+      routeExplainKeyRef.current = null;
+      return;
+    }
+    if (authLoading || sending || loadingConversation || conversationLoadError || clearingDocumentScope) return;
+    if (routeExplainKeyRef.current === routeExplainKey) return;
+    routeExplainKeyRef.current = routeExplainKey;
+    void askAboutDocument(routeDocument, {
+      requireDocumentContent: routeState?.requireDocumentContent,
+      consumeRoute: () => {
+        if (!routeMountedRef.current || currentRouteExplainKeyRef.current !== routeExplainKey) return false;
+        navigate(location, { replace: true, state: null });
+        return true;
+      },
+    });
+  }, [authLoading, clearingDocumentScope, conversationLoadError, loadingConversation,
+    location, navigate, routeDocument, routeExplainKey, routeState, sending]);
 
   async function sendMessage(options?: SendMessageOptions): Promise<boolean> {
     const text = (options?.text ?? input).trim();
@@ -870,11 +890,6 @@ export default function Chat() {
         filename: document.filename,
         title: document.title,
       }));
-    if (explicitlySelectedDocuments.length) {
-      setDocumentScope(requestDocumentScope);
-      documentScopeSwitchPendingRef.current = true;
-      setDocumentScopeClearPending(false);
-    }
     const clearScopeForRequest = (
       documentScopeClearPending && explicitlySelectedDocuments.length === 0
     );
@@ -896,15 +911,39 @@ export default function Chat() {
     setSending(true);
     setErrorMsg(null);
     const userMsg: Message = { role: "user", content: text };
-    setMessages((prev) => [...prev, userMsg]);
-    if (!options?.text) {
-      setInput("");
-    }
-    if (!options?.text && inputRef.current) {
-      inputRef.current.style.height = "auto";
-    }
 
     try {
+      const documentContexts = documentInputs.length > 0
+        ? await Promise.all(documentInputs.map((doc) => loadDocumentMarkdown(doc)))
+        : [];
+      if (!routeMountedRef.current || sessionEpoch !== sessionEpochRef.current) return false;
+      // Clear the entry before sending so Back cannot submit the same question again.
+      if (options?.consumeRoute?.() === false) return false;
+      if (explicitlySelectedDocuments.length) {
+        setDocumentScope(requestDocumentScope);
+        documentScopeSwitchPendingRef.current = true;
+        setDocumentScopeClearPending(false);
+      }
+      if (options?.requireDocumentContent && documentContexts.some(({ content }) => !content)) {
+        setMessages((prev) => [...prev, {
+          ...userMsg,
+          metadata: {
+            status: "failed",
+            error_code: "CHAT_DOCUMENT_EMPTY",
+            retryable: true,
+            retry_request: {
+              document_sources: requestDocumentScope,
+              require_document_content: true,
+            },
+          },
+        }]);
+        return false;
+      }
+      setMessages((prev) => [...prev, userMsg]);
+      if (!options?.text) {
+        setInput("");
+        if (inputRef.current) inputRef.current.style.height = "auto";
+      }
       if (shouldUseAgentic) {
         const activeMode = options?.modeOverride || mode;
         const agenticKb = selectedAgenticKb as KnowledgeBase;
@@ -947,10 +986,6 @@ export default function Chat() {
         return true;
       }
 
-      const documentContexts = documentInputs.length > 0
-        ? await Promise.all(documentInputs.map((doc) => loadDocumentMarkdown(doc)))
-        : [];
-      if (sessionEpoch !== sessionEpochRef.current) return false;
       const activeMode = options?.modeOverride || mode;
       const res = await queryChat({
         conversation_id: activeConvId,

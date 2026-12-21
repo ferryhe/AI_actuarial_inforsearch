@@ -6,14 +6,32 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import Layout from "@/components/Layout";
 import FileDetail from "@/pages/FileDetail";
 import { buildInterpretationHtml, buildInterpretationMarkdown, interpretationBody } from "@/lib/article-interpretation-format";
-const { apiGet, apiPost } = vi.hoisted(() => ({ apiGet: vi.fn(), apiPost: vi.fn() }));
+const { apiGet, apiPost, auth } = vi.hoisted(() => ({ apiGet: vi.fn(), apiPost: vi.fn(), auth: vi.fn() }));
 const reviewedFranceAuthors = ["Virginie Normand", "Léonard Fontaine", "Vincent Dalon", "Alexandre Eby"];
 vi.mock("@/lib/api", () => ({ apiGet, apiPost, apiDelete: vi.fn() }));
 vi.mock("@/hooks/use-task-options", () => ({ useTaskOptions: () => ({ catalogProviders: ["OpenAI"], conversionToolsInfo: [{ name: "local", provider: "local", displayName: "Local" }] }) }));
-vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ permissions: ["catalog.write", "catalog.read", "tasks.run", "config.read", "files.delete", "files.write", "markdown.write"] }) }));
+vi.mock("@/context/AuthContext", () => ({ useAuth: () => auth() }));
+beforeEach(() => auth.mockReturnValue({ permissions: ["catalog.write", "catalog.read", "tasks.run", "config.read", "files.delete", "files.write", "markdown.write"] }));
 vi.mock("@/hooks/use-theme", () => ({ useTheme: () => ({ theme: "light", toggleTheme: vi.fn() }) }));
 beforeEach(() => { window.scrollTo = vi.fn(); window.history.pushState({}, "", "/file-detail?url=file-smoke"); apiGet.mockImplementation((url) => Promise.resolve(url.includes("/detail") ? { file: { url: "file-smoke", title: "Smoke file", original_filename: "smoke.pdf", source_site: "smoke", content_type: "text/plain", bytes: 12, local_path: "/tmp/smoke.txt", category: "General", summary: "Summary", keywords: ["actuarial"] } } : url.includes("/markdown") ? { markdown: { markdown_content: "text", markdown_source: "manual" } } : url.includes("chunk-sets") ? { chunk_sets: [] } : url.includes("categories") ? { categories: { General: [] } } : url.includes("chunk/profiles") ? { profiles: [{ profile_id: "p", name: "Default" }] } : { tasks: [] })); });
 afterEach(() => { cleanup(); localStorage.removeItem("lang"); });
+
+it.each([true, false])("opens reader details without fetching maintenance data (body available %s)", async (hasMarkdown) => {
+  auth.mockReturnValue({ isLoggedIn: false, permissions: ["files.read", "catalog.read", "markdown.read", "chat.view"] });
+  apiGet.mockClear();
+  apiGet.mockImplementation(async (url) => url.includes("/files/detail?")
+    ? { file: { url: "file-smoke", title: "Smoke file", bytes: 12, summary: "Reader summary", has_markdown: hasMarkdown } }
+    : {});
+  render(<Layout><FileDetail /></Layout>);
+  expect(await screen.findByText("Reader summary")).toBeInTheDocument();
+  expect(screen.queryByTestId("button-md-view")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("nav-categories")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("nav-knowledge")).not.toBeInTheDocument();
+  expect(screen.getByTestId("button-ai-explain")).toHaveProperty("disabled", !hasMarkdown);
+  const paths = apiGet.mock.calls.map(([path]) => String(path));
+  expect(paths).toContain("/api/files/detail?url=file-smoke&view=compact");
+  expect(paths.some((path) => /markdown|chunk-sets|\/chunk\/profiles|\/embeddings\/coverage/.test(path))).toBe(false);
+});
 it.each([
   { scenario: "mixed links", hasReportFiles: true },
   { scenario: "references only", hasReportFiles: false },

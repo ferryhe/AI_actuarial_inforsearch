@@ -3,7 +3,8 @@ import { useLocation, Link } from "wouter";
 import { apiPost, setStoredAuthToken } from "@/lib/api";
 import { formatAuthSubmitError } from "@/lib/auth-errors";
 import { useAuth } from "@/context/AuthContext";
-import { useI18n } from "@/hooks/use-i18n";
+import { regProdDefaultLang, useI18n } from "@/hooks/use-i18n";
+import { regProdAuthPath, regProdReturnPath, useRawSearchParams } from "@/lib/navigation";
 import { BookOpen, Clipboard, Eye, EyeOff, Home } from "lucide-react";
 
 type LoginMode = "email" | "token";
@@ -11,7 +12,8 @@ type LoginMode = "email" | "token";
 export default function Login() {
   const [, navigate] = useLocation();
   const { refresh } = useAuth();
-  const { t, toggleLang } = useI18n();
+  const next = regProdReturnPath(useRawSearchParams().get("next"));
+  const { t, toggleLang } = useI18n(next ? regProdDefaultLang() : undefined);
   const [mode, setMode] = useState<LoginMode>("email");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -32,8 +34,11 @@ export default function Login() {
       setStoredAuthToken("", true);
       await apiPost("/api/auth/login", { email, password });
       setStoredAuthToken("", true);
-      await refresh();
-      navigate("/");
+      if (next) window.location.assign(next);
+      else {
+        await refresh();
+        navigate("/");
+      }
     } catch (err) {
       setError(formatAuthSubmitError(err, t, "auth.error.login_failed"));
     } finally {
@@ -210,7 +215,7 @@ export default function Login() {
 
         <p className="mt-6 text-center text-sm text-muted-foreground">
           {t("login.no_account")} {" "}
-          <Link href="/register" className="font-medium text-primary hover:underline">
+          <Link href={regProdAuthPath("register", next)} className="font-medium text-primary hover:underline">
             {t("auth.register")}
           </Link>
         </p>

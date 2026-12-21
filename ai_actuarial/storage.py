@@ -4383,7 +4383,7 @@ class Storage:
                     first_seen = current["last_seen"]
             record_site_version(self, current, version_id, first_seen=first_seen)
 
-    def get_file_with_catalog(self, url: str) -> dict | None:
+    def get_file_with_catalog(self, url: str, *, include_markdown: bool = True) -> dict | None:
         """Get file details with catalog information.
 
         Args:
@@ -4392,13 +4392,18 @@ class Storage:
         Returns:
             Combined file and catalog dict or None if not found
         """
-        query = """
+        markdown = (
+            "c.markdown_content"
+            if include_markdown
+            else "COALESCE(c.markdown_content ~ '[^[:space:]]', FALSE)"
+        )
+        query = f"""
             SELECT f.url, f.sha256, f.title, f.source_site, f.source_page_url,
                    f.original_filename, f.local_path, f.bytes, f.content_type,
                    f.last_modified, f.etag, f.published_time, f.first_seen,
                    f.last_seen, f.crawl_time, f.deleted_at,
                    c.category, c.summary, c.keywords, c.status,
-                   c.markdown_content, c.markdown_updated_at, c.markdown_source,
+                   {markdown}, c.markdown_updated_at, c.markdown_source,
                    c.catalog_version, c.processed_at, c.updated_at,
                    c.rag_chunk_count, c.rag_indexed_at,
                    c.bilingual_metadata_json
@@ -4434,7 +4439,7 @@ class Storage:
                 "summary": row[17],
                 "keywords": json.loads(row[18]) if row[18] else [],
                 "catalog_status": row[19],
-                "markdown_content": row[20],
+                ("markdown_content" if include_markdown else "has_markdown"): row[20],
                 "markdown_updated_at": row[21],
                 "markdown_source": row[22],
                 "catalog_version": row[23],

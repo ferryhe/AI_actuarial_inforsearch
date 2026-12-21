@@ -61,6 +61,7 @@ const translations: Record<string, Record<string, string>> = {
     "reg_prod.product_lines": "Product lines",
     "reg_prod.published_at": "Published",
     "reg_prod.explore_US": "Explore United States",
+    "reg_prod.sign_in_US": "Sign in to explore the United States",
     "reg_prod.loading": "Loading market summaries…",
     "reg_prod.error": "Market summaries are temporarily unavailable.",
     "reg_prod.map_error": "The globe could not load. Select a market from the list.",
@@ -1698,6 +1699,7 @@ const translations: Record<string, Record<string, string>> = {
     "reg_prod.product_lines": "产品线",
     "reg_prod.published_at": "发布日",
     "reg_prod.explore_US": "进入美国市场",
+    "reg_prod.sign_in_US": "登录后进入美国市场",
     "reg_prod.loading": "正在加载市场概览…",
     "reg_prod.error": "市场概览暂不可用。",
     "reg_prod.map_error": "地球仪加载失败。可在列表中选择市场。",
@@ -3289,8 +3291,11 @@ export function rememberRegProdEntryLanguage(lang: string) {
 }
 
 export function regProdDefaultLang() {
-  try { return sessionStorage.getItem(REG_PROD_ENTRY_LANG) === "zh" ? "zh" : "en"; }
-  catch { return "en"; }
+  const fallback = /^(?:www\.)?aiactuary\.cn$/.test(window.location.hostname) ? "zh" : "en";
+  try {
+    const entry = sessionStorage.getItem(REG_PROD_ENTRY_LANG);
+    return entry === "zh" || entry === "en" ? entry : fallback;
+  } catch { return fallback; }
 }
 
 export function useI18n(defaultLang = navigator.language.startsWith("zh") ? "zh" : "en") {

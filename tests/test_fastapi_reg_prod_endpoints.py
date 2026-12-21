@@ -17,7 +17,10 @@ from ai_actuarial.api.routers import reg_prod
 
 PATH = "/_internal/reg-prod/answer"
 GENERATE_PATH = "/_internal/reg-prod/generate"
-HEADERS = {"Authorization": "Bearer internal-test-token"}
+ACCESS_PATH = "/_internal/reg-prod/access"
+SERVICE_HEADERS = {"Authorization": "Bearer internal-test-token"}
+FAKE_TURN = "a" * 43
+HEADERS = {**SERVICE_HEADERS, "X-Reg-Prod-Turn": FAKE_TURN}
 RECORD = {"number": 1, "title": "Test law", "library": "regulations", "text": "Test evidence"}
 PAYLOAD = {"question": "What applies?", "locale": "en", "records": [RECORD]}
 BINDING = "openai:llm:instance:qa"
@@ -35,6 +38,18 @@ def _app_client() -> TestClient:
     app.state.database = "test-db"
     app.include_router(reg_prod.router)
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def stub_turn_authorization_for_provider_contract_tests(monkeypatch):
+    authorize = reg_prod._authorize_generation
+
+    def authorize_fixture(request):
+        if request.headers.get("X-Reg-Prod-Turn") == FAKE_TURN:
+            return reg_prod._chatbot_credentials(request.app.state.database)
+        return authorize(request)
+
+    monkeypatch.setattr(reg_prod, "_authorize_generation", authorize_fixture)
 
 
 def _mock_responses(monkeypatch, provider) -> Mock:
@@ -65,6 +80,40 @@ def test_internal_answer_requires_its_bearer_token(monkeypatch) -> None:
     assert client.post(PATH, headers={"Authorization": "Bearer other"}).status_code == 401
     assert PATH not in client.get("/openapi.json").json()["paths"]
     assert client.post("/api" + PATH, headers=HEADERS, json=PAYLOAD).status_code == 404
+
+
+def test_access_requires_a_session_and_keeps_api_unauthorized(monkeypatch) -> None:
+    from ai_actuarial.api.deps import AuthContext
+
+    monkeypatch.setattr(
+        reg_prod, "get_auth_context", lambda _request: AuthContext(None, frozenset())
+    )
+    client = _app_client()
+    headers = {"X-Forwarded-Method": "GET", "If-None-Match": '"stale"'}
+    page = client.get(
+        ACCESS_PATH,
+        headers={**headers, "X-Forwarded-Uri": "/reg_prod/us/?lang=zh"},
+        follow_redirects=False,
+    )
+    assert page.status_code == 302
+    assert page.headers["location"] == "/login?next=%2Freg_prod%2Fus%2F%3Flang%3Dzh"
+    assert page.headers["cache-control"] == "no-store"
+    api = client.get(
+        ACCESS_PATH, headers={**headers, "X-Forwarded-Uri": "/api/v1/reg-prod/markets/us"}
+    )
+    assert api.status_code == 401
+
+
+@pytest.mark.parametrize("path,payload", [(PATH, PAYLOAD), (GENERATE_PATH, GENERATE_PAYLOAD)])
+def test_internal_model_requires_a_turn_even_with_the_service_token(
+    monkeypatch, path, payload
+) -> None:
+    monkeypatch.setenv("REG_PROD_INTERNAL_TOKEN", "internal-test-token")
+    credentials = Mock(side_effect=AssertionError("Unexpected credential lookup"))
+    monkeypatch.setattr(reg_prod, "_chatbot_credentials", credentials)
+    response = _app_client().post(path, headers=SERVICE_HEADERS, json=payload)
+    assert response.status_code == 401
+    credentials.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -181,8 +230,16 @@ def test_internal_answer_refuses_other_or_missing_bindings(monkeypatch, override
 def generate_client(monkeypatch):
     monkeypatch.setenv("REG_PROD_INTERNAL_TOKEN", "internal-test-token")
     credentials = Mock(
-        return_value=ProviderCredentials(
-            "openai", "fixture-key", "https://fixture.invalid/v1", "db", True, credential_id=BINDING
+        return_value=(
+            ProviderCredentials(
+                "openai",
+                "fixture-key",
+                "https://fixture.invalid/v1",
+                "db",
+                True,
+                credential_id=BINDING,
+            ),
+            "gpt-6-luna",
         )
     )
     monkeypatch.setattr(reg_prod, "_chatbot_credentials", credentials)
@@ -455,7 +512,9 @@ def test_internal_responses_redirect_behavior(
         credentials = ProviderCredentials(
             "openai", "fixture-key", f"http://127.0.0.1:{provider.server_port}/v1", "db", True
         )
-        monkeypatch.setattr(reg_prod, "_chatbot_credentials", Mock(return_value=credentials))
+        monkeypatch.setattr(
+            reg_prod, "_chatbot_credentials", Mock(return_value=(credentials, "gpt-6-luna"))
+        )
         worker = Thread(target=provider.serve_forever, daemon=True)
         worker.start()
         try:
@@ -502,3 +561,84 @@ def test_generate_fails_closed_when_binding_is_unavailable(monkeypatch, generate
     assert response.status_code == 503
     assert response.json() == {"detail": "Generation unavailable"}
     upstream.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("path", "payload", "thinking"),
+    [
+        (PATH, PAYLOAD, "disabled"),
+        (GENERATE_PATH, GENERATE_PAYLOAD, "disabled"),
+        (GENERATE_PATH, {**GENERATE_PAYLOAD, "reasoning_effort": "medium"}, "enabled"),
+        (GENERATE_PATH, {**GENERATE_PAYLOAD, "reasoning_effort": "high"}, "enabled"),
+    ],
+)
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+def test_internal_deepseek_uses_bound_model_and_chat_completions(
+    monkeypatch, path, payload, thinking, finish_reason
+) -> None:
+    monkeypatch.setenv("REG_PROD_INTERNAL_TOKEN", "internal-test-token")
+    storage = Mock()
+    monkeypatch.setattr(reg_prod, "Storage", Mock(return_value=storage))
+    monkeypatch.setattr(
+        reg_prod,
+        "get_ai_function_section",
+        Mock(
+            return_value={
+                "provider": "deepseek",
+                "credential_id": "test-cn",
+                "model": "deepseek-flash",
+            }
+        ),
+    )
+    resolve = Mock(
+        return_value=ProviderCredentials(
+            "deepseek", "china-fixture-key", "https://deepseek.fixture.invalid/v1", "db", True
+        )
+    )
+    monkeypatch.setattr(reg_prod, "resolve_provider_credentials", resolve)
+
+    def provider(request):
+        assert request.url.path == "/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer china-fixture-key"
+        body = json.loads(request.content)
+        assert body["model"] == "deepseek-flash"
+        assert body["thinking"] == {"type": thinking}
+        assert body.get("reasoning_effort") == ("high" if thinking == "enabled" else None)
+        assert body["max_tokens"] == (1200 if path == PATH else payload["max_output_tokens"])
+        assert body["stream"] is False
+        assert body["messages"][0]["content"] == (
+            reg_prod.INSTRUCTIONS if path == PATH else payload["system"]
+        )
+        if path == PATH:
+            assert json.loads(body["messages"][1]["content"]) == PAYLOAD
+        else:
+            assert body["messages"][1]["content"] == payload["input"]
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "  Evidence [1].  ",
+                            "reasoning_content": "private",
+                        },
+                        "finish_reason": finish_reason,
+                        "index": 0,
+                    }
+                ],
+                "usage": {"prompt_tokens": 42, "completion_tokens": 31, "total_tokens": 73},
+            },
+        )
+
+    transport = Mock(side_effect=provider)
+    _mock_responses(monkeypatch, transport)
+    response = _app_client().post(path, headers=HEADERS, json=payload)
+    resolve.assert_called_once_with("deepseek", storage=storage, credential_id="test-cn")
+    transport.assert_called_once()
+    if finish_reason == "length":
+        assert response.status_code == 503
+    else:
+        assert response.status_code == 200
+        output = {"answer": "Evidence [1]."} if path == PATH else {"text": "  Evidence [1].  "}
+        assert response.json() == {**output, "input_tokens": 42, "output_tokens": 31}

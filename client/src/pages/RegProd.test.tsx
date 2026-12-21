@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
@@ -16,7 +16,15 @@ const HK = { region_id: "HK", status: "preparing" };
 const BOUNDARIES = { features: [{ id: "US", geometry: { type: "Polygon",
   coordinates: [[[-120, 30], [-120, 48], [-80, 48], [-80, 30], [-120, 30]]] } }] };
 
-function mockNetwork({ ready = true, map = true, preparing = false } = {}) {
+function authResponse(registered: boolean) {
+  return Response.json({ data: {
+    permissions: ["files.read"],
+    user: registered ? { id: 1, email: "market@test.example", is_active: true, role: "registered", display_name: "Reader" } : null,
+  } });
+}
+
+function mockNetwork({ ready = true, map = true, preparing = false, registered = false,
+  authReply = () => Promise.resolve(authResponse(registered)) } = {}) {
   const fetch = vi.fn(async (path: string) => {
     if (path === "/api/v1/reg-prod/markets") {
       return ready ? Response.json({ markets: [preparing ? { region_id: "US", status: "preparing" } : US, HK], preview: true })
@@ -25,7 +33,7 @@ function mockNetwork({ ready = true, map = true, preparing = false } = {}) {
     if (path === "/globe/country-boundaries.json") {
       return map ? Response.json(BOUNDARIES) : new Response(null, { status: 404 });
     }
-    if (path === "/api/auth/me") return Response.json({ data: { permissions: ["files.read"] } });
+    if (path === "/api/auth/me") return authReply();
     if (path.startsWith("/api/globe?")) {
       return Response.json({ years: [2026], year: 2026, current_year: 2026, total: 7, files: [],
         sources: [{ key: "mock", name_en: "Mock", location: "US", count: 7 }] });
@@ -50,8 +58,44 @@ afterEach(() => {
 });
 
 describe("Regulations & Products", () => {
+  it.each([true, false])("uses the canonical market link until the session check completes (registered %s)", async (registered) => {
+    let finishAuth: () => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      finishAuth = () => resolve(authResponse(registered));
+    });
+    mockNetwork({ authReply: () => pending });
+    render(<App />);
+
+    const entry = await screen.findByRole("link", { name: /explore (?:the )?United States/i });
+    expect(entry).toHaveAttribute("href", "/reg_prod/us");
+    expect(entry).toHaveAccessibleName("Explore United States");
+
+    await act(async () => { finishAuth(); });
+    if (registered) {
+      expect(screen.getByRole("link", { name: "Explore United States" })).toHaveAttribute("href", "/reg_prod/us");
+    } else {
+      expect(screen.getByRole("link", { name: "Sign in to explore the United States" })).toHaveAttribute("href", "/login?next=%2Freg_prod%2Fus");
+    }
+  });
+
+  it("lets the gateway check the session while logout refreshes the reader identity", async () => {
+    let finishAuth: () => void = () => {};
+    const pending = new Promise<Response>((resolve) => {
+      finishAuth = () => resolve(authResponse(false));
+    });
+    const authReply = vi.fn(() => pending).mockResolvedValueOnce(authResponse(true));
+    mockNetwork({ authReply });
+    render(<App />);
+    expect(await screen.findByRole("link", { name: "Explore United States" })).toHaveAttribute("href", "/reg_prod/us");
+
+    await userEvent.click(await screen.findByTestId("button-logout"));
+    await waitFor(() => expect(authReply).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("link", { name: "Explore United States" })).toHaveAttribute("href", "/reg_prod/us");
+    await act(async () => { finishAuth(); });
+  });
+
   it("selects without navigating and restores the zoom, rotation and focus when reopened", async () => {
-    mockNetwork();
+    mockNetwork({ registered: true });
     const user = userEvent.setup();
     const page = render(<App />);
     const explore = await screen.findByRole("link", { name: "Explore United States" });
@@ -103,7 +147,7 @@ describe("Regulations & Products", () => {
     mockNetwork({ map: false });
     await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("The globe could not load. Select a market from the list.")).toBeInTheDocument();
-    expect(await screen.findByRole("link", { name: "Explore United States" })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "Sign in to explore the United States" })).toHaveAttribute("href", "/login?next=%2Freg_prod%2Fus");
   });
 
   it("uses saved language and theme and keeps a preparing US market closed", async () => {
@@ -132,7 +176,7 @@ describe("Regulations & Products", () => {
 
   it("carries Chinese from the news navigation through the market link and a fresh mount on return", async () => {
     window.history.replaceState(null, "", "/");
-    mockNetwork();
+    mockNetwork({ registered: true });
     const user = userEvent.setup();
     const page = render(<App />);
     await user.click(screen.getByRole("link", { name: "法律和产品" }));

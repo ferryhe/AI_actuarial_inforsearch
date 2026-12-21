@@ -109,8 +109,29 @@ def test_internal_reg_prod_reaches_bound_chatbot_with_csrf_enabled(
     monkeypatch.setattr(reg_prod.openai, "AsyncOpenAI", upstream)
     client = TestClient(app)
     assert client.post(path, json=payload).status_code == 401
+    client.get("/api/auth/me")
+    registered = client.post(
+        "/api/auth/register",
+        headers={"X-CSRF-Token": client.cookies["csrf_token"]},
+        json={"email": "reader@reg-prod.example", "password": "a test-only password"},
+    )
+    assert registered.status_code == 201
+    checked = client.get(
+        reg_prod.ACCESS_PATH,
+        headers={
+            "X-Forwarded-Method": "POST",
+            "X-Forwarded-Uri": "/api/v1/reg-prod/markets/us/releases/fixture/chat",
+        },
+    )
+    assert checked.status_code == 204
+    assert client.get("/api/user/me").json()["quota"]["used"] == 0
     response = client.post(
-        path, headers={"Authorization": "Bearer internal-test-token"}, json=payload
+        path,
+        headers={
+            "Authorization": "Bearer internal-test-token",
+            reg_prod.TURN_HEADER: checked.headers[reg_prod.TURN_HEADER],
+        },
+        json=payload,
     )
     assert response.status_code == 503
     upstream.assert_called_once_with(
@@ -120,6 +141,7 @@ def test_internal_reg_prod_reaches_bound_chatbot_with_csrf_enabled(
         timeout=timeout,
         http_client=ANY,
     )
+    assert client.get("/api/user/me").json()["quota"]["used"] == 1
 
 
 def test_fastapi_migration_status_reports_gateway_state() -> None:

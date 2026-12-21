@@ -12,12 +12,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 NPM_COMMAND = "npm.cmd" if os.name == "nt" else "npm"
 
 
-def test_file_detail_ai_explain_passes_loaded_markdown_to_chat():
+def test_file_detail_ai_explain_passes_document_identity_for_chat_to_load():
     src = FILE_DETAIL_TSX.read_text(encoding="utf-8")
 
     assert "function explainCurrentFile()" in src
     assert 'navigate("/chat"' in src
-    assert "document_content: markdown.markdown_content" in src
+    assert "requireDocumentContent: true" in src
+    assert "document_content: markdown?.markdown_content" in src
     assert "file_url: file.url" in src
     assert "filename," in src
     assert "title: file.title || filename" in src
@@ -63,9 +64,12 @@ def test_file_detail_gates_protected_option_and_diagnostic_fetches():
     assert "}, [enabled, fetchOptions]);" in hook_src
     assert 'const canReadConfig = permissions.includes("config.read");' in src
     assert 'const canRunTasks = permissions.includes("tasks.run");' in src
-    assert "const taskOptions = useTaskOptions(canReadConfig);" in src
+    assert (
+        "const taskOptions = useTaskOptions(canReadConfig && (canMarkdownWrite || canCatalogWrite));"
+        in src
+    )
     assert "if (!canRunTasks) return;\n    apiGet<{ profiles?: ChunkProfile[]" in src
-    assert "if (!canReadConfig) return;\n    apiGet<CategoriesConfig>" in src
+    assert "if (!canReadConfig || !canCatalogWrite) return;\n    apiGet<CategoriesConfig>" in src
     coverage_block = src.split("const refreshChunks = useCallback", 1)[1].split(
         "const conversionPoller", 1
     )[0]
@@ -334,9 +338,12 @@ def test_query_navigation_reloads_detail_and_preview():
     assert "}, [beginMarkdownRequest, resolvedFileUrl]);" in detail_src
     assert "}, [beginChunksRequest, canRunTasks, resolvedFileUrl]);" in detail_src
     assert "useEffect(() => { fetchFile(); }, [fetchFile]);" in detail_src
-    assert "`/api/files/detail?file_id=${encodeURIComponent(fileId)}`" in detail_src
-    assert "`/api/files/detail?url=${encodeURIComponent(requestIdentity)}`" in detail_src
-    assert "if (!resolvedFileUrl) return;" in detail_src
+    assert "`/api/files/detail?file_id=${encodeURIComponent(fileId)}&view=compact`" in detail_src
+    assert (
+        "`/api/files/detail?url=${encodeURIComponent(requestIdentity)}&view=compact`" in detail_src
+    )
+    assert "if (!resolvedFileUrl || !canMarkdownWrite) return;" in detail_src
+    assert "if (!resolvedFileUrl || !canRunTasks) return;" in detail_src
     assert "const searchParams = useRawSearchParams();" in preview_src
     assert "}, [beginPreviewRequest, fileUrl, t]);" in preview_src
     assert (

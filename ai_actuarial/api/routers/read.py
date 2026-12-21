@@ -222,6 +222,7 @@ def api_file_detail(
         file_id=file_id,
         include_sensitive=_can_view_sensitive_file_fields(auth),
         allow_material_markdown=_can_read_markdown(request, auth),
+        compact=request.query_params.get("view") == "compact",
     )
     if not file_data:
         return JSONResponse(status_code=404, content={"error": "File not found"})

@@ -1,0 +1,5 @@
+@overseasDetail {
+	method GET
+	path_regexp ^/api/files/(?:detail|.+/markdown)$
+}
+encode @overseasDetail zstd gzip

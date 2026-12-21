@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -202,6 +202,81 @@ beforeEach(() => {
 });
 
 afterEach(() => cleanup());
+
+it("retries a detail explanation that could not read its markdown without a failed model request", async () => {
+  const source = { file_url: "https://example.test/report.pdf", filename: "report.pdf", title: "Report" };
+  testState.routeState = { explainDocument: source, requireDocumentContent: true };
+  vi.mocked(fetchDocumentMarkdown)
+    .mockRejectedValueOnce(new Error("Markdown transport failed"))
+    .mockResolvedValueOnce({ success: true, markdown: { markdown_content: "Report evidence" } });
+  vi.mocked(queryChat).mockResolvedValue({ data: { response: "Line [1]", citations: [] } });
+  render(<Chat />);
+  expect(await screen.findByText("Document markdown content is unavailable.")).toBeInTheDocument();
+  expect(queryChat).not.toHaveBeenCalled();
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(1));
+  expect(queryChat).toHaveBeenCalledWith(expect.objectContaining({
+    document_file_url: source.file_url,
+    document_content: "Report evidence",
+  }));
+});
+
+it("only asks about the latest detail when another document replaces a pending load", async () => {
+  const first = { file_url: "https://example.test/first.pdf", filename: "first.pdf", title: "First" };
+  const second = { file_url: "https://example.test/second.pdf", filename: "second.pdf", title: "Second" };
+  testState.routeState = { explainDocument: first, requireDocumentContent: true };
+  let resolveFirst: () => void = () => {};
+  const firstLoad = new Promise<Awaited<ReturnType<typeof fetchDocumentMarkdown>>>((resolve) => {
+    resolveFirst = () => resolve({ success: true, markdown: { markdown_content: "First body" } });
+  });
+  vi.mocked(fetchDocumentMarkdown).mockReturnValueOnce(firstLoad).mockResolvedValueOnce({
+    success: true, markdown: { markdown_content: "Second body" },
+  });
+  vi.mocked(queryChat).mockResolvedValue({ data: { response: "Line [1]", citations: [] } });
+  const { rerender } = render(<Chat />);
+  await waitFor(() => expect(fetchDocumentMarkdown).toHaveBeenCalledWith(first.file_url));
+  testState.routeState = { explainDocument: second, requireDocumentContent: true };
+  rerender(<Chat />);
+  await act(async () => { resolveFirst(); });
+  await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(1));
+  expect(queryChat).toHaveBeenCalledWith(expect.objectContaining({
+    document_file_url: second.file_url,
+    document_content: "Second body",
+  }));
+});
+
+it("does not replay a detail explanation after returning while its answer is pending", async () => {
+  const source = { file_url: "https://example.test/pending.pdf", filename: "pending.pdf", title: "Pending report" };
+  testState.routeState = { explainDocument: source, requireDocumentContent: true };
+  testState.navigate.mockImplementationOnce((_path, options) => {
+    if (options?.replace) testState.routeState = options.state;
+  });
+  vi.mocked(fetchDocumentMarkdown).mockResolvedValue({ success: true, markdown: { markdown_content: "Pending evidence" } });
+  const answer = { data: { response: "Pending evidence [1]", citations: [] } };
+  let finish: () => void = () => {};
+  let consumedBeforeSend = false;
+  vi.mocked(queryChat).mockResolvedValue(answer).mockImplementationOnce(() => new Promise((resolve) => {
+    consumedBeforeSend = testState.routeState === null;
+    finish = () => resolve(answer);
+  }));
+
+  try {
+    const first = render(<Chat />);
+    await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(1));
+    expect(queryChat).toHaveBeenCalledWith(expect.objectContaining({
+      document_file_url: source.file_url,
+      document_content: "Pending evidence",
+    }));
+
+    first.unmount();
+    render(<Chat />);
+    await act(async () => { finish(); });
+    expect(queryChat).toHaveBeenCalledTimes(1);
+    expect(consumedBeforeSend).toBe(true);
+  } finally {
+    testState.navigate.mockReset();
+  }
+});
 
 it("uses the available AI knowledge base for Agentic Chat by default", async () => {
   testState.routeState = null;

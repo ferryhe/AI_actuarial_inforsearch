@@ -513,6 +513,7 @@ def get_file_detail(
     file_id: int | None = None,
     include_sensitive: bool = False,
     allow_material_markdown: bool = True,
+    compact: bool = False,
 ) -> dict[str, Any] | None:
     storage = Storage(db_path)
     try:
@@ -521,12 +522,12 @@ def get_file_detail(
                 "SELECT url, deleted_at FROM files WHERE id = ?", (file_id,)
             ).fetchone()
             file_data = (
-                storage.get_file_with_catalog(str(row[0]))
+                storage.get_file_with_catalog(str(row[0]), include_markdown=not compact)
                 if row and row[0] and not row[1]
                 else None
             )
         else:
-            file_data = storage.get_file_with_catalog(url)
+            file_data = storage.get_file_with_catalog(url, include_markdown=not compact)
         if file_data:
             from ai_actuarial.api.services.files_write import has_local_original
             from ai_actuarial.publication_date_site import (

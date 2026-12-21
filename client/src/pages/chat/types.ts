@@ -89,6 +89,7 @@ export interface Message {
       mode?: ChatMode;
       rag_mode?: RagMode;
       kb_ids?: string[];
+      require_document_content?: boolean;
       document_sources?: Array<{
         file_url?: string;
         filename?: string;
@@ -158,8 +159,11 @@ export interface SendMessageOptions {
   modeOverride?: ChatMode;
   kbIds?: string[];
   ragModeOverride?: RagMode;
+  requireDocumentContent?: boolean;
+  consumeRoute?: () => boolean;
 }
 
 export interface ChatRouteState {
   explainDocument?: AvailableDocument;
+  requireDocumentContent?: boolean;
 }

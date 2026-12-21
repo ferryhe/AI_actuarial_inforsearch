@@ -62,6 +62,7 @@ services:
       dockerfile: Dockerfile.frontend
       args:
         REG_PROD_ENABLED: ${REG_PROD_ENABLED:-0}
+        ROBOTS_OVERSEAS: ${ROBOTS_OVERSEAS:-}
         BUILD_RELEASE_ID: ${BUILD_RELEASE_ID:-unknown}
         BUILD_GIT_SHA: ${BUILD_GIT_SHA:-unknown}
         BUILD_UTC: ${BUILD_UTC:-unknown}
