@@ -1,3 +1,8 @@
+## 2026-12-21 法律和产品生成接口
+
+- 主站 `codex/issue-572-reg-prod-model` 为 #572 增加内部 `/generate`，复用现有数据库绑定并保留 `/answer`。Explore 直接打开 `/reg_prod/us`。
+- 本机用真实 Chrome 对照三轮生产构建。桌面和手机的 Explore 均只发一次导航请求，首载请求数和返回缓存复用与基线一致。隔离 PostgreSQL 16 和合成模型测试通过 67 项，其中复现了上游重定向并确认 `/generate` 只发一次请求。#62 接入应先上线兼容主站，再切换美国服务。接口、预算和回退约定见 `docs/reg-prod-overseas.md`。
+
 ## 2026-12-20 法律和产品海外发布准备
 
 - 主站 `codex/reg-prod-local` 保留海外当前发布的 robots.txt。仅在指定构建开启 `REG_PROD_ENABLED=1`，浏览器通过同源路由进入美国门户。站内导航沿用当前标签的语言，明确保存的偏好优先。

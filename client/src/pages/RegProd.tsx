@@ -63,7 +63,7 @@ export default function RegProd() {
   const open = markets.filter((item) => item.status === "open");
   const statuses = new Map(markets.map((item) => [item.region_id, item.status]));
   const explore = selected?.region_id === "US" && selected.status === "open"
-    ? `/reg_prod/us?${new URLSearchParams({ release: selected.release_id })}` : undefined;
+    ? "/reg_prod/us" : undefined;
   const numbers = new Intl.NumberFormat(lang);
   const dates = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeZone: "UTC" });
 
