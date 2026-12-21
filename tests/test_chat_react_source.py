@@ -71,7 +71,7 @@ def test_chat_document_explain_posts_markdown_document_context():
     assert "/api/files/${encodeURIComponent(fileUrl)}/markdown" in src
     assert "data?: { markdown?" not in src
     assert "res.data?.markdown" not in src
-    assert "sendMessage({ text: questionText, document: doc })" in src
+    assert "sendMessage({ ...options, text: questionText, document: doc })" in src
     assert "document_content: documentContexts[0].content" in src
     assert "document_title: documentContexts[0].title" in src
     assert "document_filename: documentContexts[0].filename" in src
@@ -86,8 +86,9 @@ def test_chat_accepts_database_explain_document_route_state():
     assert 'import { useHistoryState } from "wouter/use-browser-location";' in src
     assert "interface ChatRouteState" in src
     assert "const routeState = useHistoryState<ChatRouteState | null>()" in src
-    assert "const doc = routeState?.explainDocument" in src
-    assert "void askAboutDocument(doc)" in src
+    assert "const routeDocument = routeState?.explainDocument" in src
+    assert "void askAboutDocument(routeDocument, {" in src
+    assert "consumeRoute: () =>" in src
     assert "navigate(location, { replace: true, state: null })" in src
 
 
