@@ -39,10 +39,10 @@ def _app_client() -> TestClient:
 
 def _mock_responses(monkeypatch, provider) -> Mock:
     real_client = openai.AsyncOpenAI
-    real_http_client = openai.DefaultAsyncHttpxClient
 
     def http_client(**kwargs) -> httpx.AsyncClient:
-        return real_http_client(transport=httpx.MockTransport(provider), **kwargs)
+        # The client and mock transport must use the same HTTPX package.
+        return httpx.AsyncClient(transport=httpx.MockTransport(provider), **kwargs)
 
     def create_client(**kwargs) -> openai.AsyncOpenAI:
         if kwargs.get("http_client") is None:
