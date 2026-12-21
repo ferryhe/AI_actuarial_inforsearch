@@ -41,6 +41,30 @@ const translations: Record<string, Record<string, string>> = {
     "nav.database": "Database",
     "nav.source_portals": "Source Updates",
     "nav.globe": "Global Coverage",
+    "nav.modules": "Site sections",
+    "nav.news": "Actuarial News",
+    "nav.reg_prod": "Regulations & Products",
+    "reg_prod.description": "Choose a market to explore its rules, products and source documents.",
+    "reg_prod.select": "Select a market",
+    "reg_prod.US": "United States",
+    "reg_prod.HK": "Hong Kong",
+    "reg_prod.open": "Available",
+    "reg_prod.preparing": "In preparation",
+    "reg_prod.suspended": "Suspended",
+    "reg_prod.unavailable": "Unavailable",
+    "reg_prod.preview": "Local preview",
+    "reg_prod.open_markets": "Open markets",
+    "reg_prod.regulations": "Regulatory documents",
+    "reg_prod.products": "Insurance products",
+    "reg_prod.product_documents": "Product documents",
+    "reg_prod.carriers": "Carrier listings",
+    "reg_prod.product_lines": "Product lines",
+    "reg_prod.published_at": "Published",
+    "reg_prod.explore_US": "Explore United States",
+    "reg_prod.loading": "Loading market summaries…",
+    "reg_prod.error": "Market summaries are temporarily unavailable.",
+    "reg_prod.map_error": "The globe could not load. Select a market from the list.",
+    "reg_prod.map_help": "Drag or use the arrow keys to rotate. Select a market on the map or in the list, then choose Explore.",
     "globe.heading": "Actuarial research around the world",
     "globe.description": "Explore library updates by publisher location and first collection date (Eastern Time).",
     "globe.filters": "Filters",
@@ -1654,6 +1678,30 @@ const translations: Record<string, Record<string, string>> = {
     "nav.database": "数据库",
     "nav.source_portals": "来源动态",
     "nav.globe": "全球分布",
+    "nav.modules": "网站模块",
+    "nav.news": "精算资讯",
+    "nav.reg_prod": "法律和产品",
+    "reg_prod.description": "选择市场，查看当地监管体系、保险产品和原始出处。",
+    "reg_prod.select": "选择市场",
+    "reg_prod.US": "美国",
+    "reg_prod.HK": "中国香港",
+    "reg_prod.open": "已开放",
+    "reg_prod.preparing": "筹备中",
+    "reg_prod.suspended": "已暂停",
+    "reg_prod.unavailable": "暂未开放",
+    "reg_prod.preview": "本地预览",
+    "reg_prod.open_markets": "已开放市场",
+    "reg_prod.regulations": "监管资料",
+    "reg_prod.products": "保险产品",
+    "reg_prod.product_documents": "产品文档",
+    "reg_prod.carriers": "公司目录项",
+    "reg_prod.product_lines": "产品线",
+    "reg_prod.published_at": "发布日",
+    "reg_prod.explore_US": "进入美国市场",
+    "reg_prod.loading": "正在加载市场概览…",
+    "reg_prod.error": "市场概览暂不可用。",
+    "reg_prod.map_error": "地球仪加载失败。可在列表中选择市场。",
+    "reg_prod.map_help": "拖动或用方向键旋转。先在地图或列表中选择市场，再点击进入。",
     "globe.heading": "全球精算研究分布",
     "globe.description": "按发布机构所在地和首次入库时间（美东时间）浏览资料库更新。",
     "globe.filters": "筛选",
@@ -3229,19 +3277,34 @@ const translations: Record<string, Record<string, string>> = {
   },
 };
 
-function detectLang(): string {
+function savedLanguage() {
   const saved = localStorage.getItem("lang");
-  if (saved) return saved;
-  return navigator.language.startsWith("zh") ? "zh" : "en";
+  return saved === "en" || saved === "zh" ? saved : null;
 }
 
-export function useI18n() {
-  const [lang, setLang] = useState(detectLang);
+const REG_PROD_ENTRY_LANG = "reg-prod:entry-lang";
+
+export function rememberRegProdEntryLanguage(lang: string) {
+  try { sessionStorage.setItem(REG_PROD_ENTRY_LANG, lang); } catch { /* The market still opens. */ }
+}
+
+export function regProdDefaultLang() {
+  try { return sessionStorage.getItem(REG_PROD_ENTRY_LANG) === "zh" ? "zh" : "en"; }
+  catch { return "en"; }
+}
+
+export function useI18n(defaultLang = navigator.language.startsWith("zh") ? "zh" : "en") {
+  const [preference, setPreference] = useState(savedLanguage);
+  const lang = preference ?? defaultLang;
 
   useEffect(() => {
-    localStorage.setItem("lang", lang);
     document.documentElement.lang = lang;
   }, [lang]);
+  useEffect(() => {
+    const restore = () => setPreference(savedLanguage());
+    window.addEventListener("pageshow", restore);
+    return () => window.removeEventListener("pageshow", restore);
+  }, []);
 
   const t = useCallback(
     (key: string, values?: Record<string, string | number>) => {
@@ -3254,8 +3317,10 @@ export function useI18n() {
   );
 
   const toggleLang = useCallback(() => {
-    setLang((prev) => (prev === "en" ? "zh" : "en"));
-  }, []);
+    const next = lang === "en" ? "zh" : "en";
+    localStorage.setItem("lang", next);
+    setPreference(next);
+  }, [lang]);
 
   return { lang, t, toggleLang };
 }

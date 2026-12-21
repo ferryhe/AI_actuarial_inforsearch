@@ -22,7 +22,7 @@ import {
 import { cn } from "@/lib/utils";
 import SiteFooter from "@/components/SiteFooter";
 import { useTheme } from "@/hooks/use-theme";
-import { useI18n } from "@/hooks/use-i18n";
+import { regProdDefaultLang, rememberRegProdEntryLanguage, useI18n } from "@/hooks/use-i18n";
 import { useState, createContext, useContext, useRef } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { IconButton } from "@/components/a11y/IconButton";
@@ -50,6 +50,31 @@ const baseNavItems = [
   { path: "/logs", icon: ScrollText, labelKey: "nav.logs", permission: "logs.task.read" },
   { path: "/settings", icon: Settings, labelKey: "nav.settings", permission: "config.write" },
 ];
+
+declare const __REG_PROD__: boolean;
+const moduleLinks = [
+  { path: "/", key: "nav.news" },
+  { path: "/reg_prod", key: "nav.reg_prod" },
+];
+
+function ModuleNav({ inRegProd, onNavigate }: { inRegProd: boolean; onNavigate?: () => void }) {
+  const { t, lang } = useTranslation();
+  if (!__REG_PROD__) return null;
+  return (
+    <nav aria-label={t("nav.modules")} className={onNavigate ? "grid gap-1 px-2 pt-3" : "hidden h-full items-stretch gap-2 lg:flex"}>
+      {moduleLinks.map(({ path, key }) => (
+        <Link key={path} href={path} onClick={() => {
+          if (!inRegProd && path === "/reg_prod") rememberRegProdEntryLanguage(lang);
+          onNavigate?.();
+        }}
+          aria-current={inRegProd === (path === "/reg_prod") ? "page" : undefined}
+          className="inline-flex min-h-11 items-center rounded-md px-2.5 text-sm font-semibold text-muted-foreground hover:bg-muted aria-[current=page]:text-primary">
+          {t(key)}
+        </Link>
+      ))}
+    </nav>
+  );
+}
 
 function Sidebar({ collapsed, onClose, showClose = false, testIdPrefix = "" }: { collapsed: boolean; onClose: () => void; showClose?: boolean; testIdPrefix?: string }) {
   const [location] = useLocation();
@@ -89,6 +114,7 @@ function Sidebar({ collapsed, onClose, showClose = false, testIdPrefix = "" }: {
         </IconButton>}
       </div>
 
+      {showClose && <ModuleNav inRegProd={/^\/reg_prod\/?$/.test(location)} onNavigate={onClose} />}
       <nav className="flex-1 py-3 px-2 space-y-0.5 overflow-y-auto">
         {navItems.map(({ path, icon: Icon, labelKey }) => {
           const active = path === "/" ? ["/", "/globe", "/globe/"].includes(location) : location.startsWith(path);
@@ -115,7 +141,9 @@ function Sidebar({ collapsed, onClose, showClose = false, testIdPrefix = "" }: {
 }
 
 export default function Layout({ children }: { children: React.ReactNode }) {
-  const i18n = useI18n();
+  const [location] = useLocation();
+  const inRegProd = __REG_PROD__ && /^\/reg_prod\/?$/.test(location);
+  const i18n = useI18n(inRegProd ? regProdDefaultLang() : undefined);
   const { theme, toggleTheme } = useTheme();
   const { user, isLoggedIn, logout, permissions } = useAuth();
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -137,9 +165,9 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           />
         )}
 
-        <div className={cn("hidden lg:flex")}>
+        {!inRegProd && <div className="hidden lg:flex">
           <Sidebar collapsed={false} onClose={closeSidebar} />
-        </div>
+        </div>}
 
         {sidebarOpen && (
           <div className="lg:hidden">
@@ -152,7 +180,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           openSupportPanel === "assistant" && "lg:mr-[var(--assistant-panel-width)]",
           openSupportPanel === "feedback" && "xl:mr-96",
         )}>
-          <header className="h-14 border-b border-border flex items-center justify-between px-4 bg-card/80 backdrop-blur-sm shrink-0">
+          <header className="h-14 border-b border-border flex items-center px-3 sm:px-4 bg-card/80 backdrop-blur-sm shrink-0">
             <IconButton
               ref={openSidebarRef}
               onClick={() => setSidebarOpen(true)}
@@ -162,8 +190,11 @@ export default function Layout({ children }: { children: React.ReactNode }) {
             >
               <Menu className="w-5 h-5" />
             </IconButton>
-            <div className="flex-1" />
-            <div className="flex items-center gap-1.5">
+            <ModuleNav inRegProd={inRegProd} />
+            {__REG_PROD__ && <span className="mr-1 text-sm font-semibold leading-tight text-primary lg:hidden">
+              {i18n.t(inRegProd ? "nav.reg_prod" : "nav.news")}
+            </span>}
+            <div className="ml-auto flex shrink-0 items-center gap-0.5 sm:gap-1.5">
               {isLoggedIn ? (
                 <>
                   <Link href="/profile" className="hidden sm:flex">
@@ -223,7 +254,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           </header>
 
           <main className="group/support-widget flex-1 overflow-y-auto" data-feedback-open={openSupportPanel === "feedback"}>
-            <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6">
+            <div className={cn("mx-auto px-4 py-6 sm:px-6", inRegProd ? "max-w-7xl" : "max-w-6xl")}>
               {children}
             </div>
           </main>

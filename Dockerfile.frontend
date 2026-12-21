@@ -6,8 +6,9 @@ COPY . .
 ARG BUILD_RELEASE_ID=unknown
 ARG BUILD_GIT_SHA=unknown
 ARG BUILD_UTC=unknown
+ARG REG_PROD_ENABLED=0
 ENV BUILD_RELEASE_ID=${BUILD_RELEASE_ID} BUILD_GIT_SHA=${BUILD_GIT_SHA} BUILD_UTC=${BUILD_UTC}
-RUN npm run build
+RUN npm run build && if [ "$REG_PROD_ENABLED" = "1" ]; then cp config/robots.overseas.txt dist/public/robots.txt; fi
 
 FROM node:20-alpine
 ARG BUILD_RELEASE_ID=unknown

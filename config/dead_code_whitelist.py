@@ -584,3 +584,9 @@ SourceOption.source_name_en  # reason: Pydantic source-option response/OpenAPI f
 SourceOption.source_name_zh  # reason: Pydantic source-option response/OpenAPI field.
 SourceOption.aliases  # reason: Pydantic verified bookmark-alias response field.
 SourcesResponse.source_options  # reason: Pydantic source-list response/OpenAPI field.
+
+from ai_actuarial.api.routers.reg_prod import EvidenceRecord, answer_reg_prod
+
+EvidenceRecord.library  # reason: Pydantic validates and serializes the evidence schema.
+EvidenceRecord.catalog_effective_from  # reason: Pydantic validates and serializes the evidence schema.
+answer_reg_prod  # reason: FastAPI dispatches the internal answer endpoint via its decorator.

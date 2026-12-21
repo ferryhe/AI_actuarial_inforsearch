@@ -27,6 +27,7 @@ services:
       - DATABASE_URL=${DATABASE_URL:?DATABASE_URL is required}
       - CONFIG_PATH=/app/runtime-config/${CONFIG_FILENAME:-sites.yaml}
       - CONFIG_WRITE_AUTH_TOKEN=${CONFIG_WRITE_AUTH_TOKEN:-}
+      - REG_PROD_INTERNAL_TOKEN=${REG_PROD_INTERNAL_TOKEN:-}
       - FASTAPI_CORS_ORIGINS=${FASTAPI_CORS_ORIGINS:-http://localhost:5173,http://localhost:3000}
       - FASTAPI_HOST=${FASTAPI_HOST:-0.0.0.0}
       - FASTAPI_PORT=${FASTAPI_PORT:-5000}

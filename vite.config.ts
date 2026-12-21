@@ -3,6 +3,10 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 
+// Loopback-only integration of the independently built US portal in local previews.
+const localMarkets = process.env.REG_PROD_LOCAL === "1";
+const marketsEnabled = localMarkets || process.env.REG_PROD_ENABLED === "1";
+
 const buildValue = (name: string, pattern: RegExp) => {
   const value = process.env[name] || "unknown";
   return pattern.test(value) ? value : "unknown";
@@ -10,6 +14,7 @@ const buildValue = (name: string, pattern: RegExp) => {
 
 export default defineConfig({
   define: {
+    __REG_PROD__: JSON.stringify(marketsEnabled),
     __BUILD_INFO__: JSON.stringify({
       release_manifest_id: buildValue("BUILD_RELEASE_ID", /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/),
       git_sha: buildValue("BUILD_GIT_SHA", /^[a-fA-F0-9]{7,40}$/),
@@ -19,6 +24,14 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    marketsEnabled && {
+      name: "market-noscript",
+      transformIndexHtml: () => [{
+        tag: "noscript",
+        injectTo: "body-prepend",
+        children: '<p class="p-4"><a class="text-primary underline" href="/reg_prod/markets">View insurance markets / 查看保险市场</a></p>',
+      }],
+    },
   ],
   resolve: {
     alias: {
@@ -31,9 +44,15 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
-    host: "0.0.0.0",
-    allowedHosts: true,
+    host: localMarkets ? "127.0.0.1" : "0.0.0.0",
+    allowedHosts: localMarkets ? ["127.0.0.1"] : true,
     proxy: {
+      ...(localMarkets ? {
+        "^/(?:reg_prod/(?:us|assets|markets)|api/v1/reg-prod)(?:[/?]|$)": {
+          target: "http://127.0.0.1:5192",
+          changeOrigin: true,
+        },
+      } : {}),
       "/api": {
         target: process.env.API_PROXY_TARGET || "http://127.0.0.1:8000",
         changeOrigin: true,

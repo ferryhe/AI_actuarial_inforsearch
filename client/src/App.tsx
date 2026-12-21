@@ -3,7 +3,7 @@ import { Switch, Route, useLocation } from "wouter";
 import Layout from "@/components/Layout";
 import Globe from "@/pages/Globe";
 import { AuthProvider, useAuth } from "@/context/AuthContext";
-import { useI18n } from "@/hooks/use-i18n";
+import { regProdDefaultLang, useI18n } from "@/hooks/use-i18n";
 
 const Categories = lazy(() => import("@/pages/Categories"));
 const Chat = lazy(() => import("@/pages/Chat"));
@@ -17,6 +17,8 @@ const Login = lazy(() => import("@/pages/Login"));
 const LogsPage = lazy(() => import("@/pages/Logs"));
 const Profile = lazy(() => import("@/pages/Profile"));
 const Register = lazy(() => import("@/pages/Register"));
+declare const __REG_PROD__: boolean;
+const RegProd = lazy(() => import("@/pages/RegProd"));
 const SettingsPage = lazy(() => import("@/pages/Settings"));
 const SourcePortals = lazy(() => import("@/pages/SourcePortals"));
 const SourcePortalDetail = lazy(() => import("@/pages/SourcePortals").then((page) => ({
@@ -27,7 +29,7 @@ const Users = lazy(() => import("@/pages/Users"));
 const Weekly = lazy(() => import("@/pages/Weekly"));
 
 function RouteStatus({ failed = false }: { failed?: boolean }) {
-  const { t } = useI18n();
+  const { t } = useI18n(/^\/reg_prod\/?$/.test(window.location.pathname) ? regProdDefaultLang() : undefined);
   return (
     <div className="flex min-h-[50vh] flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
       {failed ? (
@@ -121,6 +123,7 @@ function Router() {
               <Route path="/database" component={Database} />
               <Route path="/source-portals/:portalKey" component={SourcePortalDetail} />
               <Route path="/source-portals" component={SourcePortals} />
+              {__REG_PROD__ && <Route path={/^\/reg_prod\/?$/} component={RegProd} />}
               <Route path={/^\/(?:globe\/?)?$/}>
                 <RequirePermission permission="files.read">
                   <Globe />
