@@ -55,7 +55,7 @@ describe("Regulations & Products", () => {
     const user = userEvent.setup();
     const page = render(<App />);
     const explore = await screen.findByRole("link", { name: "Explore United States" });
-    expect(explore).toHaveAttribute("href", "/reg_prod/us?release=local%2Brelease");
+    expect(explore).toHaveAttribute("href", "/reg_prod/us");
     expect(screen.getByText("Local preview")).toBeInTheDocument();
     expect(screen.getByText("1,612")).toBeInTheDocument();
     expect(localStorage.getItem("lang")).toBeNull();

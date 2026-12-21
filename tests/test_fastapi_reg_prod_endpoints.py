@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
-from unittest.mock import Mock
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from unittest.mock import ANY, Mock
 
 import httpx
 import openai
@@ -13,10 +16,18 @@ from ai_actuarial.ai_runtime import ProviderCredentials
 from ai_actuarial.api.routers import reg_prod
 
 PATH = "/_internal/reg-prod/answer"
+GENERATE_PATH = "/_internal/reg-prod/generate"
 HEADERS = {"Authorization": "Bearer internal-test-token"}
 RECORD = {"number": 1, "title": "Test law", "library": "regulations", "text": "Test evidence"}
 PAYLOAD = {"question": "What applies?", "locale": "en", "records": [RECORD]}
 BINDING = "openai:llm:instance:qa"
+GENERATE_PAYLOAD = {
+    "step": "plan",
+    "system": "Select the provision and any exceptions. Return only search terms.",
+    "input": '{"question":"What applies?","previousQuestions":["Which scope?"],"mode":"actuarial"}',
+    "max_output_tokens": 1,
+    "reasoning_effort": "low",
+}
 
 
 def _app_client() -> TestClient:
@@ -24,6 +35,24 @@ def _app_client() -> TestClient:
     app.state.database = "test-db"
     app.include_router(reg_prod.router)
     return TestClient(app)
+
+
+def _mock_responses(monkeypatch, provider) -> Mock:
+    real_client = openai.AsyncOpenAI
+
+    def http_client(**kwargs) -> httpx.AsyncClient:
+        # The client and mock transport must use the same HTTPX package.
+        return httpx.AsyncClient(transport=httpx.MockTransport(provider), **kwargs)
+
+    def create_client(**kwargs) -> openai.AsyncOpenAI:
+        if kwargs.get("http_client") is None:
+            kwargs["http_client"] = http_client()
+        return real_client(**kwargs)
+
+    client = Mock(side_effect=create_client)
+    monkeypatch.setattr(reg_prod.openai, "DefaultAsyncHttpxClient", http_client)
+    monkeypatch.setattr(reg_prod.openai, "AsyncOpenAI", client)
+    return client
 
 
 def test_internal_answer_requires_its_bearer_token(monkeypatch) -> None:
@@ -102,27 +131,25 @@ def test_internal_answer_uses_bound_responses_api(monkeypatch, provider_reply: s
                 "output": [
                     {
                         "type": "message",
-                        "content": [{"type": "output_text", "text": "Applies [1]."}],
+                        "content": [{"type": "output_text", "text": "  Applies [1].\n"}],
                     }
                 ],
             },
         )
 
-    real_client = openai.AsyncOpenAI
     transport = Mock(side_effect=provider)
-    client = Mock(
-        side_effect=lambda **kwargs: real_client(
-            **kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport))
-        ),
-    )
-    monkeypatch.setattr(reg_prod.openai, "AsyncOpenAI", client)
+    client = _mock_responses(monkeypatch, transport)
     response = _app_client().post(PATH, headers=HEADERS, json=PAYLOAD)
 
     section.assert_called_once_with("chatbot")
     resolve.assert_called_once_with("openai", storage=storage, credential_id=BINDING)
     storage.close.assert_called_once()
     client.assert_called_once_with(
-        api_key="fixture-key", base_url="https://fixture.invalid/v1", max_retries=0, timeout=32.0
+        api_key="fixture-key",
+        base_url="https://fixture.invalid/v1",
+        max_retries=0,
+        timeout=32.0,
+        http_client=None,
     )
     transport.assert_called_once()
     if provider_reply == "success":
@@ -148,3 +175,330 @@ def test_internal_answer_refuses_other_or_missing_bindings(monkeypatch, override
     monkeypatch.setattr(reg_prod, "resolve_provider_credentials", resolve)
     assert _app_client().post(PATH, headers=HEADERS, json=PAYLOAD).status_code == 503
     resolve.assert_not_called()
+
+
+@pytest.fixture
+def generate_client(monkeypatch):
+    monkeypatch.setenv("REG_PROD_INTERNAL_TOKEN", "internal-test-token")
+    credentials = Mock(
+        return_value=ProviderCredentials(
+            "openai", "fixture-key", "https://fixture.invalid/v1", "db", True, credential_id=BINDING
+        )
+    )
+    monkeypatch.setattr(reg_prod, "_chatbot_credentials", credentials)
+    return _app_client(), credentials
+
+
+def _generated_text(text: str, **overrides) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "status": "completed",
+            "usage": {"input_tokens": 42, "output_tokens": 19},
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}],
+            **overrides,
+        },
+    )
+
+
+def test_generate_rejects_missing_or_wrong_bearer_before_reading_body(
+    monkeypatch, generate_client
+) -> None:
+    client, credentials = generate_client
+    assert client.post(GENERATE_PATH, headers={}, json=GENERATE_PAYLOAD).status_code == 401
+    response = client.post(GENERATE_PATH, headers={"Authorization": "Bearer other"}, content=b"{")
+    assert response.json() == {"detail": "Unauthorized"}
+    assert response.status_code == 401
+    monkeypatch.delenv("REG_PROD_INTERNAL_TOKEN")
+    assert client.post(GENERATE_PATH, headers=HEADERS, json=GENERATE_PAYLOAD).status_code == 404
+    assert GENERATE_PATH not in client.get("/openapi.json").json()["paths"]
+    credentials.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {key: value for key, value in GENERATE_PAYLOAD.items() if key != missing}
+        for missing in GENERATE_PAYLOAD
+    ]
+    + [
+        {**GENERATE_PAYLOAD, **override}
+        for override in (
+            {"step": "answer"},
+            {"max_output_tokens": 0},
+            {"max_output_tokens": 8193},
+            {"max_output_tokens": True},
+            {"max_output_tokens": 1.0},
+            {"max_output_tokens": "1"},
+            {"reasoning_effort": "minimal"},
+            {"model": "other"},
+            {"system": None},
+            {"input": {"question": "not pre-serialized"}},
+        )
+    ],
+)
+def test_generate_rejects_invalid_envelope_before_resolving_credentials(
+    generate_client, payload
+) -> None:
+    client, credentials = generate_client
+    response = client.post(GENERATE_PATH, headers=HEADERS, json=payload)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Invalid generate request"}
+    credentials.assert_not_called()
+
+
+def test_generate_rejects_non_json_media_type_and_non_utf8_json(generate_client) -> None:
+    client, credentials = generate_client
+    for content, content_type in [
+        (json.dumps(GENERATE_PAYLOAD).encode(), "text/plain"),
+        (json.dumps(GENERATE_PAYLOAD).encode("utf-16"), "application/json"),
+        (b'{"input":"\xff"}', "application/json"),
+        (b"{", "application/json"),
+    ]:
+        response = client.post(
+            GENERATE_PATH, headers={**HEADERS, "Content-Type": content_type}, content=content
+        )
+        assert response.status_code == 422
+        assert response.json() == {"detail": "Invalid generate request"}
+    credentials.assert_not_called()
+
+
+@pytest.mark.parametrize("step_case", ["plan", "checklist", "draft", "review"])
+def test_generate_preserves_legacy_engine_prompts_and_outputs(
+    monkeypatch, generate_client, step_case
+) -> None:
+    task = {
+        "question": "概述示例条款",
+        "mode": "actuarial",
+        "scope": "Full Hub",
+        "previousQuestions": ["Which rule?"],
+    }
+    sources = [
+        {
+            "marker": f"[S{index}]",
+            "id": f"example-{index}",
+            "title": "Example law",
+            "heading": "Conditions",
+            "excerpt": "合成的精算证据" * 700,
+        }
+        for index in range(1, 19)
+    ]
+    checklist = ["[S1] 合成的精算证据"]
+    scope = {"intent": "summary", "status": "applicable", "products": [], "required": []}
+    cases = {
+        "plan": ("plan", task, "  example section condition\n", 1, "low"),
+        "checklist": (
+            "plan",
+            {
+                "question": task["question"],
+                "history": task["previousQuestions"],
+                "sources": sources,
+            },
+            " [S1] 合成的精算证据\n",
+            1200,
+            "low",
+        ),
+        "draft": (
+            "draft",
+            {
+                "task": task,
+                "sources": sources,
+                "checklist": checklist,
+                "revision": {"draft": "Earlier wording", "issues": "Include exceptions"},
+                "missing": ["Optional comparison"],
+                "scope": scope,
+            },
+            "  ## Applicable conditions\n" + "Detailed synthetic answer [S1].\n" * 300,
+            8192,
+            "high",
+        ),
+        "review": (
+            "review",
+            {
+                "task": {key: task[key] for key in ("question", "previousQuestions", "mode")},
+                "sources": sources,
+                "checklist": checklist,
+                "candidate": {"bodyMarkdown": "## Scope\nApplies [S1].", "nextSteps": []},
+                "missing": ["Optional comparison"],
+                "scope": scope,
+            },
+            '\n { "verdict": "PASS", "sources": ["S1"] } \n',
+            8192,
+            "medium",
+        ),
+    }
+    step, source_input, output, output_limit, effort = cases[step_case]
+    payload = {
+        "step": step,
+        "system": f"  {step_case}: preserve format.\n",
+        "input": json.dumps(source_input, ensure_ascii=False),
+        "max_output_tokens": output_limit,
+        "reasoning_effort": effort,
+    }
+    if step_case == "draft":
+        assert len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > 256 * 1024
+    transport = Mock(return_value=_generated_text(output))
+    upstream = _mock_responses(monkeypatch, transport)
+    client, credentials = generate_client
+    response = client.post(GENERATE_PATH, headers=HEADERS, json=payload)
+    assert response.status_code == 200
+    assert response.json() == {"text": output, "input_tokens": 42, "output_tokens": 19}
+    credentials.assert_called_once_with("test-db")
+    upstream.assert_called_once_with(
+        api_key="fixture-key",
+        base_url="https://fixture.invalid/v1",
+        max_retries=0,
+        timeout=180.0,
+        http_client=ANY,
+    )
+    transport.assert_called_once()
+    request = transport.call_args.args[0]
+    assert str(request.url) == "https://fixture.invalid/v1/responses"
+    assert request.headers["Authorization"] == "Bearer fixture-key"
+    assert json.loads(request.content) == {
+        "model": "gpt-6-luna",
+        "instructions": payload["system"],
+        "input": payload["input"],
+        "store": False,
+        "reasoning": {"effort": effort},
+        "max_output_tokens": output_limit,
+        "service_tier": "default",
+    }
+
+
+def test_generate_limits_raw_json_bytes_not_characters(monkeypatch, generate_client) -> None:
+    transport = Mock(return_value=_generated_text("plan"))
+    _mock_responses(monkeypatch, transport)
+    client, credentials = generate_client
+    headers = {**HEADERS, "Content-Type": "application/json; charset=UTF-8"}
+    raw = json.dumps({**GENERATE_PAYLOAD, "input": "证"}, ensure_ascii=False).encode("utf-8")
+    at_limit = raw + b" " * (1_048_576 - len(raw))
+    over_limit = at_limit.replace("证".encode(), "证据".encode())[:-2]
+    assert len(at_limit) == 1_048_576
+    assert len(over_limit) == 1_048_577
+    assert len(over_limit.decode()) < len(at_limit)
+    assert client.post(GENERATE_PATH, headers=headers, content=at_limit).status_code == 200
+    response = client.post(GENERATE_PATH, headers=headers, content=over_limit)
+    assert response.status_code == 422
+    assert response.json() == {"detail": "Invalid generate request"}
+    credentials.assert_called_once_with("test-db")
+    transport.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("text", "overrides"),
+    [
+        ("   \n", {}),
+        ("Partial draft", {"status": "incomplete"}),
+        ("Partial draft", {"status": "failed"}),
+        ("Draft", {"usage": None}),
+        ("Draft", {"usage": {"output_tokens": 12}}),
+        ("Draft", {"usage": {"input_tokens": 42, "output_tokens": -1}}),
+        ("Draft", {"usage": {"input_tokens": True, "output_tokens": 12}}),
+        ("Draft", {"usage": {"input_tokens": "42", "output_tokens": 12}}),
+        ("Draft", {"usage": {"input_tokens": 42, "output_tokens": 12.0}}),
+    ],
+)
+def test_generate_rejects_partial_responses_and_invalid_usage(
+    monkeypatch, generate_client, text, overrides
+) -> None:
+    transport = Mock(return_value=_generated_text(text, **overrides))
+    _mock_responses(monkeypatch, transport)
+    client, _ = generate_client
+    response = client.post(GENERATE_PATH, headers=HEADERS, json=GENERATE_PAYLOAD)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Generation unavailable"}
+    transport.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [400, 429, 500])
+def test_generate_sanitizes_upstream_failure_without_retry(
+    monkeypatch, generate_client, status
+) -> None:
+    transport = Mock(
+        return_value=httpx.Response(status, json={"error": {"message": "private fixture-key"}})
+    )
+    _mock_responses(monkeypatch, transport)
+    client, _ = generate_client
+    response = client.post(GENERATE_PATH, headers=HEADERS, json=GENERATE_PAYLOAD)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Generation unavailable"}
+    transport.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("path", "payload", "expected_paths", "detail"),
+    [
+        (GENERATE_PATH, GENERATE_PAYLOAD, ["/v1/responses"], "Generation unavailable"),
+        (PATH, PAYLOAD, ["/v1/responses", "/provider/responses"], "Answer unavailable"),
+    ],
+)
+def test_internal_responses_redirect_behavior(
+    monkeypatch, path, payload, expected_paths, detail
+) -> None:
+    calls: list[tuple[str, bytes]] = []
+
+    class RedirectProvider(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            calls.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
+            if self.path == "/v1/responses":
+                self.send_response(307)
+                self.send_header("Location", "/provider/responses")
+            else:
+                self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    monkeypatch.setenv("REG_PROD_INTERNAL_TOKEN", "internal-test-token")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    with ThreadingHTTPServer(("127.0.0.1", 0), RedirectProvider) as provider:
+        credentials = ProviderCredentials(
+            "openai", "fixture-key", f"http://127.0.0.1:{provider.server_port}/v1", "db", True
+        )
+        monkeypatch.setattr(reg_prod, "_chatbot_credentials", Mock(return_value=credentials))
+        worker = Thread(target=provider.serve_forever, daemon=True)
+        worker.start()
+        try:
+            response = _app_client().post(path, headers=HEADERS, json=payload)
+        finally:
+            provider.shutdown()
+            worker.join()
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": detail}
+    assert [url for url, _ in calls] == expected_paths
+    assert all(body == calls[0][1] for _, body in calls)
+
+
+def test_generate_cancels_timed_out_upstream_call_without_retry(
+    monkeypatch, generate_client
+) -> None:
+    monkeypatch.setattr(reg_prod, "GENERATE_TIMEOUT_SECONDS", 0.1)
+    started, cancelled = Mock(), Mock()
+
+    async def provider(request: httpx.Request) -> httpx.Response:
+        started(request)
+        try:
+            await asyncio.sleep(60)
+        finally:
+            cancelled()
+        raise AssertionError("Provider should be cancelled")
+
+    _mock_responses(monkeypatch, provider)
+    client, _ = generate_client
+    response = client.post(GENERATE_PATH, headers=HEADERS, json=GENERATE_PAYLOAD)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Generation unavailable"}
+    started.assert_called_once()
+    cancelled.assert_called_once()
+
+
+def test_generate_fails_closed_when_binding_is_unavailable(monkeypatch, generate_client) -> None:
+    client, credentials = generate_client
+    credentials.side_effect = ValueError("private binding")
+    upstream = Mock()
+    monkeypatch.setattr(reg_prod.openai, "AsyncOpenAI", upstream)
+    response = client.post(GENERATE_PATH, headers=HEADERS, json=GENERATE_PAYLOAD)
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Generation unavailable"}
+    upstream.assert_not_called()

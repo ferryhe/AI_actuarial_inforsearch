@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 from cryptography.fernet import Fernet
@@ -52,7 +52,36 @@ def test_fastapi_health_endpoint_returns_ok() -> None:
     assert body["backend"] == "fastapi"
 
 
-def test_internal_reg_prod_reaches_bound_chatbot_with_csrf_enabled(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("path", "payload", "timeout"),
+    [
+        (
+            "/_internal/reg-prod/answer",
+            {
+                "question": "What applies?",
+                "locale": "en",
+                "records": [
+                    {"number": 1, "title": "Example", "library": "regulations", "text": "Evidence"}
+                ],
+            },
+            32.0,
+        ),
+        (
+            "/_internal/reg-prod/generate",
+            {
+                "step": "review",
+                "system": "Check the candidate against the source.",
+                "input": '{"candidate":"Example."}',
+                "max_output_tokens": 8192,
+                "reasoning_effort": "high",
+            },
+            180.0,
+        ),
+    ],
+)
+def test_internal_reg_prod_reaches_bound_chatbot_with_csrf_enabled(
+    monkeypatch, path, payload, timeout
+) -> None:
     monkeypatch.setenv("ENABLE_CSRF", "1")
     monkeypatch.setenv("REQUIRE_AUTH", "1")
     monkeypatch.setenv("REG_PROD_INTERNAL_TOKEN", "internal-test-token")
@@ -78,20 +107,18 @@ def test_internal_reg_prod_reaches_bound_chatbot_with_csrf_enabled(monkeypatch) 
         storage.close()
     upstream = Mock(side_effect=RuntimeError("Synthetic upstream failure"))
     monkeypatch.setattr(reg_prod.openai, "AsyncOpenAI", upstream)
-    response = TestClient(app).post(
-        "/_internal/reg-prod/answer",
-        headers={"Authorization": "Bearer internal-test-token"},
-        json={
-            "question": "What applies?",
-            "locale": "en",
-            "records": [
-                {"number": 1, "title": "Example", "library": "regulations", "text": "Evidence"}
-            ],
-        },
+    client = TestClient(app)
+    assert client.post(path, json=payload).status_code == 401
+    response = client.post(
+        path, headers={"Authorization": "Bearer internal-test-token"}, json=payload
     )
     assert response.status_code == 503
     upstream.assert_called_once_with(
-        api_key="fixture-key", base_url="https://fixture.invalid/v1", max_retries=0, timeout=32.0
+        api_key="fixture-key",
+        base_url="https://fixture.invalid/v1",
+        max_retries=0,
+        timeout=timeout,
+        http_client=ANY,
     )
 
 
