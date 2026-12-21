@@ -492,6 +492,12 @@ def test_fastapi_sources_file_detail_and_markdown_match_legacy_contract(
     assert by_id.json()["file"]["publication_date"] == "2024-02"
     by_url = client.get("/api/files/detail", params={"url": alpha_url})
     assert by_url.json()["file"]["publication_date"] == "2024-02"
+    for identity in ({"url": alpha_url}, {"file_id": alpha_id}):
+        compact = client.get("/api/files/detail", params={**identity, "view": "compact"})
+        assert compact.status_code == 200
+        assert compact.json()["file"]["has_markdown"] is True
+        assert compact.json()["file"]["publication_date"] == "2024-02"
+        assert "markdown_content" not in compact.json()["file"]
     invalid_id = client.get("/api/files/detail?file_id=not-a-number")
     assert invalid_id.status_code == 400
     mixed_identity = client.get(
@@ -525,6 +531,18 @@ def test_fastapi_sources_file_detail_and_markdown_match_legacy_contract(
     )
     assert unknown_markdown.status_code == 200
     assert unknown_markdown.json() == {"success": True, "markdown": None}
+
+    storage = Storage(app.state.database)
+    try:
+        with storage.transaction():
+            storage._conn.execute(
+                "UPDATE catalog_items SET markdown_content = ? WHERE file_url = ?",
+                (" \n\t\r", alpha_url),
+            )
+    finally:
+        storage.close()
+    blank = client.get("/api/files/detail", params={"file_id": alpha_id, "view": "compact"})
+    assert blank.status_code == 200 and blank.json()["file"]["has_markdown"] is False
 
 
 def test_fastapi_markdown_route_preserves_percent_encoded_file_urls(

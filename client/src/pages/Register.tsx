@@ -3,13 +3,15 @@ import { useLocation, Link } from "wouter";
 import { apiPost } from "@/lib/api";
 import { formatAuthSubmitError } from "@/lib/auth-errors";
 import { useAuth } from "@/context/AuthContext";
-import { useI18n } from "@/hooks/use-i18n";
+import { regProdDefaultLang, useI18n } from "@/hooks/use-i18n";
+import { regProdAuthPath, regProdReturnPath, useRawSearchParams } from "@/lib/navigation";
 import { BookOpen, Home } from "lucide-react";
 
 export default function Register() {
   const [, navigate] = useLocation();
   const { refresh } = useAuth();
-  const { t, toggleLang } = useI18n();
+  const next = regProdReturnPath(useRawSearchParams().get("next"));
+  const { t, toggleLang } = useI18n(next ? regProdDefaultLang() : undefined);
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -35,8 +37,11 @@ export default function Register() {
     setLoading(true);
     try {
       await apiPost("/api/auth/register", { email, password, display_name: displayName });
-      await refresh();
-      navigate("/");
+      if (next) window.location.assign(next);
+      else {
+        await refresh();
+        navigate("/");
+      }
     } catch (err) {
       setError(formatAuthSubmitError(err, t, "register.error.failed"));
     } finally {
@@ -147,7 +152,7 @@ export default function Register() {
 
         <p className="mt-6 text-center text-sm text-muted-foreground">
           {t("register.have_account")} {" "}
-          <Link href="/login" className="font-medium text-primary hover:underline">
+          <Link href={regProdAuthPath("login", next)} className="font-medium text-primary hover:underline">
             {t("auth.signIn")}
           </Link>
         </p>

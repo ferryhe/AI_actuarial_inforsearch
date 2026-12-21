@@ -27,6 +27,7 @@ from starlette.responses import JSONResponse, Response
 
 from ai_actuarial.api.client_ip import client_ip
 from ai_actuarial.api.deps import get_auth_context
+from ai_actuarial.api.routers.reg_prod import ACCESS_PATH, is_reg_prod_chat
 from ai_actuarial.config import settings
 
 logger = logging.getLogger(__name__)
@@ -306,7 +307,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if not enabled and not is_feedback:
             return await call_next(request)
 
-        if not is_feedback and not _should_rate_limit(request):
+        is_reg_prod_turn = request.url.path == ACCESS_PATH and is_reg_prod_chat(
+            request.headers.get("X-Forwarded-Method", ""),
+            request.headers.get("X-Forwarded-Uri", ""),
+        )
+        if not is_feedback and not is_reg_prod_turn and not _should_rate_limit(request):
             return await call_next(request)
 
         is_auth_mutation = _is_auth_mutation(request)
@@ -324,10 +329,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         else:
             role_limit = ROLE_RATE_LIMITS.get(role, DEFAULT_RATE_LIMIT)
             rules = [RateLimitRule(limit=role_limit, window_seconds=60, label="minute")]
-            rules.extend(
-                parse_rate_limit_rules(getattr(request.app.state, "rate_limit_defaults", ""))
-            )
             key = _get_rate_limit_key(request)
+            if is_reg_prod_turn:
+                key = f"reg-prod:{key}"
+            else:
+                rules.extend(
+                    parse_rate_limit_rules(getattr(request.app.state, "rate_limit_defaults", ""))
+                )
         store = self.store
         if store is None:
             store = get_rate_limit_store(

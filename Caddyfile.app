@@ -4,7 +4,12 @@
 			roll_size 50MiB
 			roll_keep 5
 		}
-		format json
+		format filter {
+			wrap json
+			fields {
+				request>headers>X-Reg-Prod-Turn delete
+			}
+		}
 	}
 }
 
@@ -64,7 +69,8 @@ http://:80 {
 		match status 300 301 302 303 305 306 307 308 4xx 5xx
 	}
 
-	header {
+	@mainHtml not path /reg_prod/us /reg_prod/us/* /reg_prod/markets /reg_prod/markets/*
+	header @mainHtml {
 		defer
 		Cache-Control "no-cache"
 		match {
@@ -72,6 +78,8 @@ http://:80 {
 			header Content-Type text/html*
 		}
 	}
+
+	import {$CADDY_REG_PROD_ROUTES:/etc/caddy/disabled-reg-prod-*.caddy}
 
 	handle /api/* {
 		reverse_proxy api:5000

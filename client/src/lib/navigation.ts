@@ -19,6 +19,15 @@ export function sanitizeReturnPath(value: string | null | undefined): string | n
   return raw;
 }
 
+export function regProdReturnPath(value: string | null): string | null {
+  const match = value?.match(/^\/reg_prod\/(?:us|markets)\/?(?:\?[^#\s]*)?$/);
+  return match?.[0] === value ? value : null;
+}
+
+export function regProdAuthPath(page: "login" | "register", next: string | null): string {
+  return next ? `/${page}?${new URLSearchParams({ next })}` : `/${page}`;
+}
+
 function getRawSearchParams(rawSearch?: string): URLSearchParams {
   const search = rawSearch ?? (typeof window === "undefined" ? "" : window.location.search);
   return new URLSearchParams(search);

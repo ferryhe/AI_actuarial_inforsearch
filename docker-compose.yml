@@ -98,6 +98,7 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./Caddyfile.app:/etc/caddy/app.caddy:ro
+      - ./Caddyfile.reg-prod:/etc/caddy/reg-prod.caddy:ro
       - ai-caddy-data:/data
       - ai-caddy-config:/config
     environment:
@@ -106,6 +107,7 @@ services:
       - CADDY_APP_REDIRECT_HOSTS=${CADDY_APP_REDIRECT_HOSTS:-localhost}
       - CADDY_APP_REDIRECT_ORIGIN=${CADDY_APP_REDIRECT_ORIGIN:-https://localhost}
       - CONTENT_SECURITY_POLICY
+      - CADDY_REG_PROD_ROUTES=${CADDY_REG_PROD_ROUTES:-/etc/caddy/disabled-reg-prod-*.caddy}
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:80/"]
       interval: 30s

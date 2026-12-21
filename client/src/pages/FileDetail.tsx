@@ -70,6 +70,7 @@ interface FileData {
   catalog_model?: string;
   catalog_processed_at?: string;
   catalog_updated_at?: string;
+  has_markdown?: boolean;
   markdown_source?: string;
   markdown_updated_at?: string;
   rag_chunk_count?: number;
@@ -333,12 +334,21 @@ function TaskStatusBadge({ status, t }: { status: TaskStatus; t: (k: string) => 
 }
 
 export default function FileDetail() {
+  const { readerScope, isLoading } = useAuth();
+  const searchParams = useRawSearchParams();
+  const identity = searchParams.has("file_id") ? `id:${searchParams.get("file_id")}` : `url:${searchParams.get("url")}`;
+  if (isLoading || readerScope === null) return null;
+  return <FileDetailReader key={`${readerScope}:${identity}`} searchParams={searchParams} />;
+}
+
+function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
   const { t, lang } = useTranslation();
   const { permissions } = useAuth();
   const canReadConfig = permissions.includes("config.read");
   const canRunTasks = permissions.includes("tasks.run");
+  const canMarkdownWrite = permissions.includes("markdown.write");
+  const canCatalogWrite = permissions.includes("catalog.write");
   const [, navigate] = useLocation();
-  const searchParams = useRawSearchParams();
   const hasFileId = searchParams.has("file_id");
   const fileId = searchParams.get("file_id") || "";
   const fileUrl = hasFileId ? "" : searchParams.get("url") || "";
@@ -433,7 +443,7 @@ export default function FileDetail() {
   const [catalogUpdateTitle, setCatalogUpdateTitle] = useState(false);
   const [catalogSubmitting, setCatalogSubmitting] = useState(false);
 
-  const taskOptions = useTaskOptions(canReadConfig);
+  const taskOptions = useTaskOptions(canReadConfig && (canMarkdownWrite || canCatalogWrite));
 
   const [showChunkModal, setShowChunkModal] = useState(false);
   const [chunkSubmitting, setChunkSubmitting] = useState(false);
@@ -464,8 +474,8 @@ export default function FileDetail() {
     setError(null);
     try {
       const detailPath = hasFileId
-        ? `/api/files/detail?file_id=${encodeURIComponent(fileId)}`
-        : `/api/files/detail?url=${encodeURIComponent(requestIdentity)}`;
+        ? `/api/files/detail?file_id=${encodeURIComponent(fileId)}&view=compact`
+        : `/api/files/detail?url=${encodeURIComponent(requestIdentity)}&view=compact`;
       const res = await apiGet<{ file: FileData }>(detailPath);
       if (!isLatest()) return;
       setFile(res.file);
@@ -488,6 +498,7 @@ export default function FileDetail() {
       setMarkdown(res.markdown || null);
       setFile((current) => current ? {
         ...current,
+        has_markdown: Boolean(res.markdown?.markdown_content?.trim()),
         markdown_source: res.markdown?.markdown_source,
         markdown_updated_at: res.markdown?.markdown_updated_at,
       } : current);
@@ -563,9 +574,10 @@ export default function FileDetail() {
   }, []);
 
   const refreshAfterConversion = useCallback(() => {
+    void fetchFile();
     void refreshMarkdown();
     invalidateInterpretation();
-  }, [invalidateInterpretation, refreshMarkdown]);
+  }, [fetchFile, invalidateInterpretation, refreshMarkdown]);
   const conversionPoller = useTaskPoller(refreshAfterConversion);
   const catalogPoller = useTaskPoller(fetchFile);
 
@@ -589,9 +601,9 @@ export default function FileDetail() {
   useEffect(() => { fetchFile(); }, [fetchFile]);
 
   useEffect(() => {
-    if (!resolvedFileUrl) return;
+    if (!resolvedFileUrl || !canMarkdownWrite) return;
     void refreshMarkdown();
-  }, [resolvedFileUrl, refreshMarkdown]);
+  }, [canMarkdownWrite, resolvedFileUrl, refreshMarkdown]);
 
   useEffect(() => {
     void refreshInterpretation();
@@ -602,9 +614,9 @@ export default function FileDetail() {
   }, [lang, resolvedFileUrl]);
 
   useEffect(() => {
-    if (!resolvedFileUrl) return;
+    if (!resolvedFileUrl || !canRunTasks) return;
     void refreshChunks();
-  }, [resolvedFileUrl, refreshChunks]);
+  }, [canRunTasks, resolvedFileUrl, refreshChunks]);
 
   useEffect(() => {
     if (!canRunTasks) return;
@@ -616,14 +628,14 @@ export default function FileDetail() {
   }, [canRunTasks]);
 
   useEffect(() => {
-    if (!canReadConfig) return;
+    if (!canReadConfig || !canCatalogWrite) return;
     apiGet<CategoriesConfig>("/api/config/categories")
       .then((res) => {
         const cats = res.categories || {};
         setAllCategories(Object.keys(cats));
       })
       .catch(() => {});
-  }, [canReadConfig]);
+  }, [canCatalogWrite, canReadConfig]);
 
   function startEdit() {
     setMutationError(null);
@@ -677,6 +689,7 @@ export default function FileDetail() {
         markdown_source: "manual",
       });
       if (res.markdown) setMarkdown(res.markdown);
+      void fetchFile();
       invalidateInterpretation();
       setMdTab("view");
       setMdDirty(false);
@@ -836,12 +849,13 @@ export default function FileDetail() {
   }
 
   function explainCurrentFile() {
-    if (!file || !markdown?.markdown_content) return;
+    if (!file || !canExplain) return;
     const filename = file.original_filename || file.title || "Document";
     navigate("/chat", {
       state: {
+        requireDocumentContent: true,
         explainDocument: {
-          document_content: markdown.markdown_content,
+          document_content: markdown?.markdown_content,
           file_url: file.url,
           filename,
           title: file.title || filename,
@@ -875,7 +889,7 @@ export default function FileDetail() {
   const displayMetadata = localizedCatalogMetadata(file.bilingual_metadata, lang, file);
   const selectedCategories = (editing ? editCategory : displayMetadata.category || "").split(";").map((c) => c.trim()).filter(Boolean);
   const keywords = editing ? editKeywords.split(",").map((k) => k.trim()).filter(Boolean) : displayMetadata.keywords;
-  const hasMarkdown = !!(markdown?.markdown_content);
+  const hasMarkdown = file.has_markdown ?? Boolean(markdown?.markdown_content?.trim());
   const isDeleted = !!file.deleted_at;
   const hasLocalFile = !!file.local_path && !isDeleted;
   const catalogStatus = getCatalogStatusInfo(file, t);
@@ -927,8 +941,6 @@ export default function FileDetail() {
 
   const canDownloadFile = permissions.includes("files.download");
   const canDeleteFile = permissions.includes("files.delete");
-  const canCatalogWrite = permissions.includes("catalog.write");
-  const canMarkdownWrite = permissions.includes("markdown.write");
   const canEdit = canCatalogWrite && !anyTaskRunning && !mdEditMode;
   const canCatalog = canCatalogWrite && !isDeleted && !anyTaskRunning && !editing && !mdEditMode;
   const canExplain = hasMarkdown && !isDeleted && !mdEditMode;
@@ -968,7 +980,7 @@ export default function FileDetail() {
       {/* Section 1b: Toolbar */}
       <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.05 }}
         className="flex flex-wrap items-center gap-2">
-        {!editing ? (
+        {canCatalogWrite && (!editing ? (
           <button onClick={startEdit} disabled={!canEdit}
             className={cn("flex min-h-[44px] items-center gap-1.5 px-3 py-2 rounded-lg border border-border bg-card text-sm hover:bg-muted transition-colors", !canEdit && disabledBtn)}
             data-testid="button-edit">
@@ -983,12 +995,12 @@ export default function FileDetail() {
               <X className="w-3.5 h-3.5" />{t("fv.cancel")}
             </button>
           </>
-        )}
-        <button onClick={() => { setMutationError(null); setShowCatalogModal(true); }} disabled={!canCatalog}
+        ))}
+        {canCatalogWrite && <button onClick={() => { setMutationError(null); setShowCatalogModal(true); }} disabled={!canCatalog}
           className={cn("flex min-h-[48px] items-center gap-1.5 px-3 py-2 rounded-lg border border-border bg-card text-sm hover:bg-muted transition-colors", !canCatalog && disabledBtn)}
           data-testid="button-catalog">
           <Sparkles className="w-3.5 h-3.5" />{t("fv.catalog")}
-        </button>
+        </button>}
         <button onClick={explainCurrentFile} disabled={!canExplain}
           className={cn("flex min-h-[48px] items-center gap-1.5 px-3 py-2 rounded-lg border border-border bg-card text-sm hover:bg-muted transition-colors", !canExplain && disabledBtn)}
           data-testid="button-ai-explain">
@@ -1004,11 +1016,11 @@ export default function FileDetail() {
           data-testid="button-preview">
           <Eye className="w-3.5 h-3.5" />{t("fv.preview")}
         </button>
-        <button onClick={() => { setDeleteError(null); setDeleteConfirm(true); }} disabled={!canDelete}
+        {canDeleteFile && <button onClick={() => { setDeleteError(null); setDeleteConfirm(true); }} disabled={!canDelete}
           className={cn("flex min-h-[48px] items-center gap-1.5 px-3 py-2 rounded-lg border border-destructive/30 text-destructive text-sm hover:bg-destructive/10 transition-colors", !canDelete && disabledBtn)}
           data-testid="button-delete">
           <Trash2 className="w-3.5 h-3.5" />{t("fv.delete")}
-        </button>
+        </button>}
         <ConfirmDeleteModal
           open={!!deleteConfirm}
           onClose={() => { setDeleteError(null); setDeleteConfirm(false); }}
@@ -1089,7 +1101,7 @@ export default function FileDetail() {
               )}
               <MetaRow label={t("fv.content_type")} testId="text-content-type">{file.content_type || "-"}</MetaRow>
               <MetaRow label={t("fv.file_size")} testId="text-file-size">{formatBytes(file.bytes)}</MetaRow>
-              {file.local_path && <MetaRow label={t("fv.local_path")} testId="text-local-path"><span className="text-xs break-all font-mono">{file.local_path}</span></MetaRow>}
+              {canMarkdownWrite && file.local_path && <MetaRow label={t("fv.local_path")} testId="text-local-path"><span className="text-xs break-all font-mono">{file.local_path}</span></MetaRow>}
               <MetaRow label={t("db.publication_date")} testId="text-original-publication-date">
                 {file.publication_date
                   ? <time dateTime={file.publication_date}>{formatPublicationDate(file.publication_date, lang)}</time>
@@ -1107,9 +1119,9 @@ export default function FileDetail() {
         <div className="px-4 py-3 border-b border-border bg-muted/30 flex items-center gap-2">
           <Tag className="w-4 h-4 text-primary" />
           <h3 className="text-sm font-semibold">{t("fv.catalog_info")}</h3>
-          <span className={cn("ml-auto inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium", catalogStatus.cls)}>
+          {canCatalogWrite && <span className={cn("ml-auto inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium", catalogStatus.cls)}>
             {catalogStatus.label}
-          </span>
+          </span>}
         </div>
         <div className="p-4 space-y-4">
           <div>
@@ -1196,7 +1208,7 @@ export default function FileDetail() {
             )}
           </div>
 
-          {file.catalog_model && (
+          {canCatalogWrite && file.catalog_model && (
             <p className="text-[11px] text-muted-foreground">
               {t("fv.ai_provider")}: {file.catalog_model} {file.catalog_updated_at ? `(${formatDate(file.catalog_updated_at)})` : ""}
             </p>
@@ -1377,7 +1389,7 @@ export default function FileDetail() {
       )}
 
       {/* Section 4: Markdown Content */}
-      <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.2 }}
+      {canMarkdownWrite && <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.2 }}
         className="rounded-xl border border-border bg-card overflow-hidden">
         <div className="px-4 py-3 border-b border-border bg-muted/30 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -1413,7 +1425,7 @@ export default function FileDetail() {
           {mdLoading ? (
             <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="w-3.5 h-3.5 animate-spin" />{t("fv.loading")}</div>
           ) : mdTab === "view" ? (
-            hasMarkdown ? (
+            markdownContent.trim() ? (
               <div className={cn("min-w-0 max-w-full overflow-y-auto transition-all", mdExpanded ? "max-h-none" : "max-h-[60vh]")}
                 data-testid="text-markdown-content">
                 <MarkdownContent content={markdownContent} />
@@ -1469,10 +1481,10 @@ export default function FileDetail() {
             </div>
           )}
         </div>
-      </motion.div>
+      </motion.div>}
 
       {/* Section 5: RAG Chunks */}
-      <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.25 }}
+      {canRunTasks && <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.25 }}
         className="rounded-xl border border-border bg-card overflow-hidden">
         <div className="px-4 py-3 border-b border-border bg-muted/30 flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -1507,7 +1519,7 @@ export default function FileDetail() {
             </div>
           )}
         </div>
-      </motion.div>
+      </motion.div>}
 
       {/* Modal: AI Catalog */}
       {showCatalogModal && (

@@ -29,7 +29,7 @@ export default defineConfig({
       transformIndexHtml: () => [{
         tag: "noscript",
         injectTo: "body-prepend",
-        children: '<p class="p-4"><a class="text-primary underline" href="/reg_prod/markets">View insurance markets / 查看保险市场</a></p>',
+        children: '<p class="p-4">Enable JavaScript to sign in. 登录需要启用 JavaScript。 <a class="text-primary underline" href="/reg_prod/markets">Already signed in? View insurance markets / 已登录？查看保险市场</a></p>',
       }],
     },
   ],
@@ -48,9 +48,8 @@ export default defineConfig({
     allowedHosts: localMarkets ? ["127.0.0.1"] : true,
     proxy: {
       ...(localMarkets ? {
-        "^/(?:reg_prod/(?:us|assets|markets)|api/v1/reg-prod)(?:[/?]|$)": {
-          target: "http://127.0.0.1:5192",
-          changeOrigin: true,
+        "^/(?:reg_prod/[^/?]+|api/v1/reg-prod)(?:[/?]|$)": {
+          target: process.env.REG_PROD_GATEWAY_TARGET || "http://127.0.0.1:5194",
         },
       } : {}),
       "/api": {

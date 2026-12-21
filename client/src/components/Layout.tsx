@@ -43,10 +43,10 @@ const baseNavItems = [
   { path: "/dashboard", icon: LayoutDashboard, labelKey: "nav.dashboard", permission: "stats.read" },
   { path: "/database", icon: Database, labelKey: "nav.database", permission: "files.read" },
   { path: "/source-portals", icon: Compass, labelKey: "nav.source_portals", permission: "files.read" },
-  { path: "/categories", icon: Tags, labelKey: "nav.categories", permission: "files.read" },
+  { path: "/categories", icon: Tags, labelKey: "nav.categories", permission: "files.read", signInRequired: true },
   { path: "/chat", icon: MessageSquare, labelKey: "nav.chat", permission: "chat.view" },
   { path: "/tasks", icon: ListTodo, labelKey: "nav.tasks", permission: "tasks.view" },
-  { path: "/knowledge", icon: BookOpen, labelKey: "nav.knowledge", permission: "catalog.read" },
+  { path: "/knowledge", icon: BookOpen, labelKey: "nav.knowledge", permission: "catalog.read", signInRequired: true },
   { path: "/logs", icon: ScrollText, labelKey: "nav.logs", permission: "logs.task.read" },
   { path: "/settings", icon: Settings, labelKey: "nav.settings", permission: "config.write" },
 ];
@@ -79,10 +79,10 @@ function ModuleNav({ inRegProd, onNavigate }: { inRegProd: boolean; onNavigate?:
 function Sidebar({ collapsed, onClose, showClose = false, testIdPrefix = "" }: { collapsed: boolean; onClose: () => void; showClose?: boolean; testIdPrefix?: string }) {
   const [location] = useLocation();
   const { t } = useTranslation();
-  const { isLoggedIn, permissions } = useAuth();
+  const { isLoggedIn, permissions, readerScope } = useAuth();
   const can = (permission: string) => permissions.includes(permission);
   const navItems = [
-    ...baseNavItems.filter((item) => can(item.permission)),
+    ...baseNavItems.filter((item) => can(item.permission) && (!item.signInRequired || (isLoggedIn && readerScope !== null))),
     ...(isLoggedIn ? [{ path: "/profile", icon: UserCircle2, labelKey: "nav.profile" }] : []),
     ...(can("users.manage") ? [{ path: "/users", icon: Users, labelKey: "nav.users" }] : []),
   ];

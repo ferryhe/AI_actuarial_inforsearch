@@ -1,0 +1,76 @@
+@regProdRoutes {
+	path /reg_prod/* /api/v1/reg-prod /api/v1/reg-prod/*
+	not path /reg_prod/
+}
+handle @regProdRoutes {
+	@regProdProtected {
+		not {
+			method GET
+			path_regexp ^/api/v1/reg-prod/markets$
+		}
+	}
+	@regProdChat {
+		method POST
+		path_regexp ^/api/v1/reg-prod/markets/us/releases/[^/]+/chat$
+	}
+	route {
+		vars reg_prod_proxy active
+		header X-Robots-Tag "noindex, noarchive"
+		request_header -X-Reg-Prod-Turn
+		reverse_proxy @regProdProtected {$CADDY_REG_PROD_AUTH_UPSTREAM:api:5000} {
+			method GET
+			rewrite /_internal/reg-prod/access?
+			header_up X-Forwarded-Method {method}
+			header_up X-Forwarded-Uri {uri}
+			header_up -X-Reg-Prod-IP
+			header_up -If-None-Match
+			header_up -If-Modified-Since
+			@good status 204
+			handle_response @good {
+				request_header @regProdChat X-Reg-Prod-Turn {rp.header.X-Reg-Prod-Turn}
+			}
+			@unexpected status 2xx
+			handle_response @unexpected {
+				header Cache-Control "no-store"
+				respond "Access unavailable" 503
+			}
+		}
+		map {path} {reg_prod_cache} {
+			~^/reg_prod/(?:us|markets)(?:/|$) "private, no-store"
+			default "private, no-cache"
+		}
+		header @regProdProtected {
+			defer
+			Cache-Control "{reg_prod_cache}"
+		}
+		encode zstd gzip
+		reverse_proxy {$CADDY_REG_PROD_MARKET_UPSTREAM:reg-prod:5192} {
+			header_up X-Reg-Prod-IP {remote_host}
+			header_up -X-Forwarded-Method
+			header_up -X-Forwarded-Uri
+			header_up -Cookie
+			header_up -Authorization
+			header_up -X-Auth-Token
+			header_up -X-API-Token
+			header_down -X-Reg-Prod-Turn
+		}
+	}
+}
+
+handle_errors {
+	@regProdProxyUnavailable {
+		vars reg_prod_proxy active
+		expression `{err.status_code} == 502`
+	}
+	handle @regProdProxyUnavailable {
+		header -X-Reg-Prod-Turn
+		header Cache-Control "no-store"
+		header Content-Type "application/json"
+		respond `{"detail":"Regulations service unavailable"}` 503
+	}
+}
+
+@regProdInternal path /_internal/reg-prod /_internal/reg-prod/*
+handle @regProdInternal {
+	respond 404
+}
