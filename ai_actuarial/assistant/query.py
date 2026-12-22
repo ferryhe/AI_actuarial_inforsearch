@@ -9,8 +9,11 @@ from dataclasses import replace
 from typing import Literal
 from urllib.parse import urlencode
 
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
+from ai_actuarial.answer_policy import QuoteBudget, observe_copy
+from ai_actuarial.api import deps
 from ai_actuarial.api.services import chat
 from ai_actuarial.assistant.help import load_help_sections, search_help
 from ai_actuarial.assistant.knowledge import (
@@ -190,6 +193,31 @@ def query_assistant(
     zh = payload.locale.startswith("zh")
     intent: Intent = payload.mode if payload.mode != "auto" else "clarify"
     allowed_kbs = permitted_kbs(request, auth)
+    initial = deps.effective_permissions(request, auth)
+
+    def authorize_body():
+        current = auth
+        if hasattr(request.state, "auth_context"):
+            del request.state.auth_context
+            current = deps.get_auth_context(request)
+        scopes = deps.effective_permissions(request, current)
+        if (
+            not {"chat.query", "ai.explain"} <= initial & scopes
+            or current.token
+            and not auth.token
+            or any(
+                (current.token or {}).get(key) != (auth.token or {}).get(key)
+                for key in ("id", "subject", "_email_user_id")
+            )
+            or not set(allowed_kbs) <= set(permitted_kbs(request, current))
+        ):
+            raise HTTPException(
+                status_code=403 if current.token else 401, detail="Permission required"
+            )
+        return "markdown.read" in initial & scopes
+
+    if intent == "knowledge":
+        authorize_body()
     if intent == "knowledge" and not allowed_kbs:
         return unavailable(intent, "KNOWLEDGE_SCOPE_EMPTY", zh=zh), None
     if intent == "catalog" and not can_read_catalog(request, auth):
@@ -254,6 +282,8 @@ def query_assistant(
             intent = Classification.model_validate_json(raw).intent
             if intent == "feedback" and _feedback_help_question(payload.message):
                 intent = "usage"
+        if intent == "knowledge":
+            authorize_body()
         if intent in {"catalog", "knowledge"}:
             if intent == "knowledge" and not allowed_kbs:
                 result = unavailable(
@@ -293,6 +323,8 @@ def query_assistant(
                         routing=routing,
                     )
                 else:
+                    if intent == "knowledge":
+                        authorize_body()
                     raw = generate(
                         'Use ONLY the supplied evidence to answer the current question. Return JSON {"steps":[{"source":0,"quote":"exact excerpt"}]}. '
                         "Choose up to 5 relevant exact excerpts from source content, preserving their language. Never invent or paraphrase. Source is its zero-based index. "
@@ -344,16 +376,19 @@ def query_assistant(
                                 else "Based on body excerpts from the permitted knowledge bases."
                             )
                         )
+                        budget = QuoteBudget(full=intent == "catalog" or authorize_body())
                         result = QueryResponse(
                             intent=intent,
                             answer=prefix
                             + "\n\n"
                             + "\n\n".join(
-                                f"{step.quote} [{used.index(step.source) + 1}]"
+                                f"{budget.take(step.quote)} [{used.index(step.source) + 1}]"
                                 for step in selected.steps
                             ),
                             citations=[evidence[index].citation for index in used],
                         )
+                        if not budget.full:
+                            observe_copy(result.answer, [item.content for item in evidence])
         elif intent == "clarify":
             result = QueryResponse(
                 intent=intent,
@@ -435,6 +470,8 @@ def query_assistant(
         result.routing_generation_attempts = routing
         result.answer_generation_attempts = attempts - routing
         return result, session_update
+    except HTTPException:
+        raise
     except chat.ChatApiError as exc:
         if exc.status_code != 429:
             raise

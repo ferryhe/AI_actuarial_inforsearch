@@ -8,7 +8,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from ..deps import AuthContext, public_permissions_for_request, require_permissions
+from ai_actuarial.storage import Storage
+
+from ..deps import AuthContext, effective_permissions, require_permissions, restricted_kbs
 from ..services.globe import read_globe
 from ..services.read import (
     FileListValidationError,
@@ -49,10 +51,26 @@ def _get_db_path(request: Request):
     return db_path
 
 
+def _check_document_membership(request: Request, auth: AuthContext, url: str) -> None:
+    blocked = restricted_kbs(request, auth)
+    if not url or not blocked:
+        return
+    storage = Storage(_get_db_path(request))
+    try:
+        members = {
+            row[0]
+            for row in storage._conn.execute(
+                "SELECT kb_id FROM rag_kb_files WHERE file_url=?", (url,)
+            ).fetchall()
+        }
+    finally:
+        storage.close()
+    if members and members <= blocked:
+        raise HTTPException(status_code=404, detail="File not found")
+
+
 def _can_read_markdown(request: Request, auth: AuthContext) -> bool:
-    return "markdown.read" in auth.permissions or "markdown.read" in public_permissions_for_request(
-        request
-    )
+    return "markdown.read" in effective_permissions(request, auth)
 
 
 def _get_active_task_count(request: Request) -> int:
@@ -227,6 +245,8 @@ def api_file_detail(
     if not file_data:
         return JSONResponse(status_code=404, content={"error": "File not found"})
 
+    if _can_read_markdown(request, auth):
+        _check_document_membership(request, auth, file_data.get("url", url))
     return {"file": file_data}
 
 
@@ -237,4 +257,8 @@ def api_file_markdown(
     _auth: AuthContext = Depends(require_permissions("markdown.read")),
 ) -> dict[str, object]:
     decoded_url = _decode_file_url_path(request, file_url, suffix="/markdown")
-    return get_file_markdown(db_path=_get_db_path(request), url=decoded_url)
+    _check_document_membership(request, _auth, decoded_url)
+    result = get_file_markdown(db_path=_get_db_path(request), url=decoded_url)
+    if result is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    return result

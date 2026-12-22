@@ -256,7 +256,7 @@ def test_assistant_release_cli_publishes_idempotently_and_serves_public_route(
     monkeypatch.setattr(host, "DocumentResearch", Facade)
     auth = AuthContext(
         {"subject": "reader"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     monkeypatch.setattr(host.deps, "_load_auth_context", lambda _request: auth)
     app = FastAPI()
@@ -773,3 +773,61 @@ def test_assistant_release_help_and_invalid_receipt_path_are_safe(tmp_path, monk
     assert code == 2
     assert str(secret_path) not in output
     assert "PRIVATE_RECEIPT_CONTENT_SHOULD_NOT_BE_ECHOED" not in output
+
+
+def test_upgrade_preserves_legacy_scopes_and_reuses_validated_slots(tmp_path, monkeypatch):
+    from ai_actuarial.assistant import release
+
+    monkeypatch.delenv("BUILD_GIT_SHA", raising=False)
+    feature = host.AssistantFeature()
+    store = feature.artifact_store(postgres_url_for_path(tmp_path / "db"), tmp_path / "data")
+    root = _ROOT / "ai_actuarial" / "skills"
+    old = tmp_path / "document_research"
+    shutil.copytree(root / old.name, old)
+    manifest = old / "skill.json"
+    manifest.write_text(
+        manifest.read_text("utf-8")
+        .replace('"1.3"', '"1.2"')
+        .replace('"ai.explain"', '"markdown.read"'),
+        encoding="utf-8",
+    )
+    original = {}
+    v1 = dict(code_sha="a" * 64, data_version="fixture:old", model="stub")
+    v2 = dict(code_sha="b" * 64, data_version="fixture:new", model="stub")
+    for skill in _SKILLS:
+        source = old if skill == old.name else root / skill
+        original[skill] = store.import_source(
+            source,
+            feature_key="assistant",
+            source_ref="git:previous",
+            uat=_receipt(source, **v1),
+            **v1,
+        )
+    store.activate(
+        feature_key="assistant",
+        site_key="default",
+        changes={k: (v, 0) for k, v in original.items()},
+    )
+
+    def verify_transition():
+        before = release.readiness(store, feature)
+        assert before["skills"][old.name]["state"] == "partial"
+        assert before["skills"]["usage_navigation"]["state"] == "ready"
+        registry, current = store.resolve_active(feature_key="assistant", site_key="default")
+        assert current == original
+        tools = registry.skills[old.name].tools
+        assert sum({"ai.explain", "markdown.read"} <= t.required_scopes for t in tools) == 4
+
+    verify_transition()
+    args = dict(
+        feature=feature,
+        expected_revisions=dict.fromkeys(_SKILLS, 1),
+        receipts={k: _receipt(root / k, **v2) for k in _SKILLS},
+        source_ref="git:current",
+        **v2,
+    )
+    published = release.publish(store, **args)
+    assert published["activated"] == [old.name] and published["ready"]
+    assert release.publish(store, **args)["activated"] == []
+    release.rollback(store, skill_id=old.name, expected_revision=2)
+    verify_transition()

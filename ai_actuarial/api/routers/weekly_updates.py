@@ -4,9 +4,10 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from ..deps import AuthContext, require_permissions
+from ..services.read import public_metadata
 from ..services.weekly_explanations import (
     generate_weekly_explanation,
     get_latest_weekly_explanation,
@@ -37,6 +38,7 @@ class WeeklySnapshotSummaryModel(BaseModel):
     status: Literal["published", "superseded", "failed"]
     file_count: int
     metadata: dict[str, Any]
+    _safe_metadata = field_validator("metadata")(public_metadata)
 
 
 class WeeklySnapshotDetailModel(WeeklySnapshotSummaryModel):
@@ -52,6 +54,7 @@ class WeeklySnapshotFileModel(BaseModel):
     keywords: list[str]
     summary: str | None
     bilingual_metadata: dict[str, Any] | None = None
+    _safe_metadata = field_validator("bilingual_metadata")(public_metadata)
     published_time: str | None = None
     intake_timing: Literal["new", "backfill", "other"] | None = None
     file_available: bool | None = None

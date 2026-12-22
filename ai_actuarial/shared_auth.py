@@ -35,6 +35,7 @@ PERMISSIONS: frozenset[str] = frozenset(
         "export.full",  # Export deleted records or internal fields
         "tokens.manage",  # Manage API tokens
         "chat.view",  # View chat interface
+        "ai.explain",
         "chat.query",  # Send chat messages
         "assistant.internal",  # Read configured staff KBs through the assistant
         "chat.conversations",  # Manage conversations
@@ -53,8 +54,8 @@ PUBLIC_BROWSE_PERMISSIONS: frozenset[str] = frozenset(
         "stats.read",
         "files.read",
         "catalog.read",
-        "markdown.read",
         "chat.view",
+        "ai.explain",
         "chat.query",
     }
 )
@@ -66,7 +67,7 @@ PUBLIC_PERMISSIONS_WHEN_AUTH_DISABLED: frozenset[str] = PUBLIC_BROWSE_PERMISSION
 # Group Permissions (new design)
 # ============================================================
 
-# Guest/anonymous: public browse + dashboard stats + 5 AI-chat messages. No task
+# Guest/anonymous: public browse + dashboard stats + 20 AI-chat messages. No task
 # visibility, downloads, exports, logs, settings, or mutations.
 GUEST_PERMISSIONS: frozenset[str] = frozenset(PUBLIC_BROWSE_PERMISSIONS)
 
@@ -83,6 +84,7 @@ REGISTERED_PERMISSIONS: frozenset[str] = frozenset(
         "tasks.view",
         "logs.task.read",
         "chat.view",
+        "ai.explain",
         "chat.query",
         "chat.conversations",
     }
@@ -116,6 +118,7 @@ OPERATOR_PERMISSIONS: frozenset[str] = frozenset(
         "logs.task.read",
         "export.read",
         "chat.view",
+        "ai.explain",
         "chat.query",
         "chat.conversations",
     }

@@ -212,7 +212,23 @@ def get_auth_context(request: Request) -> AuthContext:
 
 
 def public_permissions_for_request(request: Request) -> frozenset[str]:
+    state = getattr(getattr(request, "app", None), "state", None)
+    if not getattr(state, "anonymous_ai_explain_enabled", True):
+        return PUBLIC_BROWSE_PERMISSIONS - {"ai.explain"}
     return PUBLIC_BROWSE_PERMISSIONS
+
+
+def effective_permissions(request: Request, auth: AuthContext) -> frozenset[str]:
+    return auth.permissions if auth.token else public_permissions_for_request(request)
+
+
+def restricted_kbs(request: Request, auth: AuthContext) -> set[str]:
+    if "assistant.internal" in effective_permissions(request, auth):
+        return set()
+    state = getattr(getattr(request, "app", None), "state", None)
+    return set(getattr(state, "assistant_staff_kb_ids", ())) - set(
+        getattr(state, "assistant_public_kb_ids", ())
+    )
 
 
 def _validate_required_permissions(required: tuple[str, ...]) -> None:
@@ -239,7 +255,7 @@ def require_permissions(*required: str):
                 context = _load_auth_context(request)
                 if context.token:
                     # Public anonymous chat must not override a token's inference permissions.
-                    if "chat.query" in required:
+                    if "chat.query" in required or "ai.explain" in required:
                         _assert_context_has_permissions(context, required)
                     return context
             return AuthContext(token=None, permissions=frozenset())

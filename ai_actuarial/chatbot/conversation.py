@@ -38,6 +38,7 @@ class ConversationManager:
         """
         self.storage = storage
         self.config = config or ChatbotConfig.from_config(storage=storage)
+        self.project_history = None
 
         # Initialize database schema
         self._init_schema()
@@ -157,8 +158,8 @@ class ConversationManager:
             return conversation_id
 
         except Exception as e:
-            logger.error(f"Failed to create conversation: {e}")
-            raise ConversationException(f"Failed to create conversation: {e}")
+            logger.error("Failed to create conversation error_type=%s", type(e).__name__)
+            raise ConversationException("Failed to create conversation") from e
 
     def add_message(
         self,
@@ -265,8 +266,8 @@ class ConversationManager:
             return message_id
 
         except Exception as e:
-            logger.error(f"Failed to add message: {e}")
-            raise ConversationException(f"Failed to add message: {e}")
+            logger.error("Failed to add message error_type=%s", type(e).__name__)
+            raise ConversationException("Failed to add message") from e
 
     def get_conversation(self, conversation_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -308,7 +309,7 @@ class ConversationManager:
             }
 
         except Exception as e:
-            logger.error(f"Failed to get conversation: {e}")
+            logger.error("Failed to get conversation error_type=%s", type(e).__name__)
             return None
 
     def get_messages(
@@ -376,7 +377,7 @@ class ConversationManager:
             return messages
 
         except Exception as e:
-            logger.error(f"Failed to get messages: {e}")
+            logger.error("Failed to get messages error_type=%s", type(e).__name__)
             return []
 
     def get_context(
@@ -415,6 +416,9 @@ class ConversationManager:
                 and message["metadata"].get("status") in {"failed", "pending"}
             )
         ][-max_messages:]
+
+        if self.project_history:
+            messages = self.project_history(messages)
 
         # Format for LLM (only role and content)
         context = []

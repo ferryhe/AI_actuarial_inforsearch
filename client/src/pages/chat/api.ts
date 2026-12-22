@@ -9,7 +9,6 @@ import type {
   Conversation,
   DocumentScopeSource,
   KnowledgeBase,
-  MarkdownResponse,
   Message,
   RetrievedBlock,
 } from "./types";
@@ -75,10 +74,6 @@ export async function fetchAvailableDocuments(filters: FilePageFilters, signal?:
   if (filters.search) params.set("query", filters.search);
   const res = await apiGet<{ data: FilePage<AvailableDocument> }>(`/api/chat/available-documents?${params}`, { signal });
   return res.data;
-}
-
-export async function fetchDocumentMarkdown(fileUrl: string): Promise<MarkdownResponse> {
-  return apiGet<MarkdownResponse>(`/api/files/${encodeURIComponent(fileUrl)}/markdown`);
 }
 
 export interface ChatQueryResponse {

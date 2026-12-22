@@ -17,13 +17,11 @@ def test_file_detail_ai_explain_passes_document_identity_for_chat_to_load():
 
     assert "function explainCurrentFile()" in src
     assert 'navigate("/chat"' in src
-    assert "requireDocumentContent: true" in src
-    assert "document_content: markdown?.markdown_content" in src
+    assert 'permissions.includes("ai.explain")' in src
+    assert "document_content:" not in src
     assert "file_url: file.url" in src
     assert "filename," in src
     assert "title: file.title || filename" in src
-    assert 'category: file.category || ""' in src
-    assert "keywords: file.keywords || []" in src
     assert 'data-testid="button-ai-explain"' in src
     assert "disabled={!canExplain}" in src
 

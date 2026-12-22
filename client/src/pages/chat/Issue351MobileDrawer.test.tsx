@@ -24,7 +24,7 @@ vi.mock("@/components/Layout", () => ({
   }),
 }));
 vi.mock("@/context/AuthContext", () => ({
-  useAuth: () => ({ user: { role: "registered" }, isLoggedIn: true, permissions: ["chat.conversations"], isLoading: false }),
+  useAuth: () => ({ user: { role: "registered" }, isLoggedIn: true, permissions: ["chat.query","ai.explain","chat.conversations"], isLoading: false }),
 }));
 vi.mock("wouter", () => ({ useLocation: () => ["/chat", vi.fn()] }));
 vi.mock("wouter/use-browser-location", () => ({ useHistoryState: () => null }));
@@ -32,7 +32,6 @@ vi.mock("@/lib/navigation", async (original) => ({ ...await original<typeof impo
 vi.mock("./api", () => ({
   fetchAvailableDocuments: vi.fn().mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0 }),
   fetchDocumentCategories: vi.fn().mockResolvedValue([]),
-  fetchDocumentMarkdown: vi.fn(),
   clearChatDocumentScope: vi.fn(),
   fetchKnowledgeBases: vi.fn().mockResolvedValue([]),
   queryChat: vi.fn(),

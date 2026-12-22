@@ -170,11 +170,8 @@ def test_fastapi_file_preview_sensitive_fields_follow_existing_capability_gate(
         params={"file_url": file_url, "include_sensitive": "true"},
         headers={"X-Include-Sensitive-File-Fields": "true"},
     )
-    assert anonymous.status_code == 200, anonymous.text
-    anonymous_body = anonymous.json()
-    assert anonymous_body["file_info"]["url"] == file_url
-    assert anonymous_body["markdown"]["content"].startswith("# Alpha")
-    assert set(SENSITIVE_FILE_FIELDS).isdisjoint(anonymous_body["file_info"])
+    assert anonymous.status_code == 401
+    assert "markdown" not in anonymous.json()
 
     authenticated_reader = client.request(
         "GET",
@@ -186,8 +183,8 @@ def test_fastapi_file_preview_sensitive_fields_follow_existing_capability_gate(
         },
         json={"include_sensitive": True},
     )
-    assert authenticated_reader.status_code == 200, authenticated_reader.text
-    assert set(SENSITIVE_FILE_FIELDS).isdisjoint(authenticated_reader.json()["file_info"])
+    assert authenticated_reader.status_code == 403, authenticated_reader.text
+    assert "markdown" not in authenticated_reader.json()
 
     for role in ("registered", "premium", "operator", "admin"):
         privileged = client.get(

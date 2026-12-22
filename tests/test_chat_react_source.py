@@ -65,17 +65,15 @@ def test_chat_sidebar_is_kb_first_and_documents_deemphasized():
     assert 'data-testid="tab-conversations"' not in src
 
 
-def test_chat_document_explain_posts_markdown_document_context():
+def test_chat_document_explain_posts_only_document_scope():
     src = read_chat_sources()
 
-    assert "/api/files/${encodeURIComponent(fileUrl)}/markdown" in src
+    assert "/api/files/${encodeURIComponent(fileUrl)}/markdown" not in src
     assert "data?: { markdown?" not in src
     assert "res.data?.markdown" not in src
     assert "sendMessage({ ...options, text: questionText, document: doc })" in src
-    assert "document_content: documentContexts[0].content" in src
-    assert "document_title: documentContexts[0].title" in src
-    assert "document_filename: documentContexts[0].filename" in src
-    assert "document_file_url: documentContexts[0].fileUrl" in src
+    assert "document_content:" not in src
+    assert "document_scope: requestDocumentScope" in src
     assert "setInput(questionText)" not in src
 
 
@@ -112,14 +110,14 @@ def test_chat_document_sidebar_supports_multi_document_comparison():
     assert "selectedCompareDocs" in src
     assert "toggleCompareDocument" in src
     assert "compareSelectedDocuments" in src
-    assert "document_sources: documentContexts.map" in src
+    assert "const requestDocumentScope: DocumentScopeSource[] = documentInputs" in src
     assert 'setMode("comparison")' in src
     assert "chat.compare_documents" in src
     assert "chat.compare_selected_count" in src
     assert 'data-testid="button-compare-selected-documents"' in src
     assert "data-testid={`button-toggle-compare-document-${i}`}" in src
     assert 'role="button"' in src
-    assert "tabIndex={0}" in src
+    assert "tabIndex={canExplain ? 0 : -1}" in src
     assert 'event.key === "Enter" || event.key === " "' in src
 
 
@@ -132,7 +130,7 @@ def test_chat_document_comparison_limits_selection_and_shows_truncation_notice()
     assert "chat.compare_limit_reached" in src
     assert "chat.context_truncated_notice" in src
     assert "res.data?.metadata?.context_truncated" in src
-    assert "aria-disabled={compareSelectionLimitReached}" in src
+    assert "aria-disabled={compareSelectionLimitReached || !canExplain}" in src
     assert "\n                              disabled={compareSelectionLimitReached}" not in src
     assert "最多选择 3 个文件" in i18n_src
     assert "已自动裁剪" in i18n_src
@@ -166,7 +164,10 @@ def test_chat_supports_agentic_rag_mode_and_endpoint_contract():
     i18n_src = I18N_TS.read_text(encoding="utf-8")
 
     assert 'type RagMode = "standard" | "agentic"' in src
-    assert 'const ragMode = chosenRagMode ?? (defaultAiKb ? "agentic" : "standard");' in src
+    assert (
+        'const ragMode = !canExplain ? "standard" : chosenRagMode ?? (defaultAiKb ? "agentic" : "standard");'
+        in src
+    )
     assert "manifest_profile?: string" in src
     assert "agentic_ready_manifest?" in src
     assert 'requestRagMode === "agentic" && requestKbIds.length === 0' in src
@@ -317,7 +318,7 @@ def test_chat_uses_one_display_name_helper_for_all_document_surfaces():
     helper_src = CHAT_DISPLAY_NAME_TS.read_text(encoding="utf-8")
     i18n_src = I18N_TS.read_text(encoding="utf-8")
 
-    assert 'import { getChatDisplayName, getChatValidName } from "./chat/displayName";' in chat_src
+    assert 'import { getChatDisplayName } from "./chat/displayName";' in chat_src
     assert "export function getChatDisplayName" in helper_src
     assert "export function getChatValidName" in helper_src
     assert 'normalized.toLowerCase() !== "unknown"' in helper_src
@@ -330,9 +331,9 @@ def test_chat_uses_one_display_name_helper_for_all_document_surfaces():
     assert 'getChatDisplayName(block, t("chat.document_fallback"))' in chat_src
     assert 'getChatDisplayName(doc, t("chat.document_fallback"))' in chat_src
     assert '.map((doc) => getChatDisplayName(doc, t("chat.document_fallback")))' in chat_src
-    assert "title: getChatValidName(doc.title)" in chat_src
-    assert "filename: getChatValidName(doc.filename)" in chat_src
-    assert "title: documentContext.title" in chat_src
+    assert "title: document.title" in chat_src
+    assert "filename: document.filename" in chat_src
+    assert "document_content" not in chat_src
     assert 'getChatDisplayName(citation, "Source")' not in chat_src
     assert 'getChatDisplayName(block, "Document")' not in chat_src
     assert 'getChatDisplayName(doc, "Document")' not in chat_src
@@ -414,7 +415,7 @@ def test_chat_comparison_submission_is_explicit_and_failure_safe():
     )
     fn_block = chat_src[
         chat_src.index("async function compareSelectedDocuments") : chat_src.index(
-            "async function loadDocumentMarkdown"
+            "async function sendMessage"
         )
     ]
     assert "await sendMessage" in fn_block
@@ -474,7 +475,7 @@ def test_chat_comparison_fourth_document_rejected_with_limit_explanation():
     assert "MAX_DOCUMENT_CONTEXT_SOURCES = 3" in types_src
     assert "current.length >= MAX_DOCUMENT_CONTEXT_SOURCES" in chat_src
     assert 'setErrorMsg(t("chat.compare_limit_reached"))' in chat_src
-    assert "aria-disabled={compareSelectionLimitReached}" in chat_src
+    assert "aria-disabled={compareSelectionLimitReached || !canExplain}" in chat_src
     assert '"chat.compare_limit_reached": "Select up to 3 files."' in i18n_src
     assert '"chat.compare_limit_reached": "最多选择 3 个文件。"' in i18n_src
 

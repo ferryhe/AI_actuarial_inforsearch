@@ -759,7 +759,7 @@ it.each([401, 403])("keeps manually edited feedback after a pending query return
   fireEvent.change(draft, { target: { value: "Edited ordinary feedback draft" } });
 
   await act(async () => { rejectQuery(new ApiError("Permission changed", status)); });
-  expect(screen.getByText("assistant.error", { selector: "[role=alert]" })).toBeInTheDocument();
+  expect(screen.getByText(status === 401 ? "access.sign_in" : "access.forbidden", { selector: "[role=alert]" })).toBeInTheDocument();
   expect(screen.getByLabelText("feedback.content")).toBeVisible();
   expect(screen.getByLabelText("feedback.content")).toHaveValue("Edited ordinary feedback draft");
   expect(apiPost.mock.calls.map(([path]) => path)).toEqual(["/api/assistant/v1/query"]);

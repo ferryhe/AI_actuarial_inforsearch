@@ -4,14 +4,16 @@ import { apiPost } from "@/lib/api";
 import { formatAuthSubmitError } from "@/lib/auth-errors";
 import { useAuth } from "@/context/AuthContext";
 import { regProdDefaultLang, useI18n } from "@/hooks/use-i18n";
-import { regProdAuthPath, regProdReturnPath, useRawSearchParams } from "@/lib/navigation";
+import { regProdAuthPath, regProdReturnPath, readerReturnPath, useRawSearchParams } from "@/lib/navigation";
 import { BookOpen, Home } from "lucide-react";
 
 export default function Register() {
   const [, navigate] = useLocation();
   const { refresh } = useAuth();
-  const next = regProdReturnPath(useRawSearchParams().get("next"));
-  const { t, toggleLang } = useI18n(next ? regProdDefaultLang() : undefined);
+  const rawNext = useRawSearchParams().get("next");
+  const readerNext = readerReturnPath(rawNext);
+  const next = regProdReturnPath(rawNext) || readerNext;
+  const { t, toggleLang } = useI18n(next && !readerNext ? regProdDefaultLang() : undefined);
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");

@@ -811,3 +811,35 @@ def test_catalog_projection_never_searches_markdown_or_exposes_internal_fields(t
         assert knowledge.catalog_evidence(storage, "Show me all US documents", zh=False) == []
     finally:
         storage.close()
+
+
+@pytest.mark.parametrize("mode", ["knowledge", "auto"])
+@pytest.mark.parametrize("signed_in", [True, False])
+def test_body_authorization_covers_explicit_and_auto_routing(runtime, monkeypatch, mode, signed_in):
+    from fastapi import HTTPException
+
+    runtime.request.app.state.assistant_public_kb_ids = ["public"]
+    runtime.request.app.state.anonymous_ai_explain_enabled = False
+    runtime.outputs = ['{"intent":"knowledge"}']
+    monkeypatch.setattr(query, "body_evidence", lambda *a, **kw: pytest.fail("No body access"))
+    principal = (
+        AuthContext({"subject": "reader"}, frozenset({"chat.query", "markdown.read"}))
+        if signed_in
+        else None
+    )
+    with pytest.raises(HTTPException) as denied:
+        runtime.run(mode=mode, auth=principal)
+    assert denied.value.status_code == (403 if signed_in else 401)
+    assert len(runtime.calls) == len(runtime.quota) == int(mode == "auto")
+
+
+def test_legacy_assistant_checks_whole_source_before_limiting_display(runtime, monkeypatch):
+    runtime.request.app.state.assistant_public_kb_ids = ["public"]
+    source = "文" * 201 + "TAIL"
+    item = evidence(text=source)
+    monkeypatch.setattr(query, "body_evidence", lambda *args, **kwargs: ([item], None))
+    runtime.outputs = [json.dumps({"steps": [{"source": 0, "quote": source}]})]
+    result = runtime.run("Explain", mode="knowledge")
+    assert result.citations == [item.citation]
+    assert "TAIL" not in result.answer and source[:200] in result.answer
+    assert json.loads(runtime.calls[0]["messages"][1]["content"])["sources"][0]["content"] == source

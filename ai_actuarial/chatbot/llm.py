@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 import openai
 
 from ai_actuarial.ai_runtime import is_chat_provider_supported
+from ai_actuarial.answer_policy import current_usage
 from ai_actuarial.chatbot.config import ChatbotConfig
 from ai_actuarial.chatbot.exceptions import (
     LLMAuthenticationError,
@@ -282,6 +283,11 @@ class LLMClient:
         }
         if self.config.base_url:
             client_kwargs["base_url"] = self.config.base_url
+        metrics = current_usage.get()
+        if metrics is not None:
+            client_kwargs["http_client"] = openai.DefaultHttpxClient(
+                event_hooks={"request": [metrics.count_request]}
+            )
         self.client = openai.OpenAI(**client_kwargs)
 
         # Rate limiting state
@@ -330,7 +336,7 @@ class LLMClient:
 
         for msg in messages:
             if "role" not in msg or "content" not in msg:
-                raise LLMException(f"Invalid message format: {msg}. Must have 'role' and 'content'")
+                raise LLMException("Invalid message format. Must have 'role' and 'content'")
 
         self.last_response_metadata = {}
         # Rate limiting
@@ -344,7 +350,13 @@ class LLMClient:
         def create_request(**kwargs):
             if before_request is not None:
                 kwargs["timeout"] = before_request()
-            return self.client.chat.completions.create(**kwargs)
+            try:
+                return self.client.chat.completions.create(**kwargs)
+            except Exception:
+                metrics = current_usage.get()
+                if metrics is not None:
+                    metrics.record(None, None, None)
+                raise
 
         while attempt < self.config.max_retries:
             try:
@@ -585,6 +597,9 @@ class LLMClient:
         successful: bool,
     ) -> None:
         usage = _field(response, "usage", None)
+        metrics = current_usage.get()
+        if metrics is not None:
+            metrics.record_response(response)
         completion_details = _field(usage, "completion_tokens_details", None)
         response_id = _safe_log_value(_field(response, "id", None)) or _safe_log_value(
             _field(response, "_request_id", None)

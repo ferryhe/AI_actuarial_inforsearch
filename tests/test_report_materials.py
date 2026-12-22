@@ -3266,6 +3266,135 @@ def test_native_target_replacement_keeps_only_proven_legacy_index_version(tmp_pa
     )
 
 
+@pytest.mark.parametrize("proven", [True, False])
+@pytest.mark.parametrize("mode", ["standard", "agentic"])
+def test_chat_preserves_proven_published_edition_after_replacement(
+    tmp_path, monkeypatch, proven, mode
+):
+    from contextlib import closing
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from ai_actuarial.api.services import agentic_rag, chat
+    from ai_actuarial.chatbot.conversation import ConversationManager
+    from ai_actuarial.storage import Storage
+    from tests.test_fastapi_chat_endpoints import _build_test_client, _install_guest_chat_fakes
+
+    site_db, hits, ready, old_text, proof = (
+        test_existing_indexes_cite_read_only_and_refuse_ambiguous_historical_version(
+            tmp_path, native_replacement=proven
+        )
+    )
+    client, app, _ = _build_test_client(tmp_path / "http", monkeypatch)
+    app.state.database = app.state.db_path = site_db
+    with closing(Storage(site_db)) as storage:
+        storage.upsert_auth_token_by_hash(
+            subject="reader",
+            group_name="registered",
+            token_hash=hashlib.sha256(b"reader").hexdigest(),
+            is_active=True,
+        )
+    model_inputs = []
+    kb = "legacy-standard"
+
+    class Retriever:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def retrieve(self, query, kb_ids):
+            assert kb_ids == [kb]
+            return deepcopy(hits)
+
+    class Model:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def generate_response(self, query, chunks, mode, conversation_history):
+            model_inputs.append(chunks[0]["content"])
+            return f"Analysis “{chunks[0]['content']}”"
+
+    _install_guest_chat_fakes(
+        monkeypatch,
+        llm_client_class=Model,
+        retriever_class=Retriever,
+        patch_user_resolution=False,
+        config_override=SimpleNamespace(
+            model="stub",
+            available_modes=["expert"],
+            max_messages=20,
+            max_context_tokens=8000,
+            similarity_threshold=0.35,
+        ),
+    )
+    modules = chat._full_chat_modules()
+    modules["conversation"] = SimpleNamespace(ConversationManager=ConversationManager)
+    monkeypatch.setattr(chat, "_full_chat_modules", lambda: modules)
+    monkeypatch.setattr(chat, "_agentic_source_fallback_reason", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        agentic_rag, "chat_agentic_rag", lambda **kwargs: {"evidence": [deepcopy(ready)]}
+    )
+
+    def ask(token):
+        response = client.post(
+            "/api/chat/query",
+            headers={"X-Auth-Token": token},
+            json={"message": "Where is the kingfisher?", "kb_ids": [kb], "rag_mode": mode},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    signed = ask("reader")
+    assert signed["metadata"]["no_results"] is not proven
+    assert model_inputs == ([old_text] if proven else [])
+    assert ask("")["metadata"]["no_results"]
+    if not proven:
+        assert not signed["citations"]
+        # A normal unversioned result without a known superseded binding remains usable.
+        hits[0]["metadata"]["chunk_id"] = "cs_current_without_archive"
+        ready["section_id"] = PDF + "#cs_current_without_archive"
+        current_text = "A marmot is unique to the replacement text."
+        hits[0]["content"] = ready["text_snippet"] = current_text
+        assert not ask("reader")["metadata"]["no_results"]
+        assert model_inputs == [current_text]
+        return
+    assert signed["citations"][0]["original_version"] == proof
+    assert old_text in signed["response"]
+    url = "/api/chat/conversations/" + signed["conversation_id"]
+
+    def history():
+        response = client.get(url, headers={"X-Auth-Token": "reader"})
+        assert response.status_code == 200, response.text
+        assert "quote_spans" not in response.text
+        return response.json()["data"]["messages"][-1]
+
+    for _ in range(2):
+        saved = history()
+        assert saved["citations"][0]["original_version"] == proof
+        assert old_text in saved["content"]
+    altered = deepcopy(saved)
+    for item in (*altered["citations"], *altered["metadata"]["retrieved_blocks"]):
+        item["original_version"]["content_version_id"] += 1
+    with closing(Storage(site_db)) as storage:
+        chat._project_history(storage, [altered], full=True, blocked=set())
+        removed_member = deepcopy(saved)
+        storage._conn.execute("DELETE FROM rag_kb_files WHERE kb_id=? AND file_url=?", (kb, PDF))
+        chat._project_history(storage, [removed_member], full=True, blocked=set())
+        storage._conn.rollback()
+    assert old_text not in str(removed_member) and not removed_member["citations"]
+    assert old_text not in str(altered) and not altered["citations"]
+    app.state.assistant_staff_kb_ids = [kb]
+    assert history()["content"] == "" and history()["citations"] == []
+    app.state.assistant_staff_kb_ids = []
+    with closing(Storage(site_db)) as storage:
+        storage._conn.execute("DELETE FROM report_chunk_versions")
+        storage._conn.commit()
+    withdrawn = history()
+    assert "Analysis" in withdrawn["content"] and old_text not in str(withdrawn)
+    assert not withdrawn["citations"]
+    assert ask("reader")["metadata"]["no_results"]
+    assert model_inputs == [old_text]
+
+
 def test_existing_indexes_cite_read_only_and_refuse_ambiguous_historical_version(
     tmp_path, native_replacement=None
 ):
@@ -3563,6 +3692,7 @@ def test_existing_indexes_cite_read_only_and_refuse_ambiguous_historical_version
                 (chunk["chunk_set_id"],),
             ).fetchone()
             assert (frozen[0] if frozen else None) == expected
+            pinned = retriever._retrieve_from_kb(kb_id, np.array([1.0, 0.0, 0.0]), 1, 0.9)
             store.metadata[0]["content"] = "A different section after the original was replaced."
             [altered] = retriever._retrieve_from_kb(kb_id, np.array([1.0, 0.0, 0.0]), 1, 0.9)
             assert "original_version" not in altered["metadata"]
@@ -3571,7 +3701,7 @@ def test_existing_indexes_cite_read_only_and_refuse_ambiguous_historical_version
                 == standard_fingerprint
             )
             assert published_bytes() == before
-            return
+            return site_db, pinned, historical, text, expected
         v2 = _ingest(db, root, PDF, _pdf(b"different V2 with the same Markdown"), markdown=text)
         materials.observe_report_page(
             root,
@@ -4017,6 +4147,7 @@ def test_material_original_uses_preview_path_and_checks_sha(tmp_path, monkeypatc
     from ai_actuarial.api.routers.files_write import router as files_router
     from ai_actuarial.api.routers.read import router as read_router
     from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.shared_auth import hash_token
     from ai_actuarial.storage import Storage
     from tests.postgres_helpers import postgres_url_for_path
 
@@ -4044,6 +4175,12 @@ def test_material_original_uses_preview_path_and_checks_sha(tmp_path, monkeypatc
     if placement != "missing":
         physical.write_bytes(_pdf(b"other PDF") if placement == "wrong_bytes" else raw)
     with closing(Storage(site_db, data_root=site)) as storage:
+        storage.upsert_auth_token_by_hash(
+            subject="reader",
+            group_name="registered",
+            token_hash=hash_token("material-fixture"),
+            is_active=True,
+        )
         Path(storage.get_file_with_catalog(PDF)["local_path"]).unlink()
         storage._conn.execute(
             "UPDATE files SET local_path = ?, original_filename = 'primer.pdf' WHERE url = ?",
@@ -4069,7 +4206,7 @@ def test_material_original_uses_preview_path_and_checks_sha(tmp_path, monkeypatc
     app.include_router(read_router, prefix="/api")
     app.include_router(files_router, prefix="/api")
     app.state.db_path = site_db
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Auth-Token": "material-fixture"}) as client:
         preview = client.get("/api/rag/files/preview/raw", params={"file_url": PDF})
         assert preview.status_code == {"missing": 404, "outside": 403}.get(placement, 200)
         result = client.get("/api/files", params={"view": "materials"}).json()

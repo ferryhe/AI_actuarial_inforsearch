@@ -4,7 +4,7 @@ import { apiPost, setStoredAuthToken } from "@/lib/api";
 import { formatAuthSubmitError } from "@/lib/auth-errors";
 import { useAuth } from "@/context/AuthContext";
 import { regProdDefaultLang, useI18n } from "@/hooks/use-i18n";
-import { regProdAuthPath, regProdReturnPath, useRawSearchParams } from "@/lib/navigation";
+import { regProdAuthPath, regProdReturnPath, readerReturnPath, useRawSearchParams } from "@/lib/navigation";
 import { BookOpen, Clipboard, Eye, EyeOff, Home } from "lucide-react";
 
 type LoginMode = "email" | "token";
@@ -12,8 +12,10 @@ type LoginMode = "email" | "token";
 export default function Login() {
   const [, navigate] = useLocation();
   const { refresh } = useAuth();
-  const next = regProdReturnPath(useRawSearchParams().get("next"));
-  const { t, toggleLang } = useI18n(next ? regProdDefaultLang() : undefined);
+  const rawNext = useRawSearchParams().get("next");
+  const readerNext = readerReturnPath(rawNext);
+  const next = regProdReturnPath(rawNext) || readerNext;
+  const { t, toggleLang } = useI18n(next && !readerNext ? regProdDefaultLang() : undefined);
   const [mode, setMode] = useState<LoginMode>("email");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -58,7 +60,7 @@ export default function Login() {
       await apiPost("/api/auth/login", { token: token.trim() });
       setStoredAuthToken(token.trim(), false);
       await refresh();
-      navigate("/");
+      navigate(readerNext || "/");
     } catch (err) {
       setError(formatAuthSubmitError(err, t, "auth.error.token_login_failed"));
     } finally {

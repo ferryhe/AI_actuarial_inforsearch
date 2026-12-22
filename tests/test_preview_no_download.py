@@ -94,7 +94,7 @@ def _build_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, dict[str, st
         )
         for subject, credential, group_name in (
             ("guest-preview", guest_credential, "guest"),
-            ("read-only-preview", read_only_credential, "guest"),
+            ("read-only-preview", read_only_credential, "registered"),
             ("admin-preview", admin_credential, "admin"),
         ):
             storage.upsert_auth_token_by_hash(
@@ -124,55 +124,38 @@ def _headers(credential: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {credential}"}
 
 
-def test_guest_can_get_inline_raw_preview_without_download_permission(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_raw_and_text_preview_require_their_own_permissions(tmp_path: Path, monkeypatch) -> None:
     client, seed = _build_client(tmp_path, monkeypatch)
-
-    response = client.get(
-        "/api/rag/files/preview/raw",
-        params={"file_url": seed["file_url"]},
-        headers=_headers(seed["guest_credential"]),
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.content == PDF_BYTES
-    assert response.headers["content-type"].startswith("application/pdf")
-    assert response.headers["content-disposition"].startswith("inline;")
-    assert response.headers["cache-control"] == "private, no-store"
-    assert response.headers["x-content-type-options"] == "nosniff"
-    download = client.get(
-        "/api/download",
-        params={"url": seed["file_url"]},
-        headers=_headers(seed["guest_credential"]),
-    )
-    assert download.status_code == 403
+    for headers, status in (({}, 401), (_headers(seed["guest_credential"]), 403)):
+        for method, path, extra in (
+            ("GET", "/api/rag/files/preview/raw", {}),
+            ("HEAD", "/api/rag/files/preview/raw", {}),
+            ("GET", "/api/rag/files/preview/raw", {"Range": "bytes=0-4"}),
+            ("GET", "/api/rag/files/preview", {}),
+            ("GET", "/api/download", {}),
+            ("GET", "/api/files/document/markdown", {}),
+            ("GET", "/api/files/document/chunk-sets", {}),
+        ):
+            response = client.request(
+                method, path, params={"file_url": seed["file_url"]}, headers={**headers, **extra}
+            )
+            assert response.status_code == status
+            assert response.headers["cache-control"] == "private, no-store"
 
 
-def test_authenticated_read_only_user_can_get_raw_preview_but_not_download(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_registered_user_can_preview_and_download(tmp_path: Path, monkeypatch) -> None:
     client, seed = _build_client(tmp_path, monkeypatch)
     headers = _headers(seed["read_only_credential"])
-
     preview = client.get(
         "/api/rag/files/preview/raw", params={"file_url": seed["file_url"]}, headers=headers
     )
     download = client.get("/api/download", params={"url": seed["file_url"]}, headers=headers)
-
-    assert preview.status_code == 200, preview.text
-    assert download.status_code == 403
-
-
-def test_anonymous_can_preview_but_cannot_download(tmp_path: Path, monkeypatch) -> None:
-    client, seed = _build_client(tmp_path, monkeypatch)
-
-    preview = client.get("/api/rag/files/preview/raw", params={"file_url": seed["file_url"]})
-    download = client.get("/api/download", params={"url": seed["file_url"]})
-
-    assert preview.status_code == 200, preview.text
+    assert preview.content == download.content == PDF_BYTES
     assert preview.headers["content-disposition"].startswith("inline;")
-    assert download.status_code == 401
+    assert preview.headers["x-content-type-options"] == "nosniff"
+    assert (
+        preview.headers["cache-control"] == download.headers["cache-control"] == "private, no-store"
+    )
 
 
 def test_file_detail_reports_original_availability_without_disclosing_path(
@@ -180,7 +163,7 @@ def test_file_detail_reports_original_availability_without_disclosing_path(
 ) -> None:
     client, seed = _build_client(tmp_path, monkeypatch)
     file_url = seed["file_url"]
-    for headers in ({}, _headers(seed["read_only_credential"])):
+    for headers in ({}, _headers(seed["guest_credential"])):
         response = client.get("/api/files/detail", params={"url": file_url}, headers=headers)
         assert response.status_code == 200
         assert response.json()["file"]["has_local_original"] is True
@@ -193,17 +176,22 @@ def test_file_detail_reports_original_availability_without_disclosing_path(
     assert response.json()["file"]["has_local_original"] is False
     assert "local_path" not in response.json()["file"]
     assert (
-        client.get("/api/rag/files/preview/raw", params={"file_url": file_url}).status_code == 404
+        client.get(
+            "/api/rag/files/preview/raw",
+            params={"file_url": file_url},
+            headers=_headers(seed["read_only_credential"]),
+        ).status_code
+        == 404
     )
 
 
-def test_guest_can_preview_inline_png(tmp_path: Path, monkeypatch) -> None:
+def test_registered_can_preview_inline_png(tmp_path: Path, monkeypatch) -> None:
     client, seed = _build_client(tmp_path, monkeypatch)
 
     response = client.get(
         "/api/rag/files/preview/raw",
         params={"file_url": seed["image_url"]},
-        headers=_headers(seed["guest_credential"]),
+        headers=_headers(seed["read_only_credential"]),
     )
 
     assert response.status_code == 200
@@ -264,7 +252,7 @@ def test_inline_pdf_preview_checks_bytes_and_preserves_original(
     )
     original = client.get("/api/rag/files/preview/raw", params={"file_url": url}, headers=user)
     assert original.status_code == (200 if is_pdf else 415)
-    assert client.get("/api/download", params={"url": url}, headers=user).status_code == 403
+    assert client.get("/api/download", params={"url": url}, headers=user).status_code == 200
     if is_pdf:
         assert original.content == raw
         assert original.headers["content-type"].startswith("application/pdf")
@@ -320,7 +308,7 @@ def test_raw_preview_rejects_unknown_and_mismatched_file_types(
     response = client.get(
         "/api/rag/files/preview/raw",
         params={"file_url": seed["file_url"]},
-        headers=_headers(seed["guest_credential"]),
+        headers=_headers(seed["read_only_credential"]),
     )
     assert response.status_code == 415
 
@@ -340,14 +328,22 @@ def test_raw_preview_rejects_deleted_file(tmp_path: Path, monkeypatch) -> None:
     response = client.get(
         "/api/rag/files/preview/raw",
         params={"file_url": seed["file_url"]},
-        headers=_headers(seed["guest_credential"]),
+        headers=_headers(seed["read_only_credential"]),
     )
 
     assert response.status_code == 404
     assert str(tmp_path) not in response.text
-    detail = client.get("/api/files/detail", params={"url": seed["file_url"]}).json()["file"]
-    assert detail["has_local_original"] is False
-    assert "local_path" not in detail
+    detail = client.get("/api/files/detail", params={"url": seed["file_url"]})
+    assert detail.status_code == 404
+    assert str(tmp_path) not in detail.text
+    for endpoint in ("/api/rag/files/preview", "/api/files/" + seed["file_url"] + "/chunk-sets"):
+        result = client.get(
+            endpoint,
+            params={"file_url": seed["file_url"]},
+            headers=_headers(seed["read_only_credential"]),
+        )
+        assert result.status_code == 404
+        assert str(tmp_path) not in result.text
 
 
 def test_raw_preview_rejects_path_outside_managed_data_root(tmp_path: Path, monkeypatch) -> None:
@@ -367,7 +363,7 @@ def test_raw_preview_rejects_path_outside_managed_data_root(tmp_path: Path, monk
     response = client.get(
         "/api/rag/files/preview/raw",
         params={"file_url": seed["file_url"]},
-        headers=_headers(seed["guest_credential"]),
+        headers=_headers(seed["read_only_credential"]),
     )
 
     assert response.status_code == 403
@@ -375,7 +371,7 @@ def test_raw_preview_rejects_path_outside_managed_data_root(tmp_path: Path, monk
     metadata = client.get(
         "/api/rag/files/preview",
         params={"file_url": seed["file_url"]},
-        headers=_headers(seed["guest_credential"]),
+        headers=_headers(seed["read_only_credential"]),
     )
     assert metadata.status_code == 200
     assert metadata.json()["file_info"]["content_type"] == "application/octet-stream"
@@ -390,7 +386,7 @@ def test_raw_preview_supports_head_and_ranges_and_rejects_invalid_range(
     tmp_path: Path, monkeypatch
 ) -> None:
     client, seed = _build_client(tmp_path, monkeypatch)
-    headers = _headers(seed["guest_credential"])
+    headers = _headers(seed["read_only_credential"])
 
     head = client.head(
         "/api/rag/files/preview/raw", params={"file_url": seed["file_url"]}, headers=headers

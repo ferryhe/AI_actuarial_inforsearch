@@ -89,7 +89,7 @@ export interface Message {
       mode?: ChatMode;
       rag_mode?: RagMode;
       kb_ids?: string[];
-      require_document_content?: boolean;
+      document_scope_from?: string[];
       document_sources?: Array<{
         file_url?: string;
         filename?: string;
@@ -122,7 +122,6 @@ export interface KnowledgeBase {
 
 export interface AvailableDocument {
   file_url: string;
-  document_content?: string;
   filename: string;
   title: string;
   category: string;
@@ -132,18 +131,6 @@ export interface AvailableDocument {
 export interface CategoryOption {
   name: string;
   count?: number | null;
-}
-
-export interface MarkdownResponse {
-  success?: boolean;
-  markdown?: { markdown_content?: string | null } | null;
-}
-
-export interface DocumentContext {
-  content: string;
-  title: string;
-  filename: string;
-  fileUrl: string;
 }
 
 export const MODES = ["expert", "summary", "tutorial", "comparison"] as const;
@@ -159,11 +146,11 @@ export interface SendMessageOptions {
   modeOverride?: ChatMode;
   kbIds?: string[];
   ragModeOverride?: RagMode;
-  requireDocumentContent?: boolean;
+  retry?: boolean;
+  retryScopeFrom?: string[];
   consumeRoute?: () => boolean;
 }
 
 export interface ChatRouteState {
   explainDocument?: AvailableDocument;
-  requireDocumentContent?: boolean;
 }

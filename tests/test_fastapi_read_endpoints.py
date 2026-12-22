@@ -515,6 +515,7 @@ def test_fastapi_sources_file_detail_and_markdown_match_legacy_contract(
     assert missing_file.status_code == 404
     assert missing_file.json() == {"error": "File not found"}
 
+    client.headers["X-Auth-Token"] = _seed["operator_token_plain"]
     markdown = client.get(
         f"/api/files/{quote('https://alpha.example/doc-a.pdf', safe='')}/markdown"
     )
@@ -529,8 +530,7 @@ def test_fastapi_sources_file_detail_and_markdown_match_legacy_contract(
     unknown_markdown = client.get(
         f"/api/files/{quote('https://missing.example/doc.pdf', safe='')}/markdown"
     )
-    assert unknown_markdown.status_code == 200
-    assert unknown_markdown.json() == {"success": True, "markdown": None}
+    assert unknown_markdown.status_code == 404
 
     storage = Storage(app.state.database)
     try:
@@ -572,6 +572,7 @@ def test_fastapi_markdown_route_preserves_percent_encoded_file_urls(
     finally:
         storage.close()
 
+    client.headers["X-Auth-Token"] = _seed["operator_token_plain"]
     response = client.get(f"/api/files/{quote(encoded_url, safe='')}/markdown")
     assert response.status_code == 200
     assert response.json()["success"] is True

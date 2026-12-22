@@ -6,7 +6,7 @@ import FilePreview from "@/pages/FilePreview";
 
 const { apiGet } = vi.hoisted(() => ({ apiGet: vi.fn() }));
 vi.mock("@/lib/api", () => ({ apiGet }));
-vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ permissions: ["files.download"] }) }));
+vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ permissions: ["files.download","markdown.read"] }) }));
 const chunkContent = "# Heading\n\n- item\n\n| Name | Value |\n| --- | ---: |\n| row | 1 |\n\n```ts\nconst safe = true;\n```\n\n<script>window.xss = true</script>\n\n[javascript](javascript:alert(1))\n\n![relative](../secret.png)\n\n![missing](https://evil.example/missing.png)";
 
 beforeEach(() => {

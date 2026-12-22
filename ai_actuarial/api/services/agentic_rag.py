@@ -87,7 +87,9 @@ def _resolve_agentic_ready_output_path(*, db_path: str, output_dir: str) -> str:
     return str(candidate)
 
 
-def _enforce_registered_ready_source_gate(*, db_path: str, output_dir: str) -> None:
+def _enforce_registered_ready_source_gate(
+    *, db_path: str, output_dir: str, blocked: set[str] | None = None
+) -> None:
     """Apply the registry source gate when an explicit path names a known artifact."""
     candidate = Path(output_dir).resolve()
     root = _ready_data_root().resolve()
@@ -125,6 +127,8 @@ def _enforce_registered_ready_source_gate(*, db_path: str, output_dir: str) -> N
                 if str(row[3]) == "gc_quarantine":
                     registered_gc_quarantine = True
                 identities.add((str(row[0]), str(row[1] or "general")))
+        if blocked and any(kb in blocked for kb, _ in identities):
+            raise AgenticRagError("Knowledge base not found", status_code=404)
         if registered_gc_quarantine:
             raise AgenticRagError(
                 "registered output_dir is not the current serving ready_data for " "kb_id/profile",
@@ -180,11 +184,14 @@ def _resolve_ready_output_dir(
     *,
     db_path: str,
     payload: Mapping[str, Any],
+    blocked: set[str] | None = None,
 ) -> tuple[str, str, str]:
     explicit_output_dir = _norm(payload.get("output_dir"))
     kb_id = _norm(payload.get("kb_id"))
     requested_profile = _norm(payload.get("profile") or payload.get("manifest_profile")).lower()
     profile = requested_profile or "general"
+    if blocked and kb_id in blocked:
+        raise AgenticRagError("Knowledge base not found", status_code=404)
     if explicit_output_dir:
         if kb_id:
             raise AgenticRagError(
@@ -197,6 +204,7 @@ def _resolve_ready_output_dir(
         _enforce_registered_ready_source_gate(
             db_path=db_path,
             output_dir=resolved_output_dir,
+            blocked=blocked,
         )
         _validate_ready_output_dir(resolved_output_dir)
         if not requested_profile:
@@ -245,12 +253,15 @@ def _search_response(
     payload: Mapping[str, Any],
     search_fn: Callable[..., list[dict[str, Any]]],
     search_type: str,
+    blocked: set[str] | None = None,
 ) -> dict[str, Any]:
     query = _norm(_payload_value(payload, "query", ""))
     limit = parse_int_clamped(
         _payload_value(payload, "limit", 10), default=10, min_value=1, max_value=100
     )
-    output_dir, kb_id, profile = _resolve_ready_output_dir(db_path=db_path, payload=payload)
+    output_dir, kb_id, profile = _resolve_ready_output_dir(
+        db_path=db_path, payload=payload, blocked=blocked
+    )
     results = search_fn(query, output_dir=output_dir, limit=limit) if query else []
     return {
         "query": query,
@@ -263,64 +274,85 @@ def _search_response(
     }
 
 
-def search_ready_summaries(*, db_path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def search_ready_summaries(
+    *, db_path: str, payload: Mapping[str, Any], blocked: set[str] | None = None
+) -> dict[str, Any]:
     return _search_response(
         db_path=db_path,
         payload=payload,
+        blocked=blocked,
         search_fn=search_summaries,
         search_type="summaries",
     )
 
 
-def search_ready_titles(*, db_path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def search_ready_titles(
+    *, db_path: str, payload: Mapping[str, Any], blocked: set[str] | None = None
+) -> dict[str, Any]:
     return _search_response(
         db_path=db_path,
         payload=payload,
+        blocked=blocked,
         search_fn=search_titles,
         search_type="titles",
     )
 
 
-def search_ready_sections(*, db_path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def search_ready_sections(
+    *, db_path: str, payload: Mapping[str, Any], blocked: set[str] | None = None
+) -> dict[str, Any]:
     return _search_response(
         db_path=db_path,
         payload=payload,
+        blocked=blocked,
         search_fn=search_sections,
         search_type="sections",
     )
 
 
-def search_ready_formula_cards(*, db_path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def search_ready_formula_cards(
+    *, db_path: str, payload: Mapping[str, Any], blocked: set[str] | None = None
+) -> dict[str, Any]:
     return _search_response(
         db_path=db_path,
         payload=payload,
+        blocked=blocked,
         search_fn=search_formula_cards,
         search_type="formula_cards",
     )
 
 
-def search_ready_structured_tables(*, db_path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def search_ready_structured_tables(
+    *, db_path: str, payload: Mapping[str, Any], blocked: set[str] | None = None
+) -> dict[str, Any]:
     return _search_response(
         db_path=db_path,
         payload=payload,
+        blocked=blocked,
         search_fn=search_structured_tables,
         search_type="tables",
     )
 
 
-def search_ready_calculation_terms(*, db_path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def search_ready_calculation_terms(
+    *, db_path: str, payload: Mapping[str, Any], blocked: set[str] | None = None
+) -> dict[str, Any]:
     return _search_response(
         db_path=db_path,
         payload=payload,
+        blocked=blocked,
         search_fn=search_calculation_terms,
         search_type="calculation_terms",
     )
 
 
-def trace_ready_relations(*, db_path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+def trace_ready_relations(
+    *, db_path: str, payload: Mapping[str, Any], blocked: set[str] | None = None
+) -> dict[str, Any]:
     return _search_response(
         db_path=db_path,
         payload=payload,
+        blocked=blocked,
         search_fn=trace_relations,
         search_type="relations",
     )

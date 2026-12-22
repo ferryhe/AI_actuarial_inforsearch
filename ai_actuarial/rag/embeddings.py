@@ -18,9 +18,11 @@ import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
+import openai
 from openai import APIError, APITimeoutError, OpenAI, RateLimitError
 
 from ai_actuarial.ai_runtime import infer_embedding_dimension, is_embedding_provider_supported
+from ai_actuarial.answer_policy import current_usage
 from ai_actuarial.rag.config import RAGConfig
 from ai_actuarial.rag.exceptions import EmbeddingException
 
@@ -135,6 +137,11 @@ class EmbeddingGenerator:
                 client_kwargs["base_url"] = self.config.api_base_url
             if deadline is not None:
                 client_kwargs["max_retries"] = 0
+            metrics = current_usage.get()
+            if metrics is not None:
+                client_kwargs["http_client"] = openai.DefaultHttpxClient(
+                    event_hooks={"request": [metrics.count_request]}
+                )
             self.openai_client = OpenAI(**client_kwargs)
         else:
             self.openai_client = None
@@ -267,7 +274,17 @@ class EmbeddingGenerator:
                     client = client.with_options(max_retries=0, timeout=remaining)
                 if self.on_attempt is not None:
                     self.on_attempt()
-                response = client.embeddings.create(model=self.config.embedding_model, input=texts)
+                metrics = current_usage.get()
+                try:
+                    response = client.embeddings.create(
+                        model=self.config.embedding_model, input=texts
+                    )
+                except Exception:
+                    if metrics is not None:
+                        metrics.record(None, 0, None)
+                    raise
+                if metrics is not None:
+                    metrics.record_response(response, embedding=True)
 
                 items = list(response.data)
                 if len(items) != len(texts):

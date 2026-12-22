@@ -9,6 +9,7 @@ import { TypingIndicator } from "@/components/TypingIndicator";
 import FeedbackForm from "@/features/feedback/FeedbackForm";
 import { ApiError, apiGet } from "@/lib/api";
 import { helpSchema, type HelpCitation, type QueryTransport, type Reply } from "./contract";
+import { accessError } from "@/lib/access-error";
 import { queryAssistant } from "./transport";
 
 type Translate = (key: string, values?: Record<string, string | number>) => string;
@@ -159,7 +160,7 @@ export default function AssistantPanel({ t, lang, open, feedbackEnabled, onClose
         setOpenedFileUrl(null);
         revealedReply.current = undefined;
       }
-      setError(t("assistant.error"));
+      setError(accessError(reason, t) || t("assistant.error"));
     } finally {
       if (mounted.current && requestId === requestGeneration.current) { request.current = null; inFlight.current = false; setPending(false); }
     }

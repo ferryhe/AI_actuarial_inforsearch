@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 
-from ..deps import AuthContext, require_permissions
+from ..deps import AuthContext, require_permissions, restricted_kbs
 from ..services.chat import (
     ChatApiError,
     apply_session_update,
@@ -153,7 +153,13 @@ def api_list_chat_knowledge_bases(
     auth: AuthContext = Depends(require_permissions("chat.view")),
 ):
     try:
-        return list_knowledge_bases(db_path=_db_path(request), auth=auth)
+        response = list_knowledge_bases(db_path=_db_path(request), auth=auth)
+        blocked = restricted_kbs(request, auth)
+        data = response["data"]
+        data["knowledge_bases"] = [
+            kb for kb in data["knowledge_bases"] if kb["kb_id"] not in blocked
+        ]
+        return response
     except ChatApiError as exc:
         return _error_response(exc)
 
@@ -164,7 +170,11 @@ def api_list_available_documents(
     _auth: AuthContext = Depends(require_permissions("chat.view")),
 ):
     try:
-        return list_available_documents(db_path=_db_path(request), query=request.query_params)
+        return list_available_documents(
+            db_path=_db_path(request),
+            query=request.query_params,
+            blocked=restricted_kbs(request, _auth),
+        )
     except ChatApiError as exc:
         return _error_response(exc)
 

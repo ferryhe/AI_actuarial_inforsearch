@@ -29,6 +29,7 @@ import { MarkdownContent } from "@/components/MarkdownContent";
 import { MessageBubble } from "@/components/MessageBubble";
 import { TypingIndicator } from "@/components/TypingIndicator";
 import { useTranslation } from "@/components/Layout";
+import { accessError } from "@/lib/access-error";
 import { useAuth } from "@/context/AuthContext";
 import {
   buildFileDetailPath,
@@ -40,13 +41,12 @@ import { isChatKnowledgeBaseAvailable } from "@/lib/chat-knowledge-bases";
 import {
   fetchAvailableDocuments,
   fetchDocumentCategories,
-  fetchDocumentMarkdown,
   fetchKnowledgeBases,
   clearChatDocumentScope,
   queryChat,
 } from "./chat/api";
 import { useChatSession } from "./chat/useChatSession";
-import { getChatDisplayName, getChatValidName } from "./chat/displayName";
+import { getChatDisplayName } from "./chat/displayName";
 import { RetrievalIndicators } from "./chat/RetrievalIndicators";
 import { IconButton } from "@/components/a11y/IconButton";
 import { resolveAskAiRouteInitialization } from "./chat/routeTarget";
@@ -58,7 +58,6 @@ import type {
   ChatMode,
   ChatRouteState,
   Citation,
-  DocumentContext,
   DocumentScopeSource,
   KnowledgeBase,
   Message,
@@ -409,16 +408,24 @@ const FAILED_TURN_CODES = new Set([
   "CHAT_AGENTIC_UNAVAILABLE",
   "CHAT_PROCESSING_FAILED",
   "CHAT_DOCUMENT_EMPTY",
+  "CHAT_DOCUMENT_STALE",
+  "CHAT_DOCUMENT_NOT_FOUND",
   "CHAT_DOCUMENT_SCOPE_MISMATCH",
   "KB_EMBEDDING_MISMATCH",
 ]);
 
 export default function Chat() {
+  const { readerScope, isLoading } = useAuth();
+  return isLoading || readerScope === null ? null : <ChatReader key={readerScope} />;
+}
+
+function ChatReader() {
   const { t } = useTranslation();
   const [location, navigate] = useLocation();
   const rawSearch = useRawSearch();
   const routeState = useHistoryState<ChatRouteState | null>();
   const { permissions, isLoading: authLoading } = useAuth();
+  const canExplain = permissions.includes("ai.explain");
   const canUseConversations = permissions.includes("chat.conversations");
   const [mode, setMode] = useState<ChatMode>("expert");
   const [chosenRagMode, setRagMode] = useState<RagMode>();
@@ -447,8 +454,8 @@ export default function Chat() {
   const [knowledgeBases, setKnowledgeBases] = useState<KnowledgeBase[]>([]);
   const [knowledgeBasesLoaded, setKnowledgeBasesLoaded] = useState(false);
   const [chosenKbs, setSelectedKbs] = useState<string[] | null>(null);
-  const defaultAiKb = knowledgeBases.find((kb) => kb.kb_id === "ai" && isChatKnowledgeBaseAvailable(kb));
-  const ragMode = chosenRagMode ?? (defaultAiKb ? "agentic" : "standard");
+  const defaultAiKb = canExplain && knowledgeBases.find((kb) => kb.kb_id === "ai" && isChatKnowledgeBaseAvailable(kb));
+  const ragMode = !canExplain ? "standard" : chosenRagMode ?? (defaultAiKb ? "agentic" : "standard");
   const selectedKbs = chosenKbs ?? (ragMode === "agentic" && defaultAiKb ? [defaultAiKb.kb_id] : []);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -508,7 +515,8 @@ export default function Chat() {
   const processedAskAiTargetKeyRef = useRef<string | null>(null);
   const sessionEpochRef = useRef(0);
   const scopeClearRequestRef = useRef(0);
-  const documentScopeSwitchPendingRef = useRef(false);
+  // A pending retry carries the selection the server saw before it rejected the switch.
+  const documentScopeSwitchPendingRef = useRef<boolean | string[]>(false);
 
   useLayoutEffect(() => {
     const frame = chatFrame.current;
@@ -749,7 +757,7 @@ export default function Chat() {
       }
     } catch (err: unknown) {
       if (epoch === sessionEpochRef.current && requestId === scopeClearRequestRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : t("chat.error_sending"));
+        setErrorMsg(accessError(err, t) || (err instanceof Error ? err.message : t("chat.error_sending")));
       }
     } finally {
       if (requestId === scopeClearRequestRef.current) setClearingDocumentScope(false);
@@ -773,14 +781,14 @@ export default function Chat() {
     }));
     if (Array.isArray(retry?.kb_ids)) setSelectedKbs(retry.kb_ids);
     if (retry?.rag_mode === "agentic" || retry?.rag_mode === "standard") setRagMode(retry.rag_mode);
-    if (retry?.require_document_content) setMessages((current) => current.filter((item) => item !== message));
     await sendMessage({
       text: message.content,
       documents: documents.length ? documents : undefined,
       modeOverride: retry?.mode,
       kbIds: retry?.kb_ids,
       ragModeOverride: retry?.rag_mode,
-      requireDocumentContent: retry?.require_document_content,
+      retry: true,
+      retryScopeFrom: retry?.document_scope_from,
     });
   }
 
@@ -816,35 +824,6 @@ export default function Chat() {
     }
   }
 
-  async function loadDocumentMarkdown(doc: AvailableDocument): Promise<DocumentContext> {
-    const suppliedContent = (doc.document_content || "").trim();
-    if (suppliedContent) {
-      return {
-        content: suppliedContent,
-        title: getChatValidName(doc.title),
-        filename: getChatValidName(doc.filename),
-        fileUrl: doc.file_url,
-      };
-    }
-
-    let content = "";
-    if (doc.file_url) {
-      try {
-        const res = await fetchDocumentMarkdown(doc.file_url);
-        content = (res.markdown?.markdown_content || "").trim();
-      } catch {
-        // Let /chat/query persist a structured source-unavailable turn.
-      }
-    }
-
-    return {
-      content,
-      title: getChatValidName(doc.title),
-      filename: getChatValidName(doc.filename),
-      fileUrl: doc.file_url,
-    };
-  }
-
   useEffect(() => {
     if (!routeDocument || !routeExplainKey) {
       routeExplainKeyRef.current = null;
@@ -854,7 +833,6 @@ export default function Chat() {
     if (routeExplainKeyRef.current === routeExplainKey) return;
     routeExplainKeyRef.current = routeExplainKey;
     void askAboutDocument(routeDocument, {
-      requireDocumentContent: routeState?.requireDocumentContent,
       consumeRoute: () => {
         if (!routeMountedRef.current || currentRouteExplainKeyRef.current !== routeExplainKey) return false;
         navigate(location, { replace: true, state: null });
@@ -895,7 +873,7 @@ export default function Chat() {
     );
     const requestRagMode = options?.ragModeOverride || ragMode;
     const shouldUseAgentic = requestRagMode === "agentic" && documentInputs.length === 0;
-    const requestKbIds = options?.kbIds ?? (shouldUseAgentic ? selectedKbs : chosenKbs ?? []);
+    const requestKbIds = !canExplain ? [] : options?.kbIds ?? (shouldUseAgentic ? selectedKbs : chosenKbs ?? []);
     if (requestRagMode === "agentic" && requestKbIds.length === 0 && shouldUseAgentic) {
       setErrorMsg(t("chat.agentic_requires_kb"));
       return false;
@@ -913,31 +891,17 @@ export default function Chat() {
     const userMsg: Message = { role: "user", content: text };
 
     try {
-      const documentContexts = documentInputs.length > 0
-        ? await Promise.all(documentInputs.map((doc) => loadDocumentMarkdown(doc)))
-        : [];
       if (!routeMountedRef.current || sessionEpoch !== sessionEpochRef.current) return false;
       // Clear the entry before sending so Back cannot submit the same question again.
       if (options?.consumeRoute?.() === false) return false;
+      if (documentInputs.length && !canExplain) {
+        setErrorMsg(t("access.forbidden"));
+        return false;
+      }
       if (explicitlySelectedDocuments.length) {
         setDocumentScope(requestDocumentScope);
-        documentScopeSwitchPendingRef.current = true;
+        documentScopeSwitchPendingRef.current = options?.retryScopeFrom ?? !options?.retry;
         setDocumentScopeClearPending(false);
-      }
-      if (options?.requireDocumentContent && documentContexts.some(({ content }) => !content)) {
-        setMessages((prev) => [...prev, {
-          ...userMsg,
-          metadata: {
-            status: "failed",
-            error_code: "CHAT_DOCUMENT_EMPTY",
-            retryable: true,
-            retry_request: {
-              document_sources: requestDocumentScope,
-              require_document_content: true,
-            },
-          },
-        }]);
-        return false;
       }
       setMessages((prev) => [...prev, userMsg]);
       if (!options?.text) {
@@ -991,28 +955,13 @@ export default function Chat() {
         conversation_id: activeConvId,
         message: text,
         kb_ids: requestKbIds.length > 0 ? requestKbIds : undefined,
-          mode: activeMode,
-          document_scope: requestDocumentScope,
-          document_scope_switch: documentScopeSwitchPendingRef.current,
-          document_scope_clear: clearScopeForRequest,
-          ...(documentContexts.length > 0
-          ? {
-              document_content: documentContexts[0].content,
-              document_title: documentContexts[0].title,
-              document_filename: documentContexts[0].filename,
-              document_file_url: documentContexts[0].fileUrl,
-              ...(documentContexts.length > 1
-                ? {
-                    document_sources: documentContexts.map((documentContext) => ({
-                      content: documentContext.content,
-                      title: documentContext.title,
-                      filename: documentContext.filename,
-                      file_url: documentContext.fileUrl,
-                    })),
-                  }
-                : {}),
-            }
-            : {}),
+        mode: activeMode,
+        document_scope: requestDocumentScope,
+        document_scope_switch: Boolean(documentScopeSwitchPendingRef.current),
+        ...(Array.isArray(documentScopeSwitchPendingRef.current)
+          ? { document_scope_from: documentScopeSwitchPendingRef.current }
+          : {}),
+        document_scope_clear: clearScopeForRequest,
       });
       if (sessionEpoch !== sessionEpochRef.current) return false;
       documentScopeSwitchPendingRef.current = false;
@@ -1051,12 +1000,15 @@ export default function Chat() {
       const errorData = detail?.data && typeof detail.data === "object"
         ? detail.data as Record<string, unknown>
         : null;
+      const retryScopeFrom = code === "CHAT_DOCUMENT_EMPTY" && Array.isArray(errorData?.document_scope_from)
+        ? errorData.document_scope_from as string[]
+        : undefined;
       const scopeAcceptedFailure = FAILED_TURN_CODES.has(code)
         && code !== "CHAT_DOCUMENT_SCOPE_MISMATCH"
         && typeof errorData?.conversation_id === "string"
         && typeof errorData?.message_id === "string";
       if (scopeAcceptedFailure) {
-        documentScopeSwitchPendingRef.current = false;
+        documentScopeSwitchPendingRef.current = retryScopeFrom ?? false;
         setDocumentScopeClearPending(false);
       }
       if (FAILED_TURN_CODES.has(code)) {
@@ -1081,6 +1033,7 @@ export default function Chat() {
                   rag_mode: requestRagMode,
                   kb_ids: requestKbIds,
                   document_sources: retryDocuments,
+                  document_scope_from: retryScopeFrom,
                 },
               },
             }
@@ -1094,7 +1047,7 @@ export default function Chat() {
         }
         setErrorMsg(null);
       } else {
-        setErrorMsg(err instanceof Error ? err.message : t("chat.error_sending"));
+        setErrorMsg(accessError(err, t) || (err instanceof Error ? err.message : t("chat.error_sending")));
       }
       return false;
     } finally {
@@ -1234,7 +1187,7 @@ export default function Chat() {
       ) : (
         knowledgeBases.map((kb) => {
           const isSelected = selectedKbs.includes(kb.kb_id);
-          const isSelectable = isChatKnowledgeBaseAvailable(kb);
+          const isSelectable = canExplain && isChatKnowledgeBaseAvailable(kb);
           const resultCountLabel = getKbResultCountLabel(kb, ragMode, t);
           const availabilityLabel = getKbAvailabilityLabel(kb, t);
           return (
@@ -1320,6 +1273,7 @@ export default function Chat() {
             <button
               key={nextMode}
               type="button"
+              disabled={!canExplain && nextMode === "agentic"}
               aria-pressed={ragMode === nextMode}
               onClick={() => {
                 setRagMode(nextMode);
@@ -1483,7 +1437,7 @@ export default function Chat() {
                 ) : (
                   knowledgeBases.map((kb) => {
                     const isSelected = selectedKbs.includes(kb.kb_id);
-                    const isSelectable = isChatKnowledgeBaseAvailable(kb);
+                    const isSelectable = canExplain && isChatKnowledgeBaseAvailable(kb);
                     const resultCountLabel = getKbResultCountLabel(kb, ragMode, t);
                     const availabilityLabel = getKbAvailabilityLabel(kb, t);
                     return (
@@ -1674,9 +1628,10 @@ export default function Chat() {
                             key={doc.file_url}
                             className="group flex items-start gap-2 px-3 py-2.5 rounded-lg hover:bg-muted cursor-pointer transition-colors"
                             role="button"
-                            tabIndex={0}
+                            tabIndex={canExplain ? 0 : -1}
+                            aria-disabled={!canExplain}
                             aria-label={`${t("chat.explain_document")}: ${getChatDisplayName(doc, t("chat.document_fallback"))}`}
-                            onClick={() => askAboutDocument(doc)}
+                            onClick={() => canExplain && askAboutDocument(doc)}
                             onKeyDown={(event) => {
                               if (event.target !== event.currentTarget) return;
                               if (event.key === "Enter" || event.key === " ") {
@@ -1708,7 +1663,8 @@ export default function Chat() {
                                     : "border-border text-muted-foreground hover:border-primary/40 hover:text-primary"
                               )}
                               aria-label={compareSelectionLimitReached ? t("chat.compare_limit_reached") : t("chat.toggle_compare_document")}
-                              aria-disabled={compareSelectionLimitReached}
+                              disabled={!canExplain}
+                              aria-disabled={compareSelectionLimitReached || !canExplain}
                               title={compareSelectionLimitReached ? t("chat.compare_limit_reached") : t("chat.toggle_compare_document")}
                               data-testid={`button-toggle-compare-document-${i}`}
                             >

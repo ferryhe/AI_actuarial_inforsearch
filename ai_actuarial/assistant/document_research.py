@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ai_actuarial.agentic_rag.ready_data_tools import DOCUMENT_NUMBER
 from ai_actuarial.api.services.ready_data_publication import read_public_ready_data_snapshot
+from ai_actuarial.assistant.knowledge import CURRENT_KB_MEMBER
 
 _STOP = set(
     "a an and about for from give how in is me of on please report the this to what which with"
@@ -139,19 +140,23 @@ class DocumentResearch:
         if time.monotonic() >= self.deadline:
             raise TimeoutError("document research deadline")
 
-    def _member(self, target: SelectedTarget):
+    def _member(self, target: SelectedTarget, *, catalog_only: bool = False):
         self._check()
         if target.kb_id not in self.authorized_kbs():
             raise PermissionError("KB target is outside current scope")
+        membership = (
+            "FROM rag_kb_files k JOIN files f ON f.url=k.file_url WHERE f.deleted_at IS NULL"
+            if catalog_only
+            else CURRENT_KB_MEMBER
+        )
         return self.storage._conn.execute(
-            """SELECT f.url, f.title, f.published_time, f.first_seen
-               FROM rag_kb_files k JOIN files f ON f.url = k.file_url
-               WHERE k.kb_id = ? AND k.file_url = ? AND f.deleted_at IS NULL""",
+            f"""SELECT f.url, f.title, f.published_time, f.first_seen
+               {membership} AND k.kb_id = ? AND k.file_url = ?""",
             (target.kb_id, target.file_id),
         ).fetchone()
 
     def _document(self, target: SelectedTarget, row=None) -> Document | None:
-        member = self._member(target)
+        member = self._member(target, catalog_only=row is not None)
         if not member:
             return None
         return Document(

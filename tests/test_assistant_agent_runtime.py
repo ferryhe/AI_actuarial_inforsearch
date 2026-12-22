@@ -657,7 +657,7 @@ def test_professional_question_uses_shared_chat_with_one_quota(host_fixture, mod
     state = host_fixture
     auth = AuthContext(
         {"subject": "reader", "group_name": "registered", "_email_user": {"id": 7}},
-        frozenset({"chat.query", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "files.read", "ai.explain"}),
     )
     current_auth = auth
     state.request.app.state.assistant_public_kb_ids = (
@@ -696,12 +696,26 @@ def test_professional_question_uses_shared_chat_with_one_quota(host_fixture, mod
         class _conn:
             @staticmethod
             def execute(sql, params):
+                if "FROM files f LEFT JOIN catalog_items" in sql:
+                    return SimpleNamespace(
+                        fetchall=lambda: [
+                            {
+                                "url": link,
+                                "title": "Actuarial projects",
+                                "original_filename": "a.pdf",
+                                "local_path": "a.pdf",
+                                "sha256": "abc",
+                                "kbs": [expected_kb],
+                                "catalog_sha": "abc",
+                                "enrichment": None,
+                                "deleted_at": None,
+                            }
+                        ]
+                    )
                 if "FROM rag_kb_files" in sql:
                     assert params == (target.kb_id, target.file_id)
                     row = (target.file_id, "Selected report", None, None) if target_exists else None
                     return SimpleNamespace(fetchone=lambda: row)
-                if "FROM files" in sql:
-                    return SimpleNamespace(fetchall=lambda: [(link, "Actuarial projects", "a.pdf")])
                 assert "FROM rag_knowledge_bases" in sql
                 return SimpleNamespace(fetchone=lambda: ("AI",))
 
@@ -838,7 +852,7 @@ def test_opened_catalog_file_requires_current_body_permission_and_membership(hos
     assert "42 observations" not in denied.response.answer
     assert "/file-detail?url=https%3A%2F%2Fexample.test%2Freport.pdf" in denied.response.answer
 
-    permissions.add("markdown.read")
+    permissions.add("ai.explain")
     quote = "The report records 42 observations."
     reads = []
 
@@ -1041,7 +1055,7 @@ def test_resources_prompt_omits_cross_skill_body_guidance_without_permission(
     state = host_fixture
     scopes = {"chat.query", "catalog.read", "files.read"}
     if can_read_body:
-        scopes.add("markdown.read")
+        scopes.add("ai.explain")
     auth = AuthContext({"subject": "reader"}, frozenset(scopes))
     state.monkeypatch.setattr(host.deps, "get_auth_context", lambda request: auth)
     state.monkeypatch.setattr(host, "permitted_kbs", lambda *_: ["public"])
@@ -1086,7 +1100,7 @@ def test_topic_facts_recover_with_valid_targets_and_inventory_stops_at_match():
     from ai_actuarial.skills.resources_updates import executors as resource_executors
 
     feature = AssistantFeature()
-    scopes = frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"})
+    scopes = frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"})
     target = {"kb_id": "public", "file_id": "https://example.test/ai-governance.pdf"}
     document = {
         "target": target,
@@ -1373,7 +1387,7 @@ def test_document_evidence_supports_the_question_time_scope(scenario):
         registry=AssistantFeature().registry,
         context=RunContext(
             principal="reader",
-            scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+            scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
             budget=AgentBudget(model_requests=3 if scenario == "no_current" else 6),
         ),
         model=model,
@@ -1462,7 +1476,7 @@ def test_topic_repair_preserves_named_source_and_period(question):
         registry=AssistantFeature().registry,
         context=RunContext(
             principal="reader",
-            scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+            scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
         ),
         model=model,
         execute=execute,
@@ -1550,7 +1564,7 @@ def test_inferred_coverage_does_not_retry_a_verified_mixed_result():
         registry=AssistantFeature().registry,
         context=RunContext(
             principal="reader",
-            scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+            scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
         ),
         model=model,
         execute=lambda *_: ToolResult(
@@ -1596,7 +1610,7 @@ def test_verified_finding_retains_the_reference_in_its_paragraph(finish_fields):
         registry=AssistantFeature().registry,
         context=RunContext(
             principal="reader",
-            scopes=frozenset({"chat.query", "markdown.read"}),
+            scopes=frozenset({"chat.query", "ai.explain"}),
             budget=AgentBudget(model_requests=3),
         ),
         model=model,
@@ -1679,7 +1693,7 @@ def test_only_unscoped_inventory_can_finish_at_discovery(
         registry=AssistantFeature().registry,
         context=RunContext(
             principal="reader",
-            scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+            scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
         ),
         model=model,
         execute=execute,
@@ -2060,7 +2074,7 @@ def test_host_falls_back_to_revalidated_candidate_when_no_rendered_result_exists
     state = host_fixture
     auth = AuthContext(
         {"subject": "reader"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     state.monkeypatch.setattr(host.deps, "get_auth_context", lambda _request: auth)
     state.monkeypatch.setattr(host, "permitted_kbs", lambda *_: ["public"])
@@ -2160,7 +2174,7 @@ def test_host_does_not_revalidate_selected_target_after_timeout(host_fixture, ex
     cancelled = Event()
     auth = AuthContext(
         {"subject": "reader"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     state.monkeypatch.setattr(host.deps, "get_auth_context", lambda _request: auth)
     target = SelectedTarget(kb_id="public", file_id="https://example.test/selected.pdf")
@@ -2388,7 +2402,7 @@ def test_host_stops_before_model_after_operator_scope_downgrade(host_fixture, r1
     assert [item.tool_id for item in outcome.runtime.trace] == ["resources_updates.catalog_search"]
 
 
-@pytest.mark.parametrize("access", ["no_markdown", "registered", "operator"])
+@pytest.mark.parametrize("access", ["no_explain", "registered", "operator"])
 def test_published_resource_prompt_requires_available_body_tools(
     host_fixture, r16_registry, access
 ):
@@ -2396,7 +2410,7 @@ def test_published_resource_prompt_requires_available_body_tools(
 
     r16_registry(body_internal=True, rewrite_body_hint=True)
     scopes = {
-        "no_markdown": REGISTERED_PERMISSIONS - {"markdown.read"},
+        "no_explain": REGISTERED_PERMISSIONS - {"ai.explain"},
         "registered": REGISTERED_PERMISSIONS,
         "operator": OPERATOR_PERMISSIONS,
     }[access]
@@ -2869,7 +2883,7 @@ def test_host_rechecks_body_permission_after_summary_verifier_callback(
     from ai_actuarial.assistant.document_research import Document, SelectedTarget
 
     state = host_fixture
-    auth = AuthContext({"subject": "reader"}, frozenset({"chat.query", "markdown.read"}))
+    auth = AuthContext({"subject": "reader"}, frozenset({"chat.query", "ai.explain"}))
     current = [auth]
 
     def current_auth(request):
@@ -2978,7 +2992,7 @@ def test_body_and_guide_keep_both_supported_parts(host_fixture, body_outcome):
     state = host_fixture
     auth = AuthContext(
         {"subject": "reader"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     state.monkeypatch.setattr(host.deps, "get_auth_context", lambda _request: auth)
     state.monkeypatch.setattr(host, "permitted_kbs", lambda *_: ["public"])
@@ -3102,7 +3116,7 @@ def test_body_answer_states_current_citation_publication_date(
     from ai_actuarial.assistant.document_research import Document, SelectedTarget
 
     state = host_fixture
-    auth = AuthContext({"subject": "reader"}, frozenset({"chat.query", "markdown.read"}))
+    auth = AuthContext({"subject": "reader"}, frozenset({"chat.query", "ai.explain"}))
     state.monkeypatch.setattr(host.deps, "get_auth_context", lambda request: auth)
     state.monkeypatch.setattr(host, "permitted_kbs", lambda *_: ["public"])
     target = SelectedTarget(kb_id="public", file_id="https://example.test/current.pdf")
@@ -3183,7 +3197,7 @@ def test_body_publication_date_uses_only_selected_evidence_id(host_fixture):
     from ai_actuarial.assistant.document_research import Document, SelectedTarget
 
     state = host_fixture
-    auth = AuthContext({"subject": "reader"}, frozenset({"chat.query", "markdown.read"}))
+    auth = AuthContext({"subject": "reader"}, frozenset({"chat.query", "ai.explain"}))
     state.monkeypatch.setattr(host.deps, "get_auth_context", lambda request: auth)
     state.monkeypatch.setattr(host, "permitted_kbs", lambda *_: ["public"])
     target = SelectedTarget(kb_id="public", file_id="https://example.test/current.pdf")
@@ -3275,9 +3289,7 @@ def test_host_rechecks_returned_kb_after_internal_access_revoked(host_fixture, k
     state.request.app.state.assistant_staff_kb_ids = ["staff"]
     auth = AuthContext(
         {"subject": "reader"},
-        frozenset(
-            {"chat.query", "catalog.read", "files.read", "markdown.read", "assistant.internal"}
-        ),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain", "assistant.internal"}),
     )
     current = [auth]
 
@@ -4761,7 +4773,7 @@ def test_exact_quote_source_date_survives_rejected_paraphrase(
     from ai_actuarial.assistant.document_research import Document, SelectedTarget
 
     state = host_fixture
-    auth = AuthContext({"subject": "reader"}, frozenset({"chat.query", "markdown.read"}))
+    auth = AuthContext({"subject": "reader"}, frozenset({"chat.query", "ai.explain"}))
     state.monkeypatch.setattr(host.deps, "get_auth_context", lambda request: auth)
     state.monkeypatch.setattr(host, "permitted_kbs", lambda *_: ["public"])
     target = SelectedTarget(kb_id="public", file_id="https://example.test/report.pdf")
@@ -4907,7 +4919,7 @@ def test_exact_quote_fallback_rejects_invalid_current_evidence(failure):
         registry=Registry(
             (research_manifest,), frozenset(tool.executor for tool in research_manifest.tools)
         ),
-        context=RunContext(principal="reader", scopes=frozenset({"chat.query", "markdown.read"})),
+        context=RunContext(principal="reader", scopes=frozenset({"chat.query", "ai.explain"})),
         model=model,
         execute=lambda *_: ToolResult("ok", {"sections": [section]}, evidence_ids),
         selected_target=None if failure == "no_selected" else target,
@@ -4940,7 +4952,7 @@ def test_user_api_runs_four_published_skill_families_without_admin_scope(host_fi
     state.request.app.state.assistant_public_kb_ids = ["public"]
     auth = AuthContext(
         {"subject": "reader"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     monkeypatch.setattr(deps, "_load_auth_context", lambda request: auth)
     document = Document(

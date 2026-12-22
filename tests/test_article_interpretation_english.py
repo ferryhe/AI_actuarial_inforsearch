@@ -1343,6 +1343,8 @@ def test_local_english_api_allowlists_reader_fields(storage):
     item = response["interpretations"][0]
     assert item["title_en"] == "Research interpretation"
     assert set(item) == {
+        "truncated",
+        "requires_login",
         "interpretation_id",
         "title_en",
         "body_markdown_en",

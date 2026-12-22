@@ -1,6 +1,8 @@
 import { renderMarkdownHtml } from "@/components/MarkdownContent";
 
 export interface ArticleInterpretation {
+  requires_login?: boolean;
+  truncated?: boolean;
   interpretation_id: string;
   title_zh: string;
   body_markdown_zh: string;

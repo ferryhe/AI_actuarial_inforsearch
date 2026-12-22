@@ -13,7 +13,7 @@ from ai_actuarial.ai_runtime import (
 )
 from ai_actuarial.storage import Storage
 
-from ..deps import AuthContext, require_permissions
+from ..deps import AuthContext, require_permissions, restricted_kbs
 from ..services.ops_read import (
     get_ai_models,
     get_backend_settings,
@@ -379,6 +379,7 @@ def api_search(
     limit = min(max(1, limit), 100)
     storage = Storage(_get_db_path(request))
     try:
+        blocked = restricted_kbs(request, _auth)
         query_lower = q.lower()
         # Build query with optional kb_id filter
         sql = """
@@ -394,6 +395,8 @@ def api_search(
         results = []
         for row in cursor.fetchall():
             kb_id_row, name, description, created_at = row
+            if kb_id_row in blocked:
+                continue
             score = 0
             if name and query_lower in name.lower():
                 score += 10
