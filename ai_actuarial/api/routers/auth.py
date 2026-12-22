@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends, Request, Response
 from fastapi.responses import JSONResponse
 
+from ..content_limits import ContentLimitExceeded, ContentLimitUnavailable, limit_response
 from ..deps import AuthContext, get_auth_context, require_permissions
 from ..services.auth import (
     AuthApiError,
@@ -50,6 +51,8 @@ def api_auth_register(payload: dict[str, object], request: Request, response: Re
         result, mutation = register_user(request=request, payload=payload)
         _apply_session_mutation(response, request, mutation)
         return result
+    except (ContentLimitExceeded, ContentLimitUnavailable) as exc:
+        return limit_response(exc, "register")
     except AuthApiError as exc:
         return _error_response(exc)
 

@@ -6,15 +6,30 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import Layout from "@/components/Layout";
 import FileDetail from "@/pages/FileDetail";
 import { buildInterpretationHtml, buildInterpretationMarkdown, interpretationBody } from "@/lib/article-interpretation-format";
+import { ApiError } from "@/lib/api";
 const { apiGet, apiPost, auth } = vi.hoisted(() => ({ apiGet: vi.fn(), apiPost: vi.fn(), auth: vi.fn() }));
 const reviewedFranceAuthors = ["Virginie Normand", "Léonard Fontaine", "Vincent Dalon", "Alexandre Eby"];
-vi.mock("@/lib/api", () => ({ apiGet, apiPost, apiDelete: vi.fn() }));
+vi.mock("@/lib/api", async (importOriginal) => ({ ...await importOriginal<typeof import("@/lib/api")>(), apiGet, apiPost, apiDelete: vi.fn() }));
 vi.mock("@/hooks/use-task-options", () => ({ useTaskOptions: () => ({ catalogProviders: ["OpenAI"], conversionToolsInfo: [{ name: "local", provider: "local", displayName: "Local" }] }) }));
 vi.mock("@/context/AuthContext", () => ({ useAuth: () => auth() }));
 beforeEach(() => auth.mockReturnValue({ permissions: ["ai.explain", "chat.query", "markdown.read", "catalog.write", "catalog.read", "tasks.run", "config.read", "files.delete", "files.write", "markdown.write"] }));
 vi.mock("@/hooks/use-theme", () => ({ useTheme: () => ({ theme: "light", toggleTheme: vi.fn() }) }));
 beforeEach(() => { window.scrollTo = vi.fn(); window.history.pushState({}, "", "/file-detail?url=file-smoke"); apiGet.mockImplementation((url) => Promise.resolve(url.includes("/detail") ? { file: { url: "file-smoke", title: "Smoke file", original_filename: "smoke.pdf", source_site: "smoke", content_type: "text/plain", bytes: 12, local_path: "/tmp/smoke.txt", category: "General", summary: "Summary", keywords: ["actuarial"] } } : url.includes("/markdown") ? { markdown: { markdown_content: "text", markdown_source: "manual" } } : url.includes("chunk-sets") ? { chunk_sets: [] } : url.includes("categories") ? { categories: { General: [] } } : url.includes("chunk/profiles") ? { profiles: [{ profile_id: "p", name: "Default" }] } : { tasks: [] })); });
 afterEach(() => { cleanup(); localStorage.removeItem("lang"); });
+
+it.each(["en", "zh"])("shows reading and interpretation limits without retrying in %s", async (lang) => {
+  localStorage.setItem("lang", lang);
+  apiGet.mockClear();
+  const getFixture = apiGet.getMockImplementation()!;
+  apiGet.mockImplementation((url) => url.includes("/markdown") || url.includes("/article-interpretations")
+    ? Promise.reject(new ApiError("Reading denied", 429, undefined, { error: "read_limit_exceeded", retry_after: 42 }))
+    : getFixture(url));
+  render(<Layout><FileDetail /></Layout>);
+  const message = lang === "en" ? "Reading limit reached. Try again in 42 seconds." : "已达到阅读限额，请在 42 秒后重试。";
+  await waitFor(() => expect(screen.getAllByText(message)).toHaveLength(2));
+  expect(apiGet.mock.calls.filter(([url]) => url.includes("/markdown"))).toHaveLength(1);
+  expect(apiGet.mock.calls.filter(([url]) => url.includes("/article-interpretations"))).toHaveLength(1);
+});
 
 it.each([true, false])("opens reader details without fetching maintenance data (body available %s)", async (hasMarkdown) => {
   auth.mockReturnValue({ isLoggedIn: false, permissions: ["files.read", "catalog.read", "ai.explain", "chat.query", "chat.view"] });

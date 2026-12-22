@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from ai_actuarial.storage import Storage
 
+from ..content_limits import mark_content
 from ..deps import AuthContext, effective_permissions, require_permissions, restricted_kbs
 from ..services.globe import read_globe
 from ..services.read import (
@@ -247,6 +248,8 @@ def api_file_detail(
 
     if _can_read_markdown(request, auth):
         _check_document_membership(request, auth, file_data.get("url", url))
+        if (file_data.get("markdown_content") or "").strip():
+            mark_content(request, auth, [file_data["url"]])
     return {"file": file_data}
 
 
@@ -261,4 +264,6 @@ def api_file_markdown(
     result = get_file_markdown(db_path=_get_db_path(request), url=decoded_url)
     if result is None:
         raise HTTPException(status_code=404, detail="File not found")
+    if ((result.get("markdown") or {}).get("markdown_content") or "").strip():
+        mark_content(request, _auth, [decoded_url])
     return result

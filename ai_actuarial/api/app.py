@@ -29,9 +29,15 @@ from ai_actuarial.storage import Storage
 from ai_actuarial.task_runtime import NativeTaskRuntime
 
 from .client_ip import validate_proxy_config
+from .content_limits import ContentLimits
 from .deps import _extract_presented_token, _session_allows_explicit_token
 from .logging_config import configure_application_logging
 from .middleware import RateLimitMiddleware
+from .middleware.content_limits import (
+    ContentAdmissionMiddleware,
+    ContentDeliveryMiddleware,
+    content_limit_lifespan,
+)
 from .route_inventory import (
     collect_fastapi_api_paths,
     collect_fastapi_route_signatures,
@@ -201,6 +207,7 @@ def create_app() -> FastAPI:
         docs_url=None if production else "/docs",
         redoc_url=None if production else "/redoc",
         openapi_url=None if production else "/openapi.json",
+        lifespan=content_limit_lifespan,
         responses={
             401: {"description": "Authentication required"},
             403: {"description": "Insufficient permissions"},
@@ -218,6 +225,7 @@ def create_app() -> FastAPI:
 
     app.add_exception_handler(RequestValidationError, validation_error)
 
+    app.add_middleware(ContentAdmissionMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.CORS_ORIGINS,
@@ -358,6 +366,7 @@ def create_app() -> FastAPI:
     app.state.fastapi_session_cookie_httponly = True
     app.state.fastapi_session_cookie_samesite = "Lax"
     app.state.database = _resolve_database()
+    app.state.content_limits = ContentLimits.from_environment(app.state.database)
     app.state.db_path = app.state.database  # Compatibility for existing service signatures.
     app.state.data_root = resolve_data_root(config_data)
     try:
@@ -464,6 +473,7 @@ def create_app() -> FastAPI:
             return response
 
     app.add_middleware(_MetricsMiddleware)
+    app.add_middleware(ContentDeliveryMiddleware)
 
     return app
 

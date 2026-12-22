@@ -179,7 +179,7 @@ def update_file_markdown_content(
         storage.close()
 
 
-def _get_local_file(*, db_path: str, url: str) -> tuple[Path, str]:
+def _get_local_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
     if not url:
         raise FileWriteError("URL parameter required")
     storage = Storage(db_path)
@@ -187,7 +187,14 @@ def _get_local_file(*, db_path: str, url: str) -> tuple[Path, str]:
         file_record = storage.get_file_by_url(url)
     finally:
         storage.close()
-    return _resolve_local_file_record(file_record)
+    path, filename = _resolve_local_file_record(file_record)
+    digest = str(file_record.get("sha256") or "").lower()
+    original = (
+        f"sha256:{digest}"
+        if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+        else f"url:{url}"
+    )
+    return path, filename, original
 
 
 def _resolve_local_file_record(file_record: Mapping[str, Any] | None) -> tuple[Path, str]:
@@ -199,7 +206,7 @@ def _resolve_local_file_record(file_record: Mapping[str, Any] | None) -> tuple[P
     return resolved, filename
 
 
-def get_downloadable_file(*, db_path: str, url: str) -> tuple[Path, str]:
+def get_downloadable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
     return _get_local_file(db_path=db_path, url=url)
 
 
@@ -215,7 +222,7 @@ def has_local_original(file_record: Mapping[str, Any]) -> bool:
 
 def get_previewable_file(*, db_path: str, url: str) -> tuple[Path, str, str]:
     """Return a locally stored PDF or image for inline-only browser preview."""
-    path, filename = _get_local_file(db_path=db_path, url=url)
+    path, filename, _original = _get_local_file(db_path=db_path, url=url)
     filename, media_type = _inline_preview_type(path, filename)
     return path, filename, media_type
 
