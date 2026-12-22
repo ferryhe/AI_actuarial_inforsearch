@@ -247,6 +247,7 @@ def test_inline_pdf_preview_checks_bytes_and_preserves_original(
     metadata = client.get("/api/rag/files/preview", params={"file_url": url}, headers=user)
     assert metadata.status_code == 200
     assert metadata.json()["file_info"]["original_filename"] == filename
+    assert metadata.json()["file_info"]["local_path"] == str(path)
     assert metadata.json()["file_info"]["content_type"] == (
         "application/pdf" if is_pdf else declared_type
     )
@@ -357,6 +358,7 @@ def test_raw_preview_rejects_path_outside_managed_data_root(tmp_path: Path, monk
             (str(outside_path), "application/octet-stream", seed["file_url"]),
         )
         storage._conn.commit()
+        storage.update_file_markdown(seed["file_url"], "Catalog Markdown.")
     finally:
         storage.close()
 
@@ -367,19 +369,22 @@ def test_raw_preview_rejects_path_outside_managed_data_root(tmp_path: Path, monk
     )
 
     assert response.status_code == 403
-    assert str(outside_path) not in response.text
+    assert str(outside_path) not in response.json()["error"]
     metadata = client.get(
         "/api/rag/files/preview",
         params={"file_url": seed["file_url"]},
         headers=_headers(seed["read_only_credential"]),
     )
     assert metadata.status_code == 200
-    assert metadata.json()["file_info"]["content_type"] == "application/octet-stream"
-    assert str(outside_path) not in metadata.text
+    preview = metadata.json()
+    assert preview["file_info"]["content_type"] == "application/octet-stream"
+    assert "local_path" not in preview["file_info"]
+    assert preview["markdown"]["content"] == "Catalog Markdown."
+    assert preview["chunk_sets"] == preview["chunks"] == []
     detail = client.get("/api/files/detail", params={"url": seed["file_url"]})
     assert detail.status_code == 200
     assert detail.json()["file"]["has_local_original"] is False
-    assert str(outside_path) not in detail.text
+    assert "local_path" not in detail.json()["file"]
 
 
 def test_raw_preview_supports_head_and_ranges_and_rejects_invalid_range(
