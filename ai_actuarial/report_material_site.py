@@ -653,23 +653,16 @@ def site_material_links(storage, local, *, allow_material_markdown=True):
     ]
 
 
-def chunk_source_version(storage, local, markdown_hash):
-    if not local or not _digest(local.get("sha256")):
-        return None
-    markdown = local.get("markdown_content")
-    enrichment = (local.get("bilingual_metadata") or {}).get("hub_enrichment")
-    if not isinstance(enrichment, dict) or not isinstance(markdown, str):
-        return None
+def has_bound_hub_original(storage, url, sha, enrichment):
+    """Check the catalog and original binding independently of the current local text."""
     version = enrichment.get("content_version_id")
     if (
         not _positive(version)
-        or enrichment.get("markdown_sha256") != markdown_hash
-        or hashlib.sha256(markdown.encode()).hexdigest() != markdown_hash
+        or not _digest(sha)
+        or not _digest(enrichment.get("markdown_sha256"))
+        or _catalog_version(storage, url, sha) != version
     ):
-        return None
-    url, sha = local["url"], local["sha256"]
-    if _catalog_version(storage, url, sha) != version:
-        return None
+        return False
     saved = storage._conn.execute(
         "SELECT 1 FROM report_material_versions local "
         "WHERE local.url = ? AND local.sha256 = ? AND local.version_id = ? "
@@ -678,11 +671,25 @@ def chunk_source_version(storage, local, markdown_hash):
         "AND (expected.status = 'conflict' OR (expected.url, expected.sha256) <> (local.url, local.sha256)))",
         (url, sha, version),
     ).fetchone()
-    if not saved:
+    return bool(saved)
+
+
+def chunk_source_version(storage, local, markdown_hash):
+    if not local:
+        return None
+    markdown = local.get("markdown_content")
+    enrichment = (local.get("bilingual_metadata") or {}).get("hub_enrichment")
+    if (
+        not isinstance(enrichment, dict)
+        or not isinstance(markdown, str)
+        or enrichment.get("markdown_sha256") != markdown_hash
+        or hashlib.sha256(markdown.encode()).hexdigest() != markdown_hash
+        or not has_bound_hub_original(storage, local.get("url"), local.get("sha256"), enrichment)
+    ):
         return None
     return {
-        "content_version_id": version,
-        "raw_sha256": sha,
+        "content_version_id": enrichment["content_version_id"],
+        "raw_sha256": local["sha256"],
         "markdown_sha256": markdown_hash,
     }
 
@@ -722,7 +729,9 @@ def _without_identity_conflicts(conn, proofs):
     return accepted
 
 
-def read_chunk_versions(database, chunks, *, published_versions=None, data_root=None):
+def read_chunk_versions(
+    database, chunks, *, published_versions=None, data_root=None, connection=None
+):
     """Resolve original provenance without changing published chunks or indexes."""
     from .postgres import DatabaseConfigurationError, DatabaseConnectionError, PostgresConnection
 
@@ -743,7 +752,9 @@ def read_chunk_versions(database, chunks, *, published_versions=None, data_root=
     if not native and not legacy:
         return {}
     try:
-        conn = PostgresConnection(database, read_only=True)
+        conn = (
+            connection if connection is not None else PostgresConnection(database, read_only=True)
+        )
     except (DatabaseConfigurationError, DatabaseConnectionError):
         return {}
     try:
@@ -807,4 +818,5 @@ def read_chunk_versions(database, chunks, *, published_versions=None, data_root=
                         proofs[key] = proof
         return _without_identity_conflicts(conn, proofs)
     finally:
-        conn.close()
+        if connection is None:
+            conn.close()

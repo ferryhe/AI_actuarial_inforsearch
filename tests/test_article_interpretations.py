@@ -2738,7 +2738,8 @@ def test_api_read_empty_and_cli_entry_contract(storage, tmp_path, monkeypatch):
 
     client, app, _ = _build_test_client(tmp_path, monkeypatch, require_auth=False)
     response_data = client.get("/api/article-interpretations")
-    assert response_data.status_code == 200 and response_data.json() == {"interpretations": []}
+    assert response_data.status_code == 400
+    assert client.get("/api/article-interpretations?file_url=%20").status_code == 400
     requests = []
     monkeypatch.setattr(
         cli,
@@ -2832,6 +2833,8 @@ def test_reader_api_returns_only_current_public_latest_fields(tmp_path, monkeypa
         "/api/article-interpretations?file_url=https%3A%2F%2Fexample.test%2Farticle"
     )
     assert response.status_code == 200
+    public.update(truncated=True, requires_login=True)
+    public["body_markdown_zh"] = public["body_markdown_zh"][: len(public["body_markdown_zh"]) // 2]
     assert response.json() == {
         "interpretations": [
             {
@@ -2846,6 +2849,8 @@ def test_reader_api_returns_only_current_public_latest_fields(tmp_path, monkeypa
                     "markdown_sha256",
                     "china_article_url",
                     "references",
+                    "truncated",
+                    "requires_login",
                     "status",
                 )
             }

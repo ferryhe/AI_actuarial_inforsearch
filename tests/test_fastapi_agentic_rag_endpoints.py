@@ -243,7 +243,7 @@ def _write_formula_artifacts(output_dir: Path) -> None:
     (output_dir / "ready_data_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def _build_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, Path]:
+def _build_client(tmp_path: Path, monkeypatch, *, reader=True) -> tuple[TestClient, Path]:
     db_path = _write_config_files(tmp_path)
     database_url = postgres_url_for_path(str(db_path))
     monkeypatch.setenv("CONFIG_PATH", str(tmp_path / "sites.yaml"))
@@ -252,7 +252,41 @@ def _build_client(tmp_path: Path, monkeypatch) -> tuple[TestClient, Path]:
     monkeypatch.setenv("DATABASE_URL", database_url)
     monkeypatch.delenv("REQUIRE_AUTH", raising=False)
     app = create_app()
-    return TestClient(app), db_path
+    client = TestClient(app)
+    if reader:
+        from ai_actuarial.shared_auth import hash_token
+
+        storage = Storage(database_url)
+        try:
+            storage.upsert_auth_token_by_hash(
+                subject="agentic-reader",
+                group_name="registered",
+                token_hash=hash_token("reader-test"),
+                is_active=True,
+            )
+        finally:
+            storage.close()
+        client.headers["X-Auth-Token"] = "reader-test"
+    return client, db_path
+
+
+def test_direct_agentic_read_endpoints_require_markdown(tmp_path, monkeypatch):
+    client, _ = _build_client(tmp_path, monkeypatch, reader=False)
+    paths = [
+        f"search/{name}"
+        for name in (
+            "summaries",
+            "titles",
+            "sections",
+            "formula-cards",
+            "tables",
+            "calculation-terms",
+        )
+    ]
+    for path in [*paths, "trace/relations"]:
+        response = client.post("/api/agentic-rag/" + path, json={"query": "example"})
+        assert response.status_code == 401
+        assert response.headers["cache-control"] == "private, no-store"
 
 
 def test_fastapi_agentic_rag_summary_search_uses_explicit_output_dir(
@@ -311,6 +345,14 @@ def test_fastapi_agentic_rag_title_search_resolves_registry_ready_manifest(
     assert body["profile"] == "general"
     assert "output_dir" not in body
     assert body["results"][0]["title"] == "Reserve Method Note"
+
+    client.app.state.assistant_staff_kb_ids = ["kb-a"]
+    for source in ({"kb_id": "kb-a"}, {"output_dir": str(ready_dir)}):
+        response = client.post(
+            "/api/agentic-rag/search/titles", json={"query": "reserve method", **source}
+        )
+        assert response.status_code == 404
+        assert "Reserve Method Note" not in response.text
 
 
 def test_fastapi_agentic_rag_title_search_resolves_atomically_published_manifest(
@@ -644,7 +686,7 @@ def test_fastapi_agentic_rag_search_rejects_registry_output_dir_outside_ready_ro
 
 
 def test_fastapi_agentic_rag_chat_rejects_explicit_output_dir(tmp_path: Path, monkeypatch) -> None:
-    client, _db_path = _build_client(tmp_path, monkeypatch)
+    client, _db_path = _build_client(tmp_path, monkeypatch, reader=False)
     ready_dir = tmp_path / "agentic_ready_data" / "explicit"
     _write_ready_data(ready_dir)
 
@@ -672,7 +714,7 @@ def test_fastapi_agentic_rag_chat_is_retired_at_and_after_sunset(
         "datetime",
         _datetime_at_agentic_chat_sunset(offset_seconds),
     )
-    client, _db_path = _build_client(tmp_path, monkeypatch)
+    client, _db_path = _build_client(tmp_path, monkeypatch, reader=False)
 
     response = client.post(
         "/api/agentic-rag/chat",
@@ -698,7 +740,7 @@ def test_fastapi_agentic_rag_chat_resolves_registry_manifest_profile(
         "_synthesize_agentic_response",
         lambda **kwargs: ("Deterministic agentic answer", "deterministic_fallback"),
     )
-    client, db_path = _build_client(tmp_path, monkeypatch)
+    client, db_path = _build_client(tmp_path, monkeypatch, reader=False)
     ready_dir = tmp_path / "agentic_ready_data" / "kbs" / "kb-regulation" / "regulation" / "1"
     _write_ready_data(ready_dir)
     manifest = json.loads((ready_dir / "ready_data_manifest.json").read_text(encoding="utf-8"))
@@ -713,6 +755,24 @@ def test_fastapi_agentic_rag_chat_resolves_registry_manifest_profile(
             kb_mode="manual",
             manifest_profile="regulation",
         )
+        for label in ("a", "b"):
+            url = f"https://example.test/{label}.pdf"
+            storage.insert_file(
+                url=url,
+                sha256=label * 64,
+                title=label,
+                source_site="example.test",
+                source_page_url="https://example.test",
+                original_filename=f"{label}.pdf",
+                local_path=f"{label}.pdf",
+                bytes=10,
+                content_type="application/pdf",
+            )
+            storage._conn.execute(
+                "INSERT INTO rag_kb_files (kb_id,file_url,added_at) VALUES (?,?,?)",
+                ("kb-regulation", url, "2026-06-14"),
+            )
+        storage._conn.commit()
         storage.upsert_agentic_ready_manifest(
             kb_id="kb-regulation",
             profile="regulation",
@@ -752,7 +812,7 @@ def test_fastapi_agentic_rag_chat_resolves_registry_manifest_profile(
 
 
 def test_fastapi_agentic_rag_chat_rejects_empty_query(tmp_path: Path, monkeypatch) -> None:
-    client, _db_path = _build_client(tmp_path, monkeypatch)
+    client, _db_path = _build_client(tmp_path, monkeypatch, reader=False)
     ready_dir = tmp_path / "agentic_ready_data" / "explicit"
     _write_ready_data(ready_dir)
 
@@ -765,7 +825,7 @@ def test_fastapi_agentic_rag_chat_rejects_empty_query(tmp_path: Path, monkeypatc
 def test_fastapi_agentic_rag_chat_preserves_missing_kb_validation(
     tmp_path: Path, monkeypatch
 ) -> None:
-    client, _db_path = _build_client(tmp_path, monkeypatch)
+    client, _db_path = _build_client(tmp_path, monkeypatch, reader=False)
 
     response = client.post("/api/agentic-rag/chat", json={"query": "capital"})
 
@@ -777,7 +837,7 @@ def test_fastapi_agentic_rag_chat_reuses_missing_ready_data_registry_error(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    client, db_path = _build_client(tmp_path, monkeypatch)
+    client, db_path = _build_client(tmp_path, monkeypatch, reader=False)
 
     response = client.post(
         "/api/agentic-rag/chat", json={"query": "capital", "kb_id": "kb-missing"}
@@ -809,7 +869,7 @@ def test_fastapi_agentic_rag_chat_reuses_not_ready_registry_error(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    client, db_path = _build_client(tmp_path, monkeypatch)
+    client, db_path = _build_client(tmp_path, monkeypatch, reader=False)
     ready_dir = tmp_path / "agentic_ready_data" / "kbs" / "kb-building" / "general" / "1"
     _write_ready_data(ready_dir)
     storage = Storage(postgres_url_for_path(str(db_path)))
@@ -859,7 +919,7 @@ def test_fastapi_agentic_rag_chat_does_not_hide_tool_runtime_errors(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    client, _db_path = _build_client(tmp_path, monkeypatch)
+    client, _db_path = _build_client(tmp_path, monkeypatch, reader=False)
     ready_dir = tmp_path / "agentic_ready_data" / "explicit"
     _write_ready_data(ready_dir)
 

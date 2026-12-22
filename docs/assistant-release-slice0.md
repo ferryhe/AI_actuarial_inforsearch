@@ -13,6 +13,16 @@ python -m ai_actuarial --config $env:CONFIG_PATH assistant-release status --json
 
 The JSON `ready` field is the readiness decision. A successful read command can return exit code 0 with `ready: false`; inspect `state` and each required skill's active release, revision, and public-visible tools. `state` distinguishes `not_ready`, `partial`, and `disabled`. A `ready` result also checks both actual bilingual Guide queries through the registered Guide executor. Invalid published artifacts report `INVALID_SKILL_RELEASE`.
 
+## Document research 1.3
+
+The API checks `ai.explain` for on-site AI analysis. Direct readers still need `markdown.read`. Deploy the compatible API on the site before selecting the new package. During the switch, the API reads an existing 1.2 package with both permissions enforced on its four body tools. The original package stays immutable. Expect partial public readiness until 1.3 is active.
+
+Use the three matching receipts and current revisions below. The publisher reuses validated or published packages with the same immutable digest. Verify that only `document_research` changed, both guides work, and the public tools are ready. Keep old API processes away from the new slot. To back out the package, use its current revision with the rollback command below while retaining the compatible API and the restrictions on direct reads.
+
+Each site can set `ANONYMOUS_AI_EXPLAIN_ENABLED=false` in the API environment and recreate the API container. This disables anonymous analysis of site documents. Browsing, fixed previews, questions without site evidence, and signed-in AI continue to work. Restore `true` and recreate the container to re-enable anonymous document analysis. Check anonymous `/api/auth/me` and one normal question after each change.
+
+The `ai_usage` log records per-request counts and latency. Sum `copy_hits` and divide by the sum of `observed_answers` within each site and time window. The initial seven-day observation measures unmarked matches longer than 200 characters against evidence for the current answer only. False positives remain unknown until assessed. The log includes provider-reported USD amounts. An incomplete total stays unknown. `known_cost_usd` covers only reported amounts and `missing_cost` counts attempts without an attributable fee.
+
 ## Publish the shipped release set
 
 Run the actual UAT for each shipped skill package and save its matching receipt JSON. A receipt must contain `result: "PASS"`, real nonempty evidence, the exact skill/version/artifact digests, code SHA, data version, and model used. This command does not generate or infer receipts. The code SHA must match `BUILD_GIT_SHA` when the running build supplies a full SHA.

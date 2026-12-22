@@ -110,6 +110,20 @@ class ArtifactStore:
                     raise ArtifactError(
                         f"Unknown executor or incompatible tool contract: {item.tool_id}"
                     )
+                # Keep installed 1.2 restrictions while the new release is being activated.
+                if (
+                    parsed.skill_id == "document_research"
+                    and parsed.version == "1.2"
+                    and item.tool_id
+                    in {
+                        "document_research.search_topic",
+                        "document_research.read_document_sections",
+                        "document_research.search_knowledge",
+                        "document_research.readiness",
+                    }
+                    and "markdown.read" in item.required_scopes
+                ):
+                    item.required_scopes.append("ai.explain")
                 if not registered.required_scopes <= frozenset(item.required_scopes):
                     raise ArtifactError(
                         f"Tool scope is weaker than registered contract: {item.tool_id}"

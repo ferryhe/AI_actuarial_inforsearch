@@ -31,6 +31,7 @@ import { useTranslation } from "@/components/Layout";
 import { apiGet, apiPost } from "@/lib/api";
 import { useTaskOptions } from "@/hooks/use-task-options";
 import { useLatestRequestGuard } from "@/hooks/use-latest-request";
+import { ReaderAccess } from "@/components/ReaderAccess";
 import { useAuth } from "@/context/AuthContext";
 import ConfirmDeleteModal from "@/components/ConfirmDeleteModal";
 import { MarkdownContent } from "@/components/MarkdownContent";
@@ -853,14 +854,10 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
     const filename = file.original_filename || file.title || "Document";
     navigate("/chat", {
       state: {
-        requireDocumentContent: true,
         explainDocument: {
-          document_content: markdown?.markdown_content,
           file_url: file.url,
           filename,
           title: file.title || filename,
-          category: file.category || "",
-          keywords: file.keywords || [],
         },
       },
     });
@@ -903,8 +900,8 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
     ? interpretation.item : null;
   const currentInterpretation = candidateInterpretation && (
     lang === "zh"
-      ? !!candidateInterpretation.title_zh && !!candidateInterpretation.body_markdown_zh
-      : !!candidateInterpretation.title_en && !!candidateInterpretation.body_markdown_en
+      ? !!candidateInterpretation.title_zh && (!!candidateInterpretation.body_markdown_zh || candidateInterpretation.truncated)
+      : !!candidateInterpretation.title_en && (!!candidateInterpretation.body_markdown_en || candidateInterpretation.truncated)
   ) ? candidateInterpretation : null;
   const interpretationSourceName = lang === "en"
     ? currentInterpretation?.references?.source?.name_en
@@ -943,9 +940,10 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
   const canDeleteFile = permissions.includes("files.delete");
   const canEdit = canCatalogWrite && !anyTaskRunning && !mdEditMode;
   const canCatalog = canCatalogWrite && !isDeleted && !anyTaskRunning && !editing && !mdEditMode;
-  const canExplain = hasMarkdown && !isDeleted && !mdEditMode;
+  const canRead = permissions.includes("markdown.read");
+  const canExplain = permissions.includes("chat.query") && permissions.includes("ai.explain") && hasMarkdown && !isDeleted && !mdEditMode;
   const canDownload = hasLocalFile && canDownloadFile;
-  const canPreview = !isDeleted && (file.has_local_original ?? hasLocalFile);
+  const canPreview = canRead && !isDeleted && (file.has_local_original ?? hasLocalFile);
   const canDelete = canDeleteFile && !isDeleted && !anyTaskRunning;
   const canModifyChunk = canRunTasks && hasMarkdown && !isDeleted && !anyTaskRunning && !editing && !mdEditMode;
   const canSwitchMdEdit = canMarkdownWrite && !editing && !anyTaskRunning;
@@ -1036,6 +1034,7 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
       </motion.div>
       {mutationError?.action === "edit" && <p id="error-file-detail-mutation" role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">{mutationError.message}</p>}
 
+      {!canRead && <ReaderAccess />}
       {reportLinks.length > 0 && (
         <section aria-label={t("fv.report_links")} className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-border bg-card px-4 py-2" data-testid="report-material-links">
           {reportLinks.map((relation, index) => {
@@ -1247,7 +1246,7 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
                 setMutationError(null);
                 setInterpretationEditing(true);
               }} data-testid="button-interpretation-edit">{t("fv.interpretation_edit")}</button>}
-              {!interpretationEditing && <>
+              {!interpretationEditing && !currentInterpretation.truncated && <>
                 <button className="min-h-[44px] rounded border px-3 text-xs" onClick={() => void navigator.clipboard.writeText(buildInterpretationMarkdown(currentInterpretation, file.title, lang))}>{t("fv.interpretation_copy")}</button>
                 <button className="min-h-[44px] rounded border px-3 text-xs" onClick={() => downloadInterpretation("md")}>{t("fv.interpretation_markdown")}</button>
                 <button className="min-h-[44px] rounded border px-3 text-xs" onClick={() => downloadInterpretation("html")}>{t("fv.interpretation_html")}</button>
@@ -1274,6 +1273,7 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
               </div>
               {mutationError?.action === "interpretation" && <p role="alert" data-testid="interpretation-edit-error" className="text-sm text-destructive">{mutationError.message}</p>}
             </div> : <MarkdownContent content={interpretationBody(currentInterpretation, lang)} />}
+            {currentInterpretation.requires_login && <ReaderAccess />}
             <div className="border-t pt-3 text-xs text-muted-foreground space-y-1 break-words">
               <p>{t("fv.interpretation_generated")}: {formatDate(currentInterpretation.generated_at)}</p>
               <p>{t("fv.interpretation_version")}: {currentInterpretation.raw_sha256.slice(0, 12)} · Markdown {currentInterpretation.markdown_sha256.slice(0, 12)}</p>

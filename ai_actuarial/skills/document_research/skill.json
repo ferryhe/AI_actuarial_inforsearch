@@ -1,6 +1,6 @@
 {
   "skill_id": "document_research",
-  "version": "1.2",
+  "version": "1.3",
   "description": "Find a permitted report and read current, source-linked body sections.",
   "enabled": true,
   "tools": [
@@ -13,7 +13,7 @@
         "chat.query",
         "catalog.read",
         "files.read",
-        "markdown.read"
+        "ai.explain"
       ]
     },
     {
@@ -35,7 +35,7 @@
       "arguments_model": "ReadArgs",
       "required_scopes": [
         "chat.query",
-        "markdown.read"
+        "ai.explain"
       ]
     },
     {
@@ -45,7 +45,7 @@
       "arguments_model": "ReadArgs",
       "required_scopes": [
         "chat.query",
-        "markdown.read"
+        "ai.explain"
       ]
     },
     {
@@ -55,7 +55,7 @@
       "arguments_model": "TargetArgs",
       "required_scopes": [
         "chat.query",
-        "markdown.read"
+        "ai.explain"
       ]
     }
   ]

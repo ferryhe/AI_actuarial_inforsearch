@@ -14,6 +14,16 @@ from pydantic import BaseModel, ConfigDict
 
 from ai_actuarial.api.deps import public_permissions_for_request
 from ai_actuarial.assistant.help import _EN_STOPWORDS, _tokens
+from ai_actuarial.report_material_site import VISIBLE
+
+# Both Assistant generations use current members, including KBs without a catalog entry.
+CURRENT_KB_MEMBER = f"""
+    FROM rag_kb_files k JOIN files f ON f.url=k.file_url
+    LEFT JOIN catalog_items c ON c.file_url=f.url
+    WHERE {VISIBLE}
+      AND (NULLIF(COALESCE(NULLIF(c.file_sha256,''), c.sha256),'') IS NULL
+           OR f.sha256=COALESCE(NULLIF(c.file_sha256,''), c.sha256))
+"""
 
 
 class SourceCitation(BaseModel):
@@ -134,9 +144,7 @@ def body_evidence(
                 failure = "KNOWLEDGE_UNAVAILABLE"
                 continue
             members = storage._conn.execute(
-                """SELECT f.url, f.title, f.published_time FROM rag_kb_files k
-                   JOIN files f ON f.url = k.file_url
-                   WHERE k.kb_id = ? AND f.deleted_at IS NULL""",
+                f"SELECT f.url, f.title, f.published_time {CURRENT_KB_MEMBER} AND k.kb_id = ?",
                 (kb_id,),
             ).fetchall()
             files = {

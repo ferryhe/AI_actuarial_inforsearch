@@ -24,6 +24,11 @@ export function regProdReturnPath(value: string | null): string | null {
   return match?.[0] === value ? value : null;
 }
 
+export function readerReturnPath(value: string | null): string | null {
+  if (value && /^\/(?:file-detail|file-preview)\?[^#\s]+$/.test(value)) return value;
+  return null;
+}
+
 export function regProdAuthPath(page: "login" | "register", next: string | null): string {
   return next ? `/${page}?${new URLSearchParams({ next })}` : `/${page}`;
 }

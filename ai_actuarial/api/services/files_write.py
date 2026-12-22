@@ -397,7 +397,7 @@ def get_file_chunk_sets(*, db_path: str, file_url: str) -> dict[str, Any]:
     storage = Storage(db_path)
     try:
         file_info = storage.get_file_by_url(file_url)
-        if not file_info:
+        if not file_info or file_info.get("deleted_at") or not file_info.get("local_path"):
             raise FileWriteError("File not found", status_code=404)
         rows = storage.list_file_chunk_sets(file_url)
         return {"file_url": file_url, "chunk_sets": rows, "count": len(rows)}
@@ -545,7 +545,7 @@ def get_rag_file_preview(
     storage = Storage(db_path)
     try:
         file_info = storage.get_file_by_url(file_url)
-        if not file_info:
+        if not file_info or file_info.get("deleted_at") or not file_info.get("local_path"):
             raise FileWriteError("File not found", status_code=404)
         markdown_data = storage.get_file_markdown(file_url) or {}
         chunk_sets = storage.list_file_chunk_sets(file_url)
@@ -585,7 +585,6 @@ def get_rag_file_preview(
             "url": file_info["url"],
             "title": file_info["title"],
             "original_filename": file_info.get("original_filename", ""),
-            "local_path": file_info.get("local_path", ""),
             "content_type": file_info.get("content_type", ""),
             "bytes": file_info.get("bytes", 0),
             "sha256": file_info.get("sha256", ""),
@@ -593,6 +592,7 @@ def get_rag_file_preview(
         }
         try:
             path, filename = _resolve_local_file_record(file_info)
+            projected_file_info["local_path"] = file_info["local_path"]
             _, media_type = _inline_preview_type(path, filename)
         except (FileWriteError, OSError):
             pass  # Keep Markdown, chunks and recorded metadata when an original cannot be previewed.

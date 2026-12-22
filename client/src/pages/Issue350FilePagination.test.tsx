@@ -9,7 +9,7 @@ const state = vi.hoisted(() => ({
     loadConversation: vi.fn(), createConversation: vi.fn(), removeConversation: vi.fn() },
 }));
 vi.mock("@/components/Layout", () => ({ useTranslation: () => ({ t: (key: string) => key === "chat.compare_selected_count" ? "{count} selected" : key }) }));
-vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ permissions: ["catalog.read", "catalog.write"], isLoading: false }) }));
+vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ permissions: ["catalog.read", "catalog.write", "ai.explain", "chat.query"], isLoading: false }) }));
 vi.mock("wouter", () => ({ useLocation: () => ["/knowledge/kb-350", vi.fn()], useRoute: () => [true, { kbId: state.kbId }] }));
 vi.mock("wouter/use-browser-location", () => ({ useHistoryState: () => null }));
 vi.mock("@/lib/navigation", async (original) => ({ ...await original<typeof import("@/lib/navigation")>(), useRawSearch: () => "" }));

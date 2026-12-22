@@ -12,6 +12,8 @@ const errorKeys: Record<string, string> = {
   CHAT_CONVERSATION_FAILED: "chat.error.conversation_failed",
   CHAT_AGENTIC_UNAVAILABLE: "chat.error.agentic_unavailable",
   CHAT_PROCESSING_FAILED: "chat.error.processing_failed",
+  CHAT_DOCUMENT_STALE: "chat.document_scope_changed",
+  CHAT_DOCUMENT_NOT_FOUND: "chat.document_content_unavailable",
   CHAT_DOCUMENT_EMPTY: "chat.document_content_unavailable",
   CHAT_DOCUMENT_SCOPE_MISMATCH: "chat.document_scope_changed",
   KB_EMBEDDING_MISMATCH: "chat.error.embedding_mismatch",

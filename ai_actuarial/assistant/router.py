@@ -41,6 +41,8 @@ async def api_assistant_query(
             ),
             timeout=REQUEST_SECONDS,
         )
+        if result.error_code == "QUOTA_EXCEEDED":
+            response.status_code = 429
         apply_session_update(response, request, session_update)
         return result
     except asyncio.TimeoutError:

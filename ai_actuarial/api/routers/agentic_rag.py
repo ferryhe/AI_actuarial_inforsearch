@@ -7,7 +7,7 @@ from typing import Mapping
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
-from ..deps import AuthContext, require_permissions
+from ..deps import AuthContext, require_permissions, restricted_kbs
 from ..services import chat as chat_service
 from ..services.agentic_rag import (
     AgenticRagError,
@@ -99,14 +99,21 @@ def _legacy_agentic_chat_payload(payload: dict[str, object]) -> dict[str, object
     return mapped
 
 
+def _restricted_sources(
+    request: Request,
+    auth: AuthContext = Depends(require_permissions("markdown.read")),
+) -> set[str]:
+    return restricted_kbs(request, auth)
+
+
 @router.post("/agentic-rag/search/summaries")
 def api_search_agentic_summaries(
     payload: dict[str, object],
     request: Request,
-    _auth: AuthContext = Depends(require_permissions("catalog.read")),
+    blocked: set[str] = Depends(_restricted_sources),
 ):
     try:
-        return search_ready_summaries(db_path=_db_path(request), payload=payload)
+        return search_ready_summaries(db_path=_db_path(request), payload=payload, blocked=blocked)
     except AgenticRagError as exc:
         return _error_response(exc)
 
@@ -115,10 +122,10 @@ def api_search_agentic_summaries(
 def api_search_agentic_titles(
     payload: dict[str, object],
     request: Request,
-    _auth: AuthContext = Depends(require_permissions("catalog.read")),
+    blocked: set[str] = Depends(_restricted_sources),
 ):
     try:
-        return search_ready_titles(db_path=_db_path(request), payload=payload)
+        return search_ready_titles(db_path=_db_path(request), payload=payload, blocked=blocked)
     except AgenticRagError as exc:
         return _error_response(exc)
 
@@ -127,10 +134,10 @@ def api_search_agentic_titles(
 def api_search_agentic_sections(
     payload: dict[str, object],
     request: Request,
-    _auth: AuthContext = Depends(require_permissions("catalog.read")),
+    blocked: set[str] = Depends(_restricted_sources),
 ):
     try:
-        return search_ready_sections(db_path=_db_path(request), payload=payload)
+        return search_ready_sections(db_path=_db_path(request), payload=payload, blocked=blocked)
     except AgenticRagError as exc:
         return _error_response(exc)
 
@@ -139,10 +146,12 @@ def api_search_agentic_sections(
 def api_search_agentic_formula_cards(
     payload: dict[str, object],
     request: Request,
-    _auth: AuthContext = Depends(require_permissions("catalog.read")),
+    blocked: set[str] = Depends(_restricted_sources),
 ):
     try:
-        return search_ready_formula_cards(db_path=_db_path(request), payload=payload)
+        return search_ready_formula_cards(
+            db_path=_db_path(request), payload=payload, blocked=blocked
+        )
     except AgenticRagError as exc:
         return _error_response(exc)
 
@@ -151,10 +160,12 @@ def api_search_agentic_formula_cards(
 def api_search_agentic_tables(
     payload: dict[str, object],
     request: Request,
-    _auth: AuthContext = Depends(require_permissions("catalog.read")),
+    blocked: set[str] = Depends(_restricted_sources),
 ):
     try:
-        return search_ready_structured_tables(db_path=_db_path(request), payload=payload)
+        return search_ready_structured_tables(
+            db_path=_db_path(request), payload=payload, blocked=blocked
+        )
     except AgenticRagError as exc:
         return _error_response(exc)
 
@@ -163,10 +174,12 @@ def api_search_agentic_tables(
 def api_search_agentic_calculation_terms(
     payload: dict[str, object],
     request: Request,
-    _auth: AuthContext = Depends(require_permissions("catalog.read")),
+    blocked: set[str] = Depends(_restricted_sources),
 ):
     try:
-        return search_ready_calculation_terms(db_path=_db_path(request), payload=payload)
+        return search_ready_calculation_terms(
+            db_path=_db_path(request), payload=payload, blocked=blocked
+        )
     except AgenticRagError as exc:
         return _error_response(exc)
 
@@ -175,10 +188,10 @@ def api_search_agentic_calculation_terms(
 def api_trace_agentic_relations(
     payload: dict[str, object],
     request: Request,
-    _auth: AuthContext = Depends(require_permissions("catalog.read")),
+    blocked: set[str] = Depends(_restricted_sources),
 ):
     try:
-        return trace_ready_relations(db_path=_db_path(request), payload=payload)
+        return trace_ready_relations(db_path=_db_path(request), payload=payload, blocked=blocked)
     except AgenticRagError as exc:
         return _error_response(exc)
 

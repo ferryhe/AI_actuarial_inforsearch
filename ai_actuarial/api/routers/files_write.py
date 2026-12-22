@@ -23,7 +23,7 @@ from ..services.files_write import (
 from ..services.import_batches import ImportBatchError, create_import_batch
 from ..services.ops_write import BridgeState, OpsWriteError, start_collection
 from ..services.read import FileListValidationError, parse_file_list_query
-from .read import _can_view_sensitive_file_fields
+from .read import _can_view_sensitive_file_fields, _check_document_membership
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -148,6 +148,7 @@ def api_download(
     _auth: AuthContext = Depends(require_permissions("files.download")),
 ):
     url = str(request.query_params.get("url", "") or "").strip()
+    _check_document_membership(request, _auth, url)
     try:
         path, filename = get_downloadable_file(db_path=_db_path(request), url=url)
         return FileResponse(path=path, filename=filename)
@@ -221,10 +222,11 @@ def api_export_full(
 @router.get("/rag/files/preview")
 def api_rag_files_preview(
     request: Request,
-    auth: AuthContext = Depends(require_permissions("files.read")),
+    auth: AuthContext = Depends(require_permissions("markdown.read")),
 ):
     file_url = str(request.query_params.get("file_url", "") or "").strip()
     chunk_set_id = str(request.query_params.get("chunk_set_id", "") or "").strip() or None
+    _check_document_membership(request, auth, file_url)
     try:
         return get_rag_file_preview(
             db_path=_db_path(request),
@@ -239,10 +241,11 @@ def api_rag_files_preview(
 @router.api_route("/rag/files/preview/raw", methods=["GET", "HEAD"])
 def api_rag_files_preview_raw(
     request: Request,
-    auth: AuthContext = Depends(require_permissions("files.read")),
+    auth: AuthContext = Depends(require_permissions("files.download")),
 ):
-    """Serve PDF/image bytes for authenticated inline preview, never as a download grant."""
+    """Serve PDF/image bytes inline for readers with download access."""
     file_url = str(request.query_params.get("file_url", "") or "").strip()
+    _check_document_membership(request, auth, file_url)
     try:
         path, filename, media_type = get_previewable_file(db_path=_db_path(request), url=file_url)
         logger.info(
@@ -269,9 +272,10 @@ def api_rag_files_preview_raw(
 def api_file_chunk_sets(
     file_url: str,
     request: Request,
-    _auth: AuthContext = Depends(require_permissions("files.read")),
+    _auth: AuthContext = Depends(require_permissions("markdown.read")),
 ):
     decoded_url = _decode_file_url_path(request, file_url, suffix="/chunk-sets")
+    _check_document_membership(request, _auth, decoded_url)
     try:
         return get_file_chunk_sets(db_path=_db_path(request), file_url=decoded_url)
     except FileWriteError as exc:

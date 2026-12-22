@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 from ai_actuarial.agent_runtime import Registry, RunContext, RunResult, ToolResult, run
 from ai_actuarial.agent_runtime.artifacts import ArtifactError, ArtifactStore
 from ai_actuarial.agent_runtime.contracts import AgentBudget
+from ai_actuarial.answer_policy import QuoteBudget, observe_copy
 from ai_actuarial.api import deps
 from ai_actuarial.api.deps import AuthContext, public_permissions_for_request
 from ai_actuarial.api.services import chat
@@ -231,7 +232,7 @@ class AssistantFeature:
                         "SELECT url FROM files WHERE url = ? AND deleted_at IS NULL",
                         (opened_file_url,),
                     ).fetchone()
-                    if file_row and "markdown.read" in initial_scopes & current_scopes:
+                    if file_row and "ai.explain" in initial_scopes & current_scopes:
                         facade = DocumentResearch(
                             storage, authorized_kbs=lambda: permitted_kbs(request, current)
                         )
@@ -309,6 +310,8 @@ class AssistantFeature:
             body_read_targets: set[tuple[str, str]] = set()
             requested_body_targets: set[tuple[str, str]] = set()
             body_evidence_kbs: dict[str, str] = {}
+            excerpts = []
+            quote_budget = QuoteBudget(full="markdown.read" in initial_scopes)
             help_citations: dict[str, HelpCitation] = {}
             source_citations: dict[str, SourceCitation] = {}
             resource_file_citations: dict[str, list[SourceCitation]] = {}
@@ -548,6 +551,8 @@ class AssistantFeature:
                                 documents[key] = facade._document(target)
                             document = documents[key]
                             body_evidence_kbs[evidence_id] = target.kb_id
+                            if section.get("excerpt"):
+                                excerpts.append(section["excerpt"])
                             if document is None:
                                 raise ValueError("Body source is no longer available")
                             if section.get("section_id") and (
@@ -602,10 +607,10 @@ class AssistantFeature:
                     required = (
                         {"chat.query", "catalog.read", "files.read"}
                         if key in found_targets
-                        else {"chat.query", "markdown.read"}
+                        else {"chat.query", "ai.explain"}
                     )
                     if key in body_read_targets:
-                        required.add("markdown.read")
+                        required.add("ai.explain")
                     if _identity(current) != initial_identity or not required <= scopes:
                         return None
                     facade = DocumentResearch(
@@ -641,7 +646,7 @@ class AssistantFeature:
                 verified_target = None
                 return None
 
-            chat_scopes = {"chat.query", "files.read", "markdown.read"}
+            chat_scopes = {"chat.query", "files.read", "ai.explain"}
             runtime = run(
                 message=message,
                 locale=locale,
@@ -665,6 +670,7 @@ class AssistantFeature:
                 site_context="the current AI Actuarial InfoSearch site and its permitted holdings",
                 can_render_evidence=lambda item: item in help_answers or item in resource_answers,
                 allow_chat=chat_scopes <= initial_scopes,
+                render_quote=quote_budget.preview,
             )
             if runtime.route_to_chat:
                 try:
@@ -941,6 +947,7 @@ class AssistantFeature:
                         verified_quote=None,
                     )
                 else:
+                    quote = quote_budget.take(quote)
                     publication_date = current_document.get("publication_date")
                     runtime = replace(
                         runtime,
@@ -1033,6 +1040,9 @@ class AssistantFeature:
                     still_authorized = (
                         _identity(current) == initial_identity
                         and required_scopes <= current_scopes
+                        and not (
+                            excerpts and quote_budget.full and "markdown.read" not in current_scopes
+                        )
                         and required_kbs <= set(permitted_kbs(request, current))
                         and (
                             opened_target is None
@@ -1285,6 +1295,8 @@ class AssistantFeature:
                 and runtime.error_code != "SCOPE_REVOKED"
             ):
                 response.answer = f"{partial_prefix}\n\n{response.answer}"
+            if excerpts and runtime.kind == "finish" and not quote_budget.full:
+                observe_copy(response.answer, excerpts)
             response.selected_target = verified_target.model_dump() if verified_target else None
             return Outcome(response, runtime, session_update)
         finally:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import logging
@@ -13,8 +14,16 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from itsdangerous import URLSafeSerializer
 
 from ai_actuarial.ai_runtime import infer_embedding_dimension, resolve_ai_function_runtime
+from ai_actuarial.answer_policy import current_usage, project_answer
+from ai_actuarial.answer_policy import references as evidence_rows
+from ai_actuarial.api import deps
 from ai_actuarial.api.client_ip import client_ip
-from ai_actuarial.api.deps import AuthContext, _decode_request_sessions
+from ai_actuarial.api.deps import (
+    AuthContext,
+    _decode_request_sessions,
+    effective_permissions,
+    restricted_kbs,
+)
 from ai_actuarial.chatbot.prompts import build_full_prompt
 from ai_actuarial.config import settings
 from ai_actuarial.kb_status import classify_kb_status
@@ -228,41 +237,160 @@ def _reference_display_name(reference: Mapping[str, Any], fallback: str = "Docum
     )
 
 
-def _canonicalize_file_references(storage: Storage, references: list[dict[str, Any]]) -> None:
-    """Refresh mutable catalog names for a response in one files query."""
+def _visible_index_references(storage, pending):
+    """Check native chunks in one batch, including Ready hits whose text is only a snippet."""
+    from ai_actuarial.report_material_site import read_chunk_versions
+
+    archived = {chunk for ref, _, chunk, _ in pending if ref.get("original_version")}
+    rows = storage._conn.execute(
+        """
+        SELECT b.kb_id, b.file_url, g.chunk_id, s.markdown_hash,
+               CASE WHEN g.chunk_id = ANY(?::text[]) THEN g.content END AS original
+        FROM global_chunks g
+        JOIN file_chunk_sets s ON s.chunk_set_id=g.chunk_set_id AND s.status='ready'
+        JOIN kb_chunk_bindings b ON b.chunk_set_id=s.chunk_set_id AND b.file_url=s.file_url
+        WHERE b.binding_mode='pin' AND g.chunk_id=ANY(?::text[]) AND b.kb_id=ANY(?::text[])
+        """,
+        (
+            list(archived),
+            list({chunk for _, _, chunk, _ in pending}),
+            list({ref["kb_id"] for ref, _, _, _ in pending}),
+        ),
+    ).fetchall()
+    bound = {(kb, url, chunk): (digest, body) for kb, url, chunk, digest, body in rows}
+    originals = {(url, chunk, body) for (_, url, chunk), (_, body) in bound.items() if body}
+    proven = (
+        read_chunk_versions(storage.database, originals, connection=storage._conn)
+        if originals
+        else {}
+    )
+    visible = set()
+    for ref, url, chunk, current_digest in pending:
+        indexed_digest, body = bound.get((ref["kb_id"], url, chunk), (None, None))
+        version = ref.get("original_version")
+        if not version:
+            # Missing optional archive metadata alone does not invalidate an ordinary result.
+            if not indexed_digest or indexed_digest == current_digest:
+                visible.add(id(ref))
+            continue
+        if not body or proven.get((url, chunk, body)) != version:
+            continue
+        excerpt = ref.get("content") or ref.get("quote")
+        if excerpt and excerpt not in body:
+            # Ready also emits a whitespace-normalized, bounded section preview.
+            from ai_actuarial.agentic_rag.ready_data_tools import _text_snippet
+
+            if ref["chunk_id"] == chunk or excerpt != _text_snippet(body):
+                continue
+        visible.add(id(ref))
+    return visible
+
+
+def _canonicalize_file_references(
+    storage: Storage,
+    references: list[dict[str, Any]],
+    *,
+    blocked: set[str] | None = None,
+    document_versions: Mapping[int, list] | None = None,
+    full: bool = False,
+) -> tuple[set[int], set[int]]:
+    """Refresh names once and distinguish denied references from withdrawn public sources."""
     prepared: list[tuple[dict[str, Any], str]] = []
     file_urls: list[str] = []
     seen_urls: set[str] = set()
+    versioned_urls = set()
     for reference in references:
         if not isinstance(reference, dict):
             continue
         file_url = _file_lookup_url(reference.get("file_url") or reference.get("source_url"))
         prepared.append((reference, file_url))
+        if document_versions and id(reference) in document_versions:
+            versioned_urls.add(file_url)
         if file_url and file_url not in seen_urls:
             seen_urls.add(file_url)
             file_urls.append(file_url)
 
-    current_files: dict[str, tuple[Any, Any]] = {}
+    current_files = {}
+    pending = []
+    visible = set()
+    denied = set()
     if file_urls:
         rows = storage._conn.execute(
             """
-            SELECT url, title, original_filename
-            FROM files
-            WHERE url = ANY(?::text[])
-              AND deleted_at IS NULL
+            SELECT f.url, f.title, f.original_filename, f.local_path, f.sha256,
+                   ARRAY(SELECT kb_id FROM rag_kb_files WHERE file_url=f.url) AS kbs,
+                   coalesce(nullif(c.file_sha256,''), c.sha256) AS catalog_sha,
+                   nullif(c.bilingual_metadata_json,'')::jsonb -> 'hub_enrichment' AS enrichment,
+                   f.deleted_at,
+                   CASE WHEN f.url = ANY(?::text[])
+                        THEN encode(sha256(convert_to(c.markdown_content, 'UTF8')), 'hex')
+                   END AS markdown_sha
+            FROM files f LEFT JOIN catalog_items c ON c.file_url=f.url
+            WHERE f.url = ANY(?::text[])
             """,
-            (file_urls,),
+            (list(versioned_urls), file_urls),
         ).fetchall()
-        current_files = {str(row[0]): (row[1], row[2]) for row in rows}
+        current_files = {row["url"]: row for row in rows}
 
     for reference, file_url in prepared:
         existing_title = _valid_file_name(reference.get("title"))
         existing_filename = _valid_file_name(reference.get("filename"))
         basename = _file_url_basename(file_url)
         current = current_files.get(file_url)
+        # Keep membership for access checks even when a file was soft-deleted.
+        members = current["kbs"] if current else []
+        if current and current["deleted_at"] is not None:
+            current = None
+        if blocked is not None:
+            kb = reference.get("kb_id")
+            version = reference.get("original_version") or {}
+            if kb in blocked or (members and set(members) <= blocked):
+                denied.add(id(reference))
+                permitted = False
+            elif not file_url:
+                # Old messages and pasted text can have no site identifier.
+                permitted = not kb or kb == "document_explanation"
+            elif current is None:
+                permitted = False
+            else:
+                raw = current["sha256"]
+                enrichment = current["enrichment"] or {}
+                permitted = (
+                    bool(current["local_path"])
+                    and (not current["catalog_sha"] or raw == current["catalog_sha"])
+                    and (not kb or kb == "document_explanation" or kb in members)
+                )
+                if permitted:
+                    current_version = not version or (
+                        version.get("raw_sha256") == raw
+                        and all(
+                            version.get(k) == enrichment.get(k)
+                            for k in ("content_version_id", "markdown_sha256")
+                        )
+                    )
+                    chunk = str(reference.get("chunk_id") or "").removeprefix(file_url + "#")
+                    digest = enrichment.get("markdown_sha256")
+                    if (
+                        kb
+                        and kb != "document_explanation"
+                        and chunk.startswith("cs_")
+                        and ((full and not current_version) or (not version and digest))
+                    ):
+                        pending.append((reference, file_url, chunk, digest))
+                        permitted = False
+                    else:
+                        permitted = current_version
+                if permitted and document_versions and id(reference) in document_versions:
+                    permitted = document_versions[id(reference)] == [
+                        raw,
+                        current["markdown_sha"],
+                        enrichment.get("content_version_id"),
+                    ]
+            if permitted:
+                visible.add(id(reference))
         if current is not None:
-            current_title = _valid_file_name(current[0])
-            current_filename = _valid_file_name(current[1])
+            current_title = _valid_file_name(current["title"])
+            current_filename = _valid_file_name(current["original_filename"])
             reference["title"] = current_title
             reference["filename"] = current_filename or basename or existing_filename
         elif file_url:
@@ -271,6 +399,9 @@ def _canonicalize_file_references(storage: Storage, references: list[dict[str, A
         else:
             reference["title"] = existing_title
             reference["filename"] = existing_filename
+    if pending:
+        visible.update(_visible_index_references(storage, pending))
+    return visible, denied
 
 
 def _chunks_for_llm(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -296,19 +427,11 @@ def _resolve_chat_user(request, auth: AuthContext) -> tuple[str, SessionUpdate |
 
     _cookie_values, session_payloads = _decode_request_sessions(request)
     session_data = next(
-        (
-            payload
-            for payload in session_payloads
-            if payload.get("auth_subject") or payload.get("guest_chat_user_id")
-        ),
+        (payload for payload in session_payloads if payload.get("guest_chat_user_id")),
         {},
     )
-    session_subject = _normalize_text(session_data.get("auth_subject"))
-    if session_subject:
-        return f"user:{session_subject}", None
-
     guest_id = _normalize_text(session_data.get("guest_chat_user_id"))
-    if guest_id:
+    if guest_id.startswith("guest:"):
         return guest_id, None
 
     guest_id = f"guest:{uuid.uuid4().hex[:16]}"
@@ -336,6 +459,106 @@ def apply_session_update(response, request, session_update: SessionUpdate | None
         path=getattr(request.app.state, "fastapi_session_cookie_path", "/") or "/",
         domain=getattr(request.app.state, "fastapi_session_cookie_domain", None) or None,
     )
+
+
+def _trace_summary(trace):
+    return [
+        {
+            key: entry[key]
+            for key in ("tool_name", "status", "result_count")
+            if key in entry and isinstance(entry[key], (str, int))
+        }
+        for entry in evidence_rows(trace)
+    ]
+
+
+def _project_history_metadata(metadata, *, full: bool, blocked: set[str], message: bool = False):
+    if not isinstance(metadata, dict):
+        return
+    metadata.pop("document_versions", None)
+    if metadata.get("kb_id") in blocked:
+        metadata["kb_id"] = None
+    if isinstance(metadata.get("kb_ids"), list):
+        metadata["kb_ids"] = [kb for kb in metadata["kb_ids"] if kb not in blocked]
+    if not full:
+        metadata.pop("document_content", None)
+        metadata.pop("citations", None)
+        if not message:
+            metadata.pop("retrieved_blocks", None)
+        if "tool_trace" in metadata:
+            metadata["tool_trace"] = _trace_summary(metadata["tool_trace"])
+        for key in ("document_scope", "document_sources"):
+            if key in metadata:
+                metadata[key] = _document_scope_sources(metadata[key])[0]
+        if "retry_request" in metadata:
+            retry = metadata["retry_request"]
+            metadata["retry_request"] = _turn_metadata(
+                retry if isinstance(retry, dict) else {}, "failed"
+            )["retry_request"]
+
+
+def _remove_withdrawn_quotes(text, spans, visible_indices):
+    # Indices address this turn's saved block order, before filtering retired evidence.
+    position = 0
+    kept = []
+    for start, end, indices in spans:
+        if visible_indices.isdisjoint(indices):
+            kept.append(text[position:start])
+            position = end
+    return "".join(kept) + text[position:]
+
+
+def _project_history(storage, messages, *, full: bool, blocked: set[str]):
+    prepared = []
+    refs = []
+    document_versions = {}
+    for message in messages:
+        meta = message.get("metadata")
+        versions = meta.get("document_versions") if isinstance(meta, dict) else None
+        _project_history_metadata(meta, full=full, blocked=blocked, message=True)
+        citations = evidence_rows(message.get("citations"))
+        blocks = evidence_rows(meta.get("retrieved_blocks")) if isinstance(meta, dict) else []
+        if isinstance(versions, dict):
+            # Different answers in one conversation can cite different versions of the same URL.
+            for ref in (*citations, *blocks):
+                url = ref.get("file_url")
+                if ref.get("kb_id") == "document_explanation" and url in versions:
+                    document_versions[id(ref)] = versions[url]
+        refs.extend(citations)
+        refs.extend(blocks)
+        prepared.append((message, meta or {}, citations, blocks))
+    visible, denied = _canonicalize_file_references(
+        storage, refs, blocked=blocked, document_versions=document_versions, full=full
+    )
+    for message, meta, citations, blocks in prepared:
+        spans = meta.pop("quote_spans", None)
+        withdrawn = [ref for ref in (*blocks, *citations) if id(ref) not in visible]
+        if withdrawn:
+            if "tool_trace" in meta:
+                meta["tool_trace"] = _trace_summary(meta["tool_trace"])
+            if message.get("role") == "assistant":
+                if any(id(ref) in denied for ref in withdrawn):
+                    message["content"] = ""
+                elif spans:
+                    kept = {i for i, ref in enumerate(blocks or citations) if id(ref) in visible}
+                    message["content"] = _remove_withdrawn_quotes(message["content"], spans, kept)
+            citations = [ref for ref in citations if id(ref) in visible]
+            blocks = [ref for ref in blocks if id(ref) in visible]
+        content, citations, blocks = project_answer(
+            message.get("content") if message.get("role") == "assistant" else "",
+            citations,
+            blocks,
+            full=full,
+            fallback=meta.get("synthesis_source") == "deterministic_fallback",
+            withdrawn=() if spans else withdrawn,
+        )
+        if message.get("role") == "assistant":
+            message["content"] = content
+        if message.get("citations") is not None:
+            message["citations"] = citations
+        if "retrieved_blocks" in meta:
+            meta["retrieved_blocks"] = blocks
+    return messages
 
 
 def list_conversations(
@@ -370,6 +593,13 @@ def list_conversations(
             }
             for row in rows
         ]
+        blocked = restricted_kbs(request, auth)
+        for conversation in conversations:
+            _project_history_metadata(
+                conversation["metadata"], full="markdown.read" in auth.permissions, blocked=blocked
+            )
+            if conversation["kb_id"] in blocked:
+                conversation["kb_id"] = None
         return {"success": True, "data": {"conversations": conversations}}, session_update
     finally:
         storage.close()
@@ -382,9 +612,11 @@ def create_conversation(
         raise ChatApiError("Invalid JSON body", status_code=400)
     mode = _normalize_text(payload.get("mode") or "expert").lower()
     if mode not in VALID_CHAT_MODES:
-        raise ChatApiError(f"Invalid mode '{mode}'", status_code=400)
+        raise ChatApiError("Invalid mode", status_code=400)
     kb_id = _normalize_text(payload.get("kb_id")) or None
     metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else None
+    if metadata:
+        metadata.pop("document_versions", None)
 
     user_id, session_update = _resolve_chat_user(request, auth)
     storage = Storage(db_path)
@@ -501,24 +733,12 @@ def get_conversation_detail(
             for row in message_rows
         ]
         _backfill_retrieval_indicators(messages)
-        references: list[dict[str, Any]] = []
-        for chat_message in messages:
-            citations = chat_message.get("citations")
-            if isinstance(citations, list):
-                references.extend(item for item in citations if isinstance(item, dict))
-            metadata = chat_message.get("metadata")
-            if not isinstance(metadata, dict):
-                continue
-            retrieved_blocks = metadata.get("retrieved_blocks")
-            if isinstance(retrieved_blocks, str):
-                try:
-                    retrieved_blocks = json.loads(retrieved_blocks)
-                except (TypeError, ValueError):
-                    retrieved_blocks = []
-                metadata["retrieved_blocks"] = retrieved_blocks
-            if isinstance(retrieved_blocks, list):
-                references.extend(item for item in retrieved_blocks if isinstance(item, dict))
-        _canonicalize_file_references(storage, references)
+        blocked = restricted_kbs(request, auth)
+        full = "markdown.read" in auth.permissions
+        _project_history_metadata(conversation["metadata"], full=full, blocked=blocked)
+        if conversation["kb_id"] in blocked:
+            conversation["kb_id"] = None
+        _project_history(storage, messages, full=full, blocked=blocked)
         return {
             "success": True,
             "data": {"conversation": conversation, "messages": messages},
@@ -683,7 +903,9 @@ def list_knowledge_bases(*, db_path: str, auth: AuthContext | None = None) -> di
         storage.close()
 
 
-def list_available_documents(*, db_path: str, query: Mapping[str, Any]) -> dict[str, Any]:
+def list_available_documents(
+    *, db_path: str, query: Mapping[str, Any], blocked: set[str] | None = None
+) -> dict[str, Any]:
     try:
         limit = min(100, max(1, int(query.get("limit", 50))))
         offset = max(0, int(query.get("offset", 0)))
@@ -707,6 +929,10 @@ def list_available_documents(*, db_path: str, query: Mapping[str, Any]) -> dict[
             "c.markdown_content != ''",
         ]
         params: list[Any] = []
+        if blocked:
+            where_parts.append("""NOT EXISTS (SELECT 1 FROM rag_kb_files k WHERE k.file_url=f.url
+                GROUP BY k.file_url HAVING bool_and(k.kb_id = ANY(?::text[])))""")
+            params.append(list(blocked))
         if categories:
             category_clauses = []
             for category in categories:
@@ -809,7 +1035,14 @@ def _chat_quota_role(token: dict[str, Any]) -> str:
     return role or "anonymous"
 
 
+def _record_chat_usage_identity(auth: AuthContext) -> None:
+    metrics = current_usage.get()
+    if metrics is not None:
+        metrics.anonymous = not bool(auth.token)
+
+
 def _enforce_chat_quota(*, storage: Storage, request, auth: AuthContext) -> None:
+    _record_chat_usage_identity(auth)
     token = auth.token or {}
     email_user = token.get("_email_user") if isinstance(token, dict) else None
     role = _chat_quota_role(token) if isinstance(token, dict) else "anonymous"
@@ -1246,7 +1479,7 @@ def _document_scope_sources(value: Any) -> tuple[list[dict[str, str]], bool]:
             invalid = True
             continue
         file_url, omitted = _bounded_document_source_url(item.get("file_url"))
-        if omitted or not file_url:
+        if not isinstance(item.get("file_url"), str) or omitted or not file_url:
             invalid = True
             continue
         if file_url in seen_urls:
@@ -1287,6 +1520,69 @@ def _document_scope_matches(left: list[Mapping[str, Any]], right: list[Mapping[s
     return len(left) == len(right) and _document_scope_urls(left) == _document_scope_urls(right)
 
 
+def _source_error(status: int, code: str, message: str) -> ChatApiError:
+    return ChatApiError(
+        message,
+        status_code=status,
+        payload={"success": False, "code": code, "error": message, "retryable": status == 422},
+    )
+
+
+def _resolve_document_sources(storage, scope, versions, blocked):
+    from ai_actuarial.report_material_site import VISIBLE, has_bound_hub_original
+
+    rows = storage._conn.execute(
+        f"""SELECT f.url, f.sha256, f.title, f.original_filename, c.markdown_content,
+                   c.markdown_source, coalesce(nullif(c.file_sha256, ''),c.sha256) AS catalog_sha,
+                   nullif(c.bilingual_metadata_json,'')::jsonb -> 'hub_enrichment' AS enrichment,
+                   ARRAY(SELECT kb_id FROM rag_kb_files WHERE file_url=f.url) AS kbs
+            FROM files f LEFT JOIN catalog_items c ON c.file_url=f.url
+            WHERE {VISIBLE} AND f.url = ANY(?::text[])""",
+        ([source["file_url"] for source in scope],),
+    ).fetchall()
+    current = {row["url"]: dict(row) for row in rows}
+    sources = []
+    bound = {}
+    for source in scope:
+        url = source["file_url"]
+        row = current.get(url)
+        if not row or (row["kbs"] and set(row["kbs"]) <= blocked):
+            raise _source_error(404, "CHAT_DOCUMENT_NOT_FOUND", "Document not found.")
+        content = row["markdown_content"] or ""
+        if not content.strip():
+            raise _source_error(
+                422, "CHAT_DOCUMENT_EMPTY", "The selected document has no usable Markdown content."
+            )
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        enrichment = row["enrichment"] or {}
+        version = [row["sha256"], digest, enrichment.get("content_version_id")]
+        hub_article = "content_version_id" in enrichment
+        # The editor revises local Markdown without changing the archived Hub text.
+        manual = row["markdown_source"] == "manual"
+        if (
+            not row["sha256"]
+            or row["catalog_sha"] != row["sha256"]
+            or (url in versions and versions[url] != version)
+            or (hub_article and not manual and enrichment.get("markdown_sha256") != digest)
+            or (hub_article and not has_bound_hub_original(storage, url, row["sha256"], enrichment))
+        ):
+            raise _source_error(
+                409,
+                "CHAT_DOCUMENT_STALE",
+                "The document changed. Select the current version again.",
+            )
+        bound[url] = version
+        sources.append(
+            {
+                "file_url": url,
+                "title": row["title"],
+                "filename": row["original_filename"],
+                "content": content,
+            }
+        )
+    return sources, bound
+
+
 def _save_conversation_document_scope(
     storage: Storage,
     *,
@@ -1296,6 +1592,8 @@ def _save_conversation_document_scope(
 ) -> dict[str, Any]:
     updated = dict(metadata) if isinstance(metadata, dict) else {}
     updated["document_scope"] = sources
+    if not sources:
+        updated.pop("document_versions", None)
     storage._conn.execute(
         "UPDATE conversations SET metadata = ? WHERE conversation_id = ?",
         (json.dumps(updated), conversation_id),
@@ -1522,6 +1820,8 @@ def _turn_metadata(
             "document_sources": document_sources,
         },
     }
+    if isinstance(payload.get("document_scope_from"), list):
+        metadata["retry_request"]["document_scope_from"] = payload["document_scope_from"]
     if code:
         metadata["error_code"] = code
     if retryable is not None:
@@ -1649,10 +1949,10 @@ def query_chat(
         raise ChatApiError("Message is required", status_code=400)
     mode = _normalize_text(payload.get("mode") or "expert").lower()
     if mode not in VALID_CHAT_MODES:
-        raise ChatApiError(f"Invalid mode '{mode}'", status_code=400)
+        raise ChatApiError("Invalid mode", status_code=400)
     requested_rag_mode = _normalize_text(payload.get("rag_mode") or "standard").lower()
     if requested_rag_mode not in {"standard", "agentic"}:
-        raise ChatApiError(f"Invalid rag_mode '{requested_rag_mode}'", status_code=400)
+        raise ChatApiError("Invalid rag_mode", status_code=400)
     rag_mode = requested_rag_mode
     fallback_reason: str | None = None
     fallback_kb_id: str | None = None
@@ -1668,6 +1968,12 @@ def query_chat(
     document_file_url = _normalize_text(payload.get("document_file_url"))
     raw_document_sources = payload.get("document_sources")
     document_sources = raw_document_sources if isinstance(raw_document_sources, list) else []
+    if "document_sources" in payload and not isinstance(raw_document_sources, list):
+        raise ChatApiError("Invalid document_sources.", status_code=400)
+    if "document_file_url" in payload and (
+        not isinstance(payload["document_file_url"], str) or not document_file_url
+    ):
+        raise ChatApiError("A document identifier is required.", status_code=400)
     if len(document_sources) > MAX_DOCUMENT_SOURCES:
         raise ChatApiError("Too many files selected; choose up to 3.", status_code=400)
     document_scope_supplied = "document_scope" in payload
@@ -1693,19 +1999,41 @@ def query_chat(
         raise ChatApiError(
             "Agentic RAG cannot be combined with direct document context", status_code=400
         )
-    has_document_content = (
-        all(
-            isinstance(source, Mapping) and _normalize_text(source.get("content"))
-            for source in document_sources
-        )
-        if document_sources
-        else bool(document_content)
-    )
     request_scope_sources, request_scope_invalid = _document_scope_from_request(payload)
-    direct_document_requested = bool(
-        document_content or document_sources or document_file_url or requested_document_scope
-    )
+    if request_scope_invalid or (
+        document_file_url and request_scope_sources[0]["file_url"] != document_file_url
+    ):
+        raise ChatApiError("Invalid or conflicting document identifiers.", status_code=400)
     agentic_kb_id = _selected_agentic_kb_id(kb_ids) if rag_mode == "agentic" else None
+    permissions = effective_permissions(request, auth)
+    can_explain = "ai.explain" in permissions
+    full = "markdown.read" in permissions
+    blocked = restricted_kbs(request, auth)
+    explicit_kbs = kb_ids if isinstance(kb_ids, list) else [kb_ids] if kb_ids else []
+    if "chat.query" not in permissions or (
+        not can_explain
+        and (explicit_kbs or agentic_kb_id or request_scope_sources or requested_document_scope)
+    ):
+        raise _source_error(403 if auth.token else 401, "CHAT_FORBIDDEN", "Permission required.")
+    if any(_normalize_text(kb) in blocked for kb in explicit_kbs):
+        raise _source_error(404, "CHAT_KB_UNAVAILABLE", "Knowledge base not found.")
+
+    def recheck_access():
+        current = auth
+        if auth.token and hasattr(getattr(request, "state", None), "auth_context"):
+            del request.state.auth_context
+            current = deps.get_auth_context(request)
+        if (
+            any(
+                (current.token or {}).get(key) != (auth.token or {}).get(key)
+                for key in ("id", "subject", "_email_user_id")
+            )
+            or not permissions <= effective_permissions(request, current)
+            or restricted_kbs(request, current) - blocked
+        ):
+            raise _source_error(
+                403 if current.token else 401, "CHAT_FORBIDDEN", "Permission required."
+            )
 
     modules = _full_chat_modules()
 
@@ -1715,8 +2043,6 @@ def query_chat(
     user_message_id: str | None = None
     exceptions = modules["exceptions"]
     try:
-        if prepaid_session is None:
-            _enforce_chat_quota(storage=storage, request=request, auth=auth)
         config_error: ValueError | SitesConfigError | None = None
         config_class = modules["config"].ChatbotConfig
         load_unvalidated = getattr(config_class, "load_unvalidated", None)
@@ -1760,6 +2086,7 @@ def query_chat(
                 fallback_kb_id = agentic_kb_id
                 fallback_membership_filter_applied = fallback_reason == "hard_stale"
 
+        conversation_metadata = {}
         if conversation_manager is None:
             conversation_id = None
         elif conversation_id:
@@ -1768,36 +2095,18 @@ def query_chat(
                 raise ChatApiError("Conversation not found", status_code=404)
             if conversation.get("user_id") != user_id:
                 raise ChatApiError("Access denied", status_code=403)
+            if isinstance(conversation.get("metadata"), dict):
+                conversation_metadata = conversation["metadata"]
         else:
-            primary_kb = None
-            if agentic_kb_id:
-                primary_kb = agentic_kb_id
-            elif isinstance(kb_ids, list) and kb_ids:
-                primary_kb = _normalize_text(kb_ids[0]) or None
-            elif isinstance(kb_ids, str) and kb_ids not in {"auto", "all"}:
-                primary_kb = _normalize_text(kb_ids) or None
-            conversation_id = conversation_manager.create_conversation(
-                user_id=user_id,
-                kb_id=primary_kb,
-                mode=mode,
-                metadata={
-                    "kb_ids": kb_ids,
-                    "mode": mode,
-                    "rag_mode": rag_mode,
-                    "requested_rag_mode": requested_rag_mode,
-                    "effective_rag_mode": rag_mode,
-                    "fallback_reason": fallback_reason,
-                    "fallback_kb_id": fallback_kb_id,
-                },
-            )
-
-        conversation = (
-            conversation_manager.get_conversation(conversation_id) if conversation_manager else None
-        ) or {}
-        conversation_metadata = conversation.get("metadata")
-        conversation_metadata = (
-            conversation_metadata if isinstance(conversation_metadata, dict) else {}
-        )
+            conversation_metadata = {
+                "kb_ids": kb_ids,
+                "mode": mode,
+                "rag_mode": rag_mode,
+                "requested_rag_mode": requested_rag_mode,
+                "effective_rag_mode": rag_mode,
+                "fallback_reason": fallback_reason,
+                "fallback_kb_id": fallback_kb_id,
+            }
         stored_scope_present = "document_scope" in conversation_metadata
         stored_scope: list[dict[str, str]] = []
         stored_scope_invalid = False
@@ -1811,13 +2120,18 @@ def query_chat(
             effective_document_scope = requested_document_scope or []
             if effective_document_scope:
                 scope_switch = payload.get("document_scope_switch") is True
+                if scope_switch and "document_scope_from" in payload:
+                    # A failed switch can be resumed only while the original selection still holds.
+                    scope_mismatch = payload["document_scope_from"] != [
+                        item["file_url"] for item in stored_scope
+                    ]
                 if (
                     stored_scope_present
                     and not scope_switch
                     and not _document_scope_matches(stored_scope, effective_document_scope)
                 ):
                     scope_mismatch = True
-                if document_content or document_sources or document_file_url:
+                if request_scope_sources:
                     scope_mismatch = scope_mismatch or bool(
                         request_scope_invalid
                         or not _document_scope_matches(
@@ -1828,7 +2142,7 @@ def query_chat(
                 effective_document_scope = []
             elif stored_scope:
                 effective_document_scope = stored_scope
-                if document_content or document_sources or document_file_url:
+                if request_scope_sources:
                     scope_mismatch = bool(
                         request_scope_invalid
                         or not _document_scope_matches(stored_scope, request_scope_sources)
@@ -1837,7 +2151,7 @@ def query_chat(
                 scope_mismatch = True
         elif stored_scope:
             effective_document_scope = stored_scope
-            if document_content or document_sources or document_file_url:
+            if request_scope_sources:
                 scope_mismatch = bool(
                     request_scope_invalid
                     or not _document_scope_matches(stored_scope, request_scope_sources)
@@ -1852,45 +2166,130 @@ def query_chat(
                 "Agentic RAG cannot be combined with direct document context", status_code=400
             )
 
+        if effective_document_scope and not can_explain:
+            raise _source_error(
+                403 if auth.token else 401, "CHAT_FORBIDDEN", "Permission required."
+            )
         turn_payload = dict(payload)
+        turn_payload.pop("document_scope_from", None)
         turn_payload["document_scope"] = effective_document_scope
+        source_error = None
+        bound = {}
+        if scope_mismatch:
+            source_error = _source_error(
+                409,
+                "CHAT_DOCUMENT_SCOPE_MISMATCH",
+                "The supplied document content does not match this conversation's document scope.",
+            )
+        elif stored_scope_invalid and not (
+            document_scope_clear
+            or (requested_document_scope and payload.get("document_scope_switch") is True)
+        ):
+            source_error = _source_error(400, "CHAT_DOCUMENT_INVALID", "Select the document again.")
+        elif effective_document_scope:
+            versions = conversation_metadata.get("document_versions") or {}
+            if requested_document_scope and payload.get("document_scope_switch") is True:
+                versions = {}
+            try:
+                document_sources, bound = _resolve_document_sources(
+                    storage, effective_document_scope, versions, blocked
+                )
+            except ChatApiError as exc:
+                source_error = exc
+
+        direct_document = bool(
+            document_content
+            or document_sources
+            or document_file_url
+            or effective_document_scope
+            or stored_scope_invalid
+        )
+        validated = source_error is None and config_error is None
+        conversation_history = []
+        if validated and conversation_manager is not None and conversation_id:
+            conversation_manager.project_history = lambda messages: _project_history(
+                storage, messages, full=full, blocked=blocked
+            )
+            conversation_history = conversation_manager.get_context(conversation_id)
+        chunks: list[dict[str, Any]] = []
+        context_notice: dict[str, Any] = {
+            "context_truncated": False,
+            "original_chars": 0,
+            "used_chars": 0,
+            "max_chars": MAX_DOCUMENT_CONTEXT_CHARS,
+            "truncated_sources": [],
+        }
+        prompt_history = conversation_history
+        llm_client = None
+        if direct_document and validated:
+            if effective_document_scope:
+                document_content = ""
+            llm_client = modules["llm"].LLMClient(config, storage=storage)
+            budget_sources = [
+                dict(source) for source in document_sources if isinstance(source, Mapping)
+            ] or [
+                {
+                    "content": document_content,
+                    "filename": document_filename,
+                    "title": document_title,
+                    "file_url": document_file_url,
+                }
+            ]
+            if not effective_document_scope:
+                _canonicalize_file_references(storage, budget_sources)
+            chunks, context_notice, prompt_history = _prepare_budgeted_document_chunks(
+                llm_client=llm_client,
+                config=config,
+                query=message,
+                mode=mode,
+                conversation_history=prompt_history,
+                document_content=document_content,
+                document_filename=document_filename,
+                document_file_url=document_file_url,
+                document_sources=budget_sources,
+                document_title=document_title,
+            )
+            logger.info(
+                "Direct document prompt budget original_chars=%s used_chars=%s active_model=%s "
+                "estimated_prompt_tokens=%s output_reserve=%s max_context_tokens=%s",
+                context_notice["original_chars"],
+                context_notice["used_chars"],
+                context_notice["active_model"],
+                context_notice["estimated_prompt_tokens"],
+                context_notice["output_reserve"],
+                context_notice["max_context_tokens"],
+            )
+
+        # Record failed selections for retry, but never debit them. A denied quota must
+        # leave the conversation and its selected scope untouched.
+        if prepaid_session is None:
+            if validated and (not direct_document or chunks):
+                _enforce_chat_quota(storage=storage, request=request, auth=auth)
+            else:
+                _record_chat_usage_identity(auth)
         if conversation_manager is not None:
+            if not conversation_id:
+                primary_kb = agentic_kb_id
+                if not primary_kb and isinstance(kb_ids, list) and kb_ids:
+                    primary_kb = _normalize_text(kb_ids[0]) or None
+                elif not primary_kb and isinstance(kb_ids, str) and kb_ids not in {"auto", "all"}:
+                    primary_kb = _normalize_text(kb_ids) or None
+                conversation_id = conversation_manager.create_conversation(
+                    user_id=user_id,
+                    kb_id=primary_kb,
+                    mode=mode,
+                    metadata=conversation_metadata,
+                )
             user_message_id = conversation_manager.add_message(
                 conversation_id,
                 "user",
                 message,
                 metadata=_turn_metadata(turn_payload, "pending"),
             )
-        if scope_mismatch:
-            raise ChatApiError(
-                "The supplied document content does not match this conversation's document scope.",
-                status_code=409,
-                payload={
-                    "success": False,
-                    "code": "CHAT_DOCUMENT_SCOPE_MISMATCH",
-                    "error": "The supplied document content does not match this conversation's document scope.",
-                    "retryable": False,
-                    "data": {
-                        "conversation_id": conversation_id,
-                        "message_id": user_message_id,
-                    },
-                },
-            )
-        if stored_scope_invalid and not document_scope_supplied:
-            raise ChatApiError(
-                "The selected document has no usable Markdown content.",
-                status_code=422,
-                payload={
-                    "success": False,
-                    "code": "CHAT_DOCUMENT_EMPTY",
-                    "error": "The selected document has no usable Markdown content.",
-                    "retryable": True,
-                    "data": {
-                        "conversation_id": conversation_id,
-                        "message_id": user_message_id,
-                    },
-                },
-            )
+        if source_error is not None:
+            raise source_error
+        if effective_document_scope:
+            conversation_metadata["document_versions"] = bound
         if conversation_manager and (
             document_scope_supplied or effective_document_scope or stored_scope_present
         ):
@@ -1900,38 +2299,19 @@ def query_chat(
                 metadata=conversation_metadata,
                 sources=effective_document_scope,
             )
-        direct_document_requested = bool(
-            document_content
-            or document_sources
-            or document_file_url
-            or effective_document_scope
-            or stored_scope_invalid
-        )
         if config_error is not None:
             logger.warning(
                 "Chat provider configuration failure config_error_type=%s",
                 type(config_error).__name__,
             )
             raise _provider_configuration_error() from config_error
-        conversation_history = (
-            conversation_manager.get_context(conversation_id) if conversation_manager else []
-        )
-        if direct_document_requested and not has_document_content:
-            raise ChatApiError(
-                "The selected document has no usable Markdown content.",
-                status_code=422,
-                payload={
-                    "success": False,
-                    "code": "CHAT_DOCUMENT_EMPTY",
-                    "error": "The selected document has no usable Markdown content.",
-                    "retryable": True,
-                    "data": {
-                        "conversation_id": conversation_id,
-                        "message_id": user_message_id,
-                    },
-                },
+        if direct_document and not chunks:
+            raise _source_error(
+                422,
+                "CHAT_CONTEXT_TOO_LARGE",
+                "The selected document is too large for the active AI model.",
             )
-
+        quote_spans = []
         if rag_mode == "agentic":
             from .agentic_rag import AgenticRagError, chat_agentic_rag
 
@@ -1968,7 +2348,12 @@ def query_chat(
                 kb_id=agentic_kb_id,
                 kb_name=kb_name,
             )
-            _canonicalize_file_references(storage, [*citations, *retrieved_blocks])
+            visible, _ = _canonicalize_file_references(
+                storage, [*citations, *retrieved_blocks], blocked=blocked, full=full
+            )
+            citations = [item for item in citations if id(item) in visible]
+            retrieved_blocks = [item for item in retrieved_blocks if id(item) in visible]
+            recheck_access()
             response_text, synthesis_source = _synthesize_agentic_response(
                 modules=modules,
                 config=config,
@@ -1977,6 +2362,16 @@ def query_chat(
                 retrieved_blocks=retrieved_blocks,
                 mode=mode,
                 conversation_history=conversation_history,
+            )
+            recheck_access()
+            response_text, citations, retrieved_blocks = project_answer(
+                response_text,
+                citations,
+                retrieved_blocks,
+                full=full,
+                fallback=synthesis_source == "deterministic_fallback",
+                observe=True,
+                quote_spans=quote_spans,
             )
             agentic_metadata = (
                 agentic_response.get("metadata")
@@ -2012,12 +2407,18 @@ def query_chat(
                     "max_chars": 0,
                     "truncated_sources": [],
                 },
-                "tool_trace": agentic_metadata.get("tool_trace") or [],
+                "tool_trace": (
+                    _trace_summary(agentic_metadata.get("tool_trace"))
+                    if not full
+                    else agentic_metadata.get("tool_trace") or []
+                ),
                 "category": agentic_metadata.get("category"),
                 "evidence_count": agentic_metadata.get("evidence_count", len(retrieved_blocks)),
                 "kb_id": agentic_response.get("kb_id") or agentic_kb_id,
                 "profile": agentic_response.get("profile"),
             }
+            if quote_spans:
+                assistant_metadata["quote_spans"] = quote_spans
             message_id = None
             if conversation_manager is not None:
                 message_id = conversation_manager.add_message(
@@ -2065,71 +2466,10 @@ def query_chat(
                 },
             }, session_update
 
-        chunks: list[dict[str, Any]] = []
-        context_notice: dict[str, Any] = {
-            "context_truncated": False,
-            "original_chars": 0,
-            "used_chars": 0,
-            "max_chars": MAX_DOCUMENT_CONTEXT_CHARS,
-            "truncated_sources": [],
-        }
         no_results = False
         used_threshold = getattr(config, "similarity_threshold", None)
 
-        direct_document = direct_document_requested
-        prompt_history = conversation_history
-        llm_client = None
-        if direct_document:
-            llm_client = modules["llm"].LLMClient(config, storage=storage)
-            budget_sources = [
-                dict(source) for source in document_sources if isinstance(source, Mapping)
-            ] or [
-                {
-                    "content": document_content,
-                    "filename": document_filename,
-                    "title": document_title,
-                    "file_url": document_file_url,
-                }
-            ]
-            _canonicalize_file_references(storage, budget_sources)
-            chunks, context_notice, prompt_history = _prepare_budgeted_document_chunks(
-                llm_client=llm_client,
-                config=config,
-                query=message,
-                mode=mode,
-                conversation_history=prompt_history,
-                document_content=document_content,
-                document_filename=document_filename,
-                document_file_url=document_file_url,
-                document_sources=budget_sources,
-                document_title=document_title,
-            )
-            logger.info(
-                "Direct document prompt budget original_chars=%s used_chars=%s active_model=%s "
-                "estimated_prompt_tokens=%s output_reserve=%s max_context_tokens=%s",
-                context_notice["original_chars"],
-                context_notice["used_chars"],
-                context_notice["active_model"],
-                context_notice["estimated_prompt_tokens"],
-                context_notice["output_reserve"],
-                context_notice["max_context_tokens"],
-            )
-            if not chunks:
-                raise ChatApiError(
-                    "The selected document is too large for the active AI model.",
-                    status_code=422,
-                    payload={
-                        "success": False,
-                        "code": "CHAT_CONTEXT_TOO_LARGE",
-                        "error": "The selected document is too large for the active AI model.",
-                        "retryable": True,
-                        "data": {
-                            "conversation_id": conversation_id,
-                            "message_id": user_message_id,
-                        },
-                    },
-                )
-        else:
+        if not direct_document and can_explain:
             retriever = None
             normalized_kb_ids: Any = kb_ids
             if kb_ids in (None, "", "all"):
@@ -2139,8 +2479,22 @@ def query_chat(
                     modules["router"].QueryRouter(storage, config).select_kb(message)
                 )
             try:
+                if blocked:
+                    if normalized_kb_ids is None:
+                        normalized_kb_ids = [
+                            row[0]
+                            for row in storage._conn.execute(
+                                "SELECT kb_id FROM rag_knowledge_bases ORDER BY created_at DESC"
+                            ).fetchall()
+                        ]
+                    if isinstance(normalized_kb_ids, list):
+                        normalized_kb_ids = [kb for kb in normalized_kb_ids if kb not in blocked]
                 retriever = modules["retrieval"].RAGRetriever(storage, config)
-                chunks = retriever.retrieve(message, normalized_kb_ids)
+                if blocked and not normalized_kb_ids:
+                    chunks = []
+                    no_results = True
+                else:
+                    chunks = retriever.retrieve(message, normalized_kb_ids)
                 used_threshold = getattr(retriever, "last_effective_threshold", used_threshold)
                 if fallback_membership_filter_applied and fallback_kb_id:
                     chunks, fallback_membership_filter_removed_count = (
@@ -2198,22 +2552,22 @@ def query_chat(
                 )
                 raise _retrieval_failure_error() from exc
 
-        _canonicalize_file_references(
-            storage,
-            [
-                metadata
-                for chunk in chunks
-                if isinstance(chunk, dict)
-                for metadata in [chunk.get("metadata")]
-                if isinstance(metadata, dict)
-            ],
-        )
+        if chunks and not direct_document:
+            visible, _ = _canonicalize_file_references(
+                storage,
+                [chunk["metadata"] for chunk in chunks if isinstance(chunk.get("metadata"), dict)],
+                blocked=blocked,
+                full=full,
+            )
+            chunks = [chunk for chunk in chunks if id(chunk.get("metadata")) in visible]
+            no_results = not chunks
 
         if no_results:
             response_text = _friendly_no_results_message()
             citations: list[dict[str, Any]] = []
             retrieved_blocks: list[dict[str, Any]] = []
         else:
+            recheck_access()
             llm_client = llm_client or modules["llm"].LLMClient(config, storage=storage)
             try:
                 if direct_document:
@@ -2279,6 +2633,7 @@ def query_chat(
                     context_notice["output_reserve"],
                     type(exc).__name__,
                 )
+                recheck_access()
                 retry_messages = build_full_prompt(
                     mode=mode,
                     retrieved_chunks=_chunks_for_llm(chunks),
@@ -2297,6 +2652,15 @@ def query_chat(
                     )
                 )
             citations, retrieved_blocks = _serialize_citations(chunks)
+            recheck_access()
+            response_text, citations, retrieved_blocks = project_answer(
+                response_text,
+                citations,
+                retrieved_blocks,
+                full=full,
+                observe=True,
+                quote_spans=quote_spans,
+            )
 
         assistant_metadata = {
             "model": getattr(config, "model", None),
@@ -2318,6 +2682,10 @@ def query_chat(
             "context_truncated": context_notice["context_truncated"],
             "context_notice": context_notice,
         }
+        if bound:
+            assistant_metadata["document_versions"] = bound
+        if quote_spans:
+            assistant_metadata["quote_spans"] = quote_spans
         message_id = None
         if conversation_manager is not None:
             message_id = conversation_manager.add_message(
@@ -2361,6 +2729,14 @@ def query_chat(
     except ChatApiError as exc:
         exc.session_update = session_update
         if user_message_id and exc.payload.get("code"):
+            if (
+                exc.payload["code"] == "CHAT_DOCUMENT_EMPTY"
+                and requested_document_scope
+                and payload.get("document_scope_switch") is True
+            ):
+                previous = [item["file_url"] for item in stored_scope]
+                turn_payload["document_scope_from"] = previous
+                exc.payload["data"] = {"document_scope_from": previous}
             _mark_turn(
                 storage,
                 user_message_id,

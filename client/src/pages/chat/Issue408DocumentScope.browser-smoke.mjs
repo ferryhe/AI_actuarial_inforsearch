@@ -23,12 +23,15 @@ async function fixtureApi(route) {
   const request = route.request();
   const { pathname, search } = new URL(request.url());
   const method = request.method();
+  if (pathname === "/api/support/capabilities") {
+    return route.fulfill({ json: { assistant_enabled: false, feedback_enabled: false } });
+  }
   if (pathname === "/api/auth/me") {
     return route.fulfill({ json: { data: {
       require_auth: true,
       authenticated: true,
       user: { id: 408, email: "scope-smoke@example.test", role: "registered" },
-      permissions: ["chat.conversations", "chat.query", "chat.view"],
+      permissions: ["chat.conversations", "chat.query", "chat.view", "ai.explain", "markdown.read"],
     } } });
   }
   if (pathname === "/api/chat/conversations" && method === "GET") {
@@ -193,8 +196,8 @@ try {
   await sendFollowup("Follow-up two", "Fixture answer 3");
   for (const request of queryRequests.slice(0, 3)) {
     assert.deepEqual(request.document_scope, [selectorA]);
-    assert.equal(request.document_file_url, docs[0].file_url);
-    assert.equal(request.document_content, `Markdown body for ${docs[0].title}.`);
+    assert.equal(Object.hasOwn(request, "document_content"), false);
+    assert.equal(Object.hasOwn(request, "document_sources"), false);
   }
   assert.equal(queryRequests[0].document_scope_switch, true);
   assert.equal(queryRequests[1].document_scope_switch, false);
@@ -209,7 +212,7 @@ try {
   await page.getByTestId("chat-document-scope").getByText("The CAS AI Primer").waitFor();
   await sendFollowup("After restore", "Fixture answer 4");
   assert.deepEqual(queryRequests[3].document_scope, [selectorA]);
-  assert.equal(queryRequests[3].document_file_url, docs[0].file_url);
+  assert.equal(Object.hasOwn(queryRequests[3], "document_content"), false);
 
   await page.getByTestId("button-toggle-documents-panel").click();
   const [quotaResponse] = await Promise.all([
@@ -220,7 +223,7 @@ try {
   await page.getByTestId("chat-document-scope").getByText("SOA Guide").waitFor();
   assert.deepEqual(queryRequests[4].document_scope, [selectorB]);
   assert.equal(queryRequests[4].document_scope_switch, true);
-  await page.getByText("Daily AI chat limit reached. Please retry later.").waitFor();
+  await page.getByText("Your daily AI quota is used up. Try again after the UTC reset.").waitFor();
 
   await page.getByTestId("input-chat-message").fill("Retry switch after quota");
   const [providerFailureResponse] = await Promise.all([
@@ -297,7 +300,7 @@ try {
   assert.deepEqual(conversations.get("conv-new-1").documentScope, [selectorB]);
   assert.equal(libraryRetrievals.length, priorLibraryRetrievals);
   assert.equal(libraryRetrievals.some((item) => item.message === "Old tab follow-up"), false);
-  assert.equal(markdownRequests.length, 9);
+  assert.equal(markdownRequests.length, 0);
 
   console.log(JSON.stringify({
     chromium: "pass",

@@ -546,6 +546,7 @@ def run(
     site_context: str | None = None,
     can_render_evidence: Callable[[str], bool] | None = None,
     allow_chat: bool = False,
+    render_quote: Callable[[str, int], str] = lambda quote, used: quote,
 ) -> RunResult:
     trace: list[ToolTrace] = []
     evidence: set[str] = set()
@@ -1173,11 +1174,12 @@ def run(
                             )
                         first = findings[0]
                         source = document_sections[first["evidence_id"]]["source_url"]
+                        quote = render_quote(first["quote"], 0)
                         answer = (
-                            f"已找到正文片段，但无法核验摘要。原文：{first['quote']} [{source}]"
+                            f"已找到正文片段，但无法核验摘要。原文：{quote} [{source}]"
                             if locale.startswith("zh")
                             else f"A body excerpt was found, but the summary could not be verified. "
-                            f"Excerpt: {first['quote']} [{source}]"
+                            f"Excerpt: {quote} [{source}]"
                         )
                         return result(
                             answer[:4000],
@@ -1379,10 +1381,12 @@ def run(
                         parts = []
                         kept = []
                         suffix = ("\n\n" + gap_notice) if gap_notice else ""
+                        quoted_chars = 0
                         for item in verified_findings:
                             section = document_sections[item["evidence_id"]]
+                            quote = render_quote(item["quote"], quoted_chars)
                             part = (
-                                f"{item['summary'].strip()} — “{item['quote']}” "
+                                f"{item['summary'].strip()} — “{quote}” "
                                 f"[{section['source_url']}]"
                             )
                             reference = _quoted_reference(
@@ -1397,6 +1401,7 @@ def run(
                                 part += f"\n{label} — {reference}"
                             if len("\n\n".join((*parts, part))) + len(suffix) <= 4000:
                                 parts.append(part)
+                                quoted_chars += len(quote)
                                 kept.append(item["evidence_id"])
                         if not parts:
                             return result("", "unavailable", "NO_EVIDENCE")

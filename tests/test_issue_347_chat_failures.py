@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,6 +11,7 @@ import httpx
 import pytest
 from openai import APITimeoutError, BadRequestError, InternalServerError
 
+from ai_actuarial.api.deps import AuthContext
 from ai_actuarial.api.services import chat as chat_service
 from ai_actuarial.chatbot import exceptions
 from ai_actuarial.chatbot.config import ChatbotConfig
@@ -18,8 +21,36 @@ from ai_actuarial.chatbot.prompts import build_full_prompt
 from ai_actuarial.chatbot.retrieval import RAGRetriever
 from ai_actuarial.chatbot.router import QueryRouter
 from ai_actuarial.rag.knowledge_base import KnowledgeBase
+from ai_actuarial.shared_auth import REGISTERED_PERMISSIONS
 from ai_actuarial.storage import Storage
 from tests.postgres_helpers import postgres_url_for_path
+
+_STANDARD_DOCUMENT = ("standard", "standard.pdf", "ordinary Standard RAG evidence")
+
+
+def _seed_chat_db(tmp_path, *documents):
+    db_path = postgres_url_for_path(str(tmp_path / "chat.db"))
+    with closing(Storage(db_path)) as storage:
+        for slug, filename, text in documents:
+            url = f"https://example.test/{slug}"
+            raw = text.encode()
+            storage.insert_file(
+                url=url,
+                sha256=hashlib.sha256(raw).hexdigest(),
+                title=None,
+                source_site="example.test",
+                source_page_url=None,
+                original_filename=filename,
+                local_path=str(tmp_path / filename),
+                bytes=len(raw),
+                content_type="text/markdown",
+            )
+            storage.update_file_markdown(url, text)
+    return db_path
+
+
+def _reader() -> AuthContext:
+    return AuthContext({"subject": "347", "group_name": "registered"}, REGISTERED_PERMISSIONS)
 
 
 def _request() -> SimpleNamespace:
@@ -78,20 +109,15 @@ def _install_chat_modules(
             pass
 
         def retrieve(self, query, kb_ids):
+            slug, filename, text = _STANDARD_DOCUMENT
             return [
                 {
-                    "content": "ordinary Standard RAG evidence",
-                    "metadata": {
-                        "filename": "standard.pdf",
-                        "file_url": "https://example.test/standard",
-                    },
+                    "content": text,
+                    "metadata": {"filename": filename, "file_url": f"https://example.test/{slug}"},
                 }
             ]
 
     monkeypatch.setattr(chat_service, "_enforce_chat_quota", lambda **kwargs: None)
-    monkeypatch.setattr(
-        chat_service, "_resolve_chat_user", lambda request, auth: ("user-347", None)
-    )
     monkeypatch.setattr(
         chat_service,
         "_full_chat_modules",
@@ -155,11 +181,11 @@ def test_direct_document_budget_drops_oldest_history_before_tiny_evidence(
         _apply_env_defaults=False,
     )
     _install_chat_modules(monkeypatch, HistoryBudgetLLMClient, config)
-    db_path = postgres_url_for_path(str(tmp_path / "chat.db"))
+    db_path = _seed_chat_db(tmp_path, ("tiny.md", "tiny.md", "短文件证据"))
     storage = Storage(db_path)
     try:
         manager = ConversationManager(storage, config)
-        conversation_id = manager.create_conversation(user_id="user-347", mode="expert")
+        conversation_id = manager.create_conversation(user_id="user:347", mode="expert")
         manager.add_message(
             conversation_id,
             "user",
@@ -202,11 +228,11 @@ def test_direct_document_budget_drops_oldest_history_before_tiny_evidence(
     result, _session = chat_service.query_chat(
         db_path=db_path,
         request=_request(),
-        auth=None,
+        auth=_reader(),
         payload={
             "conversation_id": conversation_id,
             "message": "解释短文件",
-            "document_content": "短文件证据",
+            "document_content": "Outdated browser text",
             "document_filename": "tiny.md",
             "document_file_url": "https://example.test/tiny.md",
         },
@@ -217,6 +243,7 @@ def test_direct_document_budget_drops_oldest_history_before_tiny_evidence(
     assert len(HistoryBudgetLLMClient.generated_messages) == 2
     for sent_messages in HistoryBudgetLLMClient.generated_messages:
         sent_prompt = json.dumps(sent_messages, ensure_ascii=False)
+        assert "Outdated browser text" not in sent_prompt
         assert "[Document 1]" in sent_prompt
         assert "UNTRUSTED CONTEXT FROM KNOWLEDGE BASE" in sent_prompt
         assert "最新有用历史" in sent_prompt
@@ -240,11 +267,11 @@ def test_standard_rag_uses_newest_successful_history_after_effective_limit(
     config = _config()
     config.max_messages = 2
     _install_chat_modules(monkeypatch, BudgetLLMClient, config)
-    db_path = postgres_url_for_path(str(tmp_path / "chat.db"))
+    db_path = _seed_chat_db(tmp_path, _STANDARD_DOCUMENT)
     storage = Storage(db_path)
     try:
         manager = ConversationManager(storage, config)
-        conversation_id = manager.create_conversation(user_id="user-347", mode="expert")
+        conversation_id = manager.create_conversation(user_id="user:347", mode="expert")
         manager.add_message(
             conversation_id,
             "assistant",
@@ -284,7 +311,7 @@ def test_standard_rag_uses_newest_successful_history_after_effective_limit(
     result, _session = chat_service.query_chat(
         db_path=db_path,
         request=_request(),
-        auth=None,
+        auth=_reader(),
         payload={
             "conversation_id": conversation_id,
             "message": "继续检索",
@@ -310,12 +337,12 @@ def test_direct_document_budget_counts_full_prompt_and_preserves_untrusted_bound
     document = "精算" * 500
 
     result, _session = chat_service.query_chat(
-        db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
+        db_path=_seed_chat_db(tmp_path, ("long-cn", "长文档.md", document)),
         request=_request(),
-        auth=None,
+        auth=_reader(),
         payload={
             "message": "请解释这份文件",
-            "document_content": document,
+            "document_content": "Outdated browser text",
             "document_filename": "长文档.md",
             "document_file_url": "https://example.test/long-cn",
         },
@@ -337,6 +364,7 @@ def test_direct_document_budget_counts_full_prompt_and_preserves_untrusted_bound
         <= config.max_context_tokens
     )
     assert diagnostic["model"] == config.model
+    assert "精算" in sent and "Outdated browser text" not in sent
     assert "UNTRUSTED CONTEXT" in sent
     assert result["data"]["citations"][0]["filename"] == "长文档.md"
 
@@ -364,12 +392,12 @@ def test_context_rejection_retries_once_then_persists_safe_failed_turn(
 
     with pytest.raises(chat_service.ChatApiError) as exc_info:
         chat_service.query_chat(
-            db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
+            db_path=_seed_chat_db(tmp_path, ("safe", "safe.md", secret_document)),
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={
                 "message": "Explain safely",
-                "document_content": secret_document,
+                "document_content": "Outdated browser text",
                 "document_filename": "safe.md",
                 "document_file_url": "https://example.test/safe",
             },
@@ -403,9 +431,10 @@ def test_context_rejection_retries_once_then_persists_safe_failed_turn(
         {"filename": "safe.md", "title": "", "file_url": "https://example.test/safe"}
     ]
     persisted = json.dumps(failed)
-    assert secret_document not in persisted
+    assert "SENSITIVE-DOCUMENT-BODY-347-" not in persisted
+    assert "Outdated browser text" not in persisted
     assert "local-test-key" not in persisted
-    assert secret_document not in caplog.text
+    assert "SENSITIVE-DOCUMENT-BODY-347-" not in caplog.text
     assert "local-test-key" not in caplog.text
     recovery_logs = [
         record.getMessage()
@@ -466,9 +495,9 @@ def test_standard_rag_path_keeps_existing_generate_response_contract(tmp_path, m
     _install_chat_modules(monkeypatch, BudgetLLMClient, _config())
 
     result, _session = chat_service.query_chat(
-        db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
+        db_path=_seed_chat_db(tmp_path, _STANDARD_DOCUMENT),
         request=_request(),
-        auth=None,
+        auth=_reader(),
         payload={"message": "ordinary question", "kb_ids": ["kb-1"]},
     )
 
@@ -493,10 +522,10 @@ def test_failed_turn_is_not_replayed_to_direct_document_llm_but_success_history_
 
     RecordingClient.calls = []
     _install_chat_modules(monkeypatch, RecordingClient, _config())
-    db_path = postgres_url_for_path(str(tmp_path / "chat.db"))
+    db_path = _seed_chat_db(tmp_path, ("alpha", "alpha.md", "ALPHA actuarial evidence"))
     document_payload = {
         "message": query,
-        "document_content": "ALPHA actuarial evidence",
+        "document_content": "Outdated browser text",
         "document_filename": "alpha.md",
         "document_file_url": "https://example.test/alpha",
     }
@@ -505,7 +534,7 @@ def test_failed_turn_is_not_replayed_to_direct_document_llm_but_success_history_
         chat_service.query_chat(
             db_path=db_path,
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload=document_payload,
         )
     conversation_id = exc_info.value.payload["data"]["conversation_id"]
@@ -513,13 +542,13 @@ def test_failed_turn_is_not_replayed_to_direct_document_llm_but_success_history_
     retry, _session = chat_service.query_chat(
         db_path=db_path,
         request=_request(),
-        auth=None,
+        auth=_reader(),
         payload={**document_payload, "conversation_id": conversation_id},
     )
     followup, _session = chat_service.query_chat(
         db_path=db_path,
         request=_request(),
-        auth=None,
+        auth=_reader(),
         payload={
             **document_payload,
             "conversation_id": conversation_id,
@@ -529,6 +558,8 @@ def test_failed_turn_is_not_replayed_to_direct_document_llm_but_success_history_
 
     retry_prompt = json.dumps(RecordingClient.calls[1], ensure_ascii=False)
     followup_prompt = json.dumps(RecordingClient.calls[2], ensure_ascii=False)
+    for prompt in (retry_prompt, followup_prompt):
+        assert "ALPHA actuarial evidence" in prompt and "Outdated browser text" not in prompt
     assert retry_prompt.count(query) == 1
     assert followup_prompt.count(query) == 1
     assert "Recovered explanation" in followup_prompt
@@ -647,7 +678,7 @@ def test_standard_rag_retrieval_failure_persists_retryable_failed_turn(
         chat_service.query_chat(
             db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={"message": "Find indexed evidence", "kb_ids": ["kb-1"]},
         )
 
@@ -701,7 +732,7 @@ def test_auto_kb_selection_failure_persists_nonretryable_failed_turn(
         chat_service.query_chat(
             db_path=db_path,
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={"message": "Use the best knowledge base", "kb_ids": "auto"},
         )
 
@@ -743,13 +774,13 @@ def test_assistant_persistence_conversation_failure_finalizes_real_user_turn(
 
     monkeypatch.setattr(ConversationManager, "add_message", fail_assistant)
     _install_chat_modules(monkeypatch, BudgetLLMClient, _config())
-    db_path = postgres_url_for_path(str(tmp_path / "chat.db"))
+    db_path = _seed_chat_db(tmp_path, _STANDARD_DOCUMENT)
 
     with pytest.raises(chat_service.ChatApiError) as exc_info:
         chat_service.query_chat(
             db_path=db_path,
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={"message": "Persist my answer", "kb_ids": ["kb-1"]},
         )
 
@@ -797,7 +828,7 @@ def test_agentic_ready_data_failure_finalizes_real_user_turn(tmp_path, monkeypat
         chat_service.query_chat(
             db_path=db_path,
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={
                 "message": "Use ready data",
                 "kb_ids": ["kb-1"],
@@ -853,7 +884,7 @@ def test_unknown_post_insert_failure_uses_safe_structured_finalizer(
         chat_service.query_chat(
             db_path=db_path,
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={"message": "Process safely", "kb_ids": ["kb-1"]},
         )
 
@@ -904,9 +935,9 @@ def test_real_auto_query_router_logs_only_query_shape(tmp_path, monkeypatch, cap
 
     with caplog.at_level(logging.DEBUG, logger="ai_actuarial.chatbot.router"):
         result, _session = chat_service.query_chat(
-            db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
+            db_path=_seed_chat_db(tmp_path, _STANDARD_DOCUMENT),
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={"message": f"{sentinel} risk regulation", "kb_ids": "auto"},
         )
 
@@ -928,19 +959,21 @@ def test_missing_provider_key_is_nonretryable_auth_failed_turn_before_provider_c
     provider_factory = Mock(side_effect=AssertionError("provider must not be called"))
     monkeypatch.setattr("ai_actuarial.chatbot.llm.openai.OpenAI", provider_factory)
     payload = {"message": "Explain safely", "kb_ids": ["kb-1"]}
+    document = _STANDARD_DOCUMENT
     if direct_document:
+        document = ("safe", "safe.md", secret_document)
         payload = {
             "message": "Explain safely",
-            "document_content": secret_document,
+            "document_content": "Outdated browser text",
             "document_filename": "safe.md",
             "document_file_url": "https://example.test/safe",
         }
 
     with pytest.raises(chat_service.ChatApiError) as exc_info:
         chat_service.query_chat(
-            db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
+            db_path=_seed_chat_db(tmp_path, document),
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload=payload,
         )
 
@@ -1032,7 +1065,7 @@ def test_injected_invalid_chatbot_config_persists_nonretryable_auth_failed_turn(
         chat_service.query_chat(
             db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={"message": "Use configured chat", "kb_ids": ["kb-1"]},
         )
 
@@ -1096,7 +1129,7 @@ def test_embedding_mismatch_keeps_actionable_nonretryable_failed_turn(
         chat_service.query_chat(
             db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={"message": "Explain the indexed evidence", "kb_ids": ["kb-1"]},
         )
 
@@ -1150,9 +1183,9 @@ def test_provider_failures_map_to_stable_api_codes_and_persist_identity(
 
     with pytest.raises(chat_service.ChatApiError) as exc_info:
         chat_service.query_chat(
-            db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
+            db_path=_seed_chat_db(tmp_path, _STANDARD_DOCUMENT),
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={"message": "ordinary failure", "kb_ids": ["kb-1"]},
         )
 
@@ -1216,16 +1249,18 @@ def test_provider_errors_have_stable_codes_and_safe_logs(
 
 
 def test_empty_direct_markdown_has_stable_error_before_provider(tmp_path, monkeypatch) -> None:
+    BudgetLLMClient.generated_messages = []
     _install_chat_modules(monkeypatch, BudgetLLMClient, _config())
+    db_path = _seed_chat_db(tmp_path, ("empty", "empty.md", "   "))
 
     with pytest.raises(chat_service.ChatApiError) as exc_info:
         chat_service.query_chat(
-            db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
+            db_path=db_path,
             request=_request(),
-            auth=None,
+            auth=_reader(),
             payload={
                 "message": "Explain empty markdown",
-                "document_content": "   ",
+                "document_content": "Outdated browser text",
                 "document_filename": "empty.md",
                 "document_file_url": "https://example.test/empty",
             },
@@ -1233,6 +1268,7 @@ def test_empty_direct_markdown_has_stable_error_before_provider(tmp_path, monkey
 
     assert exc_info.value.status_code == 422
     assert exc_info.value.payload["code"] == "CHAT_DOCUMENT_EMPTY"
+    assert BudgetLLMClient.generated_messages == []
 
 
 def test_explicit_document_sources_never_borrow_top_level_content() -> None:
@@ -1259,43 +1295,45 @@ def test_explicit_document_sources_never_borrow_top_level_content() -> None:
     assert notice["original_chars"] == len("ALPHA")
 
 
-def test_mixed_explicit_document_sources_fail_without_false_citation(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("second", "status", "code"),
+    [("empty", 422, "CHAT_DOCUMENT_EMPTY"), ("missing", 404, "CHAT_DOCUMENT_NOT_FOUND")],
+)
+def test_mixed_explicit_document_sources_fail_without_false_citation(
+    tmp_path, monkeypatch, second, status, code
+) -> None:
     BudgetLLMClient.generated_messages = []
     _install_chat_modules(monkeypatch, BudgetLLMClient, _config())
-
+    db_path = _seed_chat_db(tmp_path, ("a", "a.md", "ALPHA"), ("empty", "empty.md", "   "))
+    payload = {
+        "message": "Explain both files",
+        "document_content": "Outdated browser text",
+        "document_file_url": "https://example.test/a",
+        "document_sources": [
+            {"content": "Old A", "filename": "a.md", "file_url": "https://example.test/a"},
+            {
+                "content": "Old B",
+                "filename": f"{second}.md",
+                "file_url": f"https://example.test/{second}",
+            },
+        ],
+    }
     with pytest.raises(chat_service.ChatApiError) as exc_info:
         chat_service.query_chat(
-            db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
+            db_path=db_path,
             request=_request(),
-            auth=None,
-            payload={
-                "message": "Explain both files",
-                "document_content": "ALPHA",
-                "document_filename": "fallback.md",
-                "document_file_url": "https://example.test/fallback",
-                "document_sources": [
-                    {
-                        "content": "ALPHA",
-                        "filename": "a.md",
-                        "file_url": "https://example.test/a",
-                    },
-                    {
-                        "content": "   ",
-                        "filename": "empty.md",
-                        "file_url": "https://example.test/empty",
-                    },
-                ],
-            },
+            auth=_reader(),
+            payload=payload,
         )
 
     error = exc_info.value
-    assert error.status_code == 422
-    assert error.payload["code"] == "CHAT_DOCUMENT_EMPTY"
+    assert error.status_code == status
+    assert error.payload["code"] == code
     assert error.payload["data"]["conversation_id"]
     assert error.payload["data"]["message_id"]
     assert BudgetLLMClient.generated_messages == []
 
-    storage = Storage(postgres_url_for_path(str(tmp_path / "chat.db")))
+    storage = Storage(db_path)
     try:
         rows = storage._conn.execute(
             "SELECT role, metadata, citations FROM messages ORDER BY created_at"
@@ -1307,5 +1345,27 @@ def test_mixed_explicit_document_sources_fail_without_false_citation(tmp_path, m
     assert rows[0][0] == "user"
     metadata = json.loads(rows[0][1])
     assert metadata["status"] == "failed"
-    assert metadata["error_code"] == "CHAT_DOCUMENT_EMPTY"
+    assert metadata["error_code"] == code
+    assert "Old B" not in rows[0][1] and "Outdated browser text" not in rows[0][1]
     assert rows[0][2] in (None, "[]")
+
+
+def test_conflicting_document_identifiers_rejected_before_generation(tmp_path, monkeypatch) -> None:
+    BudgetLLMClient.generated_messages = []
+    _install_chat_modules(monkeypatch, BudgetLLMClient, _config())
+    with pytest.raises(chat_service.ChatApiError) as exc_info:
+        chat_service.query_chat(
+            db_path=postgres_url_for_path(str(tmp_path / "chat.db")),
+            request=_request(),
+            auth=_reader(),
+            payload={
+                "message": "Explain both files",
+                "document_file_url": "https://example.test/fallback",
+                "document_sources": [
+                    {"file_url": "https://example.test/a"},
+                    {"file_url": "https://example.test/empty"},
+                ],
+            },
+        )
+    assert exc_info.value.status_code == 400
+    assert BudgetLLMClient.generated_messages == []

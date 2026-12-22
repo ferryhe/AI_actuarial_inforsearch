@@ -131,5 +131,7 @@ async def _query(
         cancelled.set()
         disconnect.cancel()
         await asyncio.gather(disconnect, return_exceptions=True)
+    if outcome.response.error_code == "QUOTA_EXCEEDED":
+        response.status_code = 429
     apply_session_update(response, request, outcome.session_update)
     return outcome.response

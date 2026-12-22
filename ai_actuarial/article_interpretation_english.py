@@ -962,14 +962,14 @@ class EnglishTranslationService:
             )
 
 
-def read_english_interpretations(database, *, file_url="") -> list[dict]:
+def read_english_interpretations(database, *, file_url="", interpretation_id="") -> list[dict]:
     connection = PostgresConnection(database, read_only=True)
     try:
         connection.execute("SET statement_timeout = '3000ms'")
         rows = connection.execute(
             "SELECT payload_json FROM article_interpretations WHERE (?='' OR file_url=?) "
-            "AND status='ready' ORDER BY created_at DESC LIMIT 100",
-            (file_url, file_url),
+            "AND (?='' OR interpretation_id=?) AND status='ready' ORDER BY created_at DESC LIMIT 100",
+            (file_url, file_url, interpretation_id, interpretation_id),
         ).fetchall()
         result = []
         for row in rows:

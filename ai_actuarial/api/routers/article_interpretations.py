@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit
 
 import requests
@@ -18,7 +19,8 @@ from ai_actuarial.article_interpretations import (
 )
 
 from ..deps import AuthContext, require_permissions
-from .read import _get_db_path
+from ..services.read import public_metadata
+from .read import _check_document_membership, _get_db_path
 
 router = APIRouter()
 
@@ -41,6 +43,8 @@ _READER_FIELDS = (
 
 _ENGLISH_READER_FIELDS = (
     "interpretation_id",
+    "truncated",
+    "requires_login",
     "title_en",
     "body_markdown_en",
     "generated_at",
@@ -147,13 +151,46 @@ def _read_overseas_english(request: Request, file_url: str) -> list[dict]:
     return []
 
 
+def _reader_result(items, *, locale: str, full: bool, single: bool):
+    result = []
+    for item in items:
+        public = public_metadata(item.get("references", {}))
+        if "references" in item:
+            item["references"] = public
+        if not full and not item.get("truncated"):
+            key = "body_markdown_" + locale
+            body = item.get(key) or ""
+            if locale == "en":
+                words = list(re.finditer(r"\S+", body))
+                count = min(150, len(words) // 2)
+                item[key] = body[: words[count - 1].end()] if count else ""
+            else:
+                item[key] = body[: min(500, len(body) // 2)]
+            item.update(truncated=True, requires_login=True)
+        result.append(item)
+        if single or len(result) == 100:
+            break
+    return {"interpretations": result}
+
+
 @router.get("/article-interpretations")
 def api_article_interpretations(
     request: Request,
     auth: AuthContext = Depends(require_permissions("files.read")),
 ):
     locale = request.query_params.get("locale", "zh")
-    file_url = request.query_params.get("file_url", "")
+    file_url = request.query_params.get("file_url", "").strip()
+    interpretation_id = request.query_params.get("interpretation_id", "").strip()
+    permissions = getattr(auth, "permissions", frozenset())
+    full = "markdown.read" in permissions
+    manage = full and "markdown.write" in permissions
+    if not file_url and not (full and interpretation_id) and not manage:
+        return JSONResponse(status_code=400, content={"error": "file_url is required"})
+    if not full:
+        interpretation_id = ""
+    single = bool(file_url or interpretation_id)
+    if file_url and isinstance(auth, AuthContext):
+        _check_document_membership(request, auth, file_url)
     if locale == "en":
         config = getattr(request.app.state, "site_config", {})
         if _china_proxy_enabled(config):
@@ -163,20 +200,35 @@ def api_article_interpretations(
                 else _read_overseas_english(request, file_url)
             )
         else:
-            drafts = read_english_interpretations(_get_db_path(request), file_url=file_url)
-        return {"interpretations": [_public_english_item(draft) for draft in drafts]}
+            drafts = read_english_interpretations(
+                _get_db_path(request), file_url=file_url, interpretation_id=interpretation_id
+            )
+        if interpretation_id and drafts and not file_url:
+            _check_document_membership(request, auth, drafts[0]["file_url"])
+        return _reader_result(
+            [
+                _public_english_item(draft)
+                for draft in drafts
+                if not interpretation_id or draft.get("interpretation_id") == interpretation_id
+            ],
+            locale=locale,
+            full=full,
+            single=single,
+        )
     if locale != "zh":
         return {"interpretations": []}
     drafts = read_interpretations(
         _get_db_path(request),
         file_url=file_url,
-        interpretation_id=request.query_params.get("interpretation_id", ""),
+        interpretation_id=interpretation_id,
     )
+    if interpretation_id and drafts and not file_url:
+        _check_document_membership(request, auth, drafts[0]["file_url"])
     current = [draft for draft in drafts if draft.get("reader_eligible")]
     latest = {}
     for draft in current:
         latest.setdefault(draft["file_url"], draft)
-    if "markdown.write" in auth.permissions:
+    if manage:
         for draft in drafts:
             if (
                 draft.get("file_url") not in latest
@@ -202,7 +254,7 @@ def api_article_interpretations(
         if "content_warnings" in public and not public.get("content_warning_acceptance_available"):
             public["content_warnings"] = article_content_warning_codes(draft)
         public_drafts.append(public)
-    return {"interpretations": public_drafts}
+    return _reader_result(public_drafts, locale=locale, full=full, single=single)
 
 
 @router.post("/article-interpretations/{interpretation_id}/body")

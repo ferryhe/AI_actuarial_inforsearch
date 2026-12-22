@@ -48,7 +48,8 @@ class Storage:
     def __init__(self):
         self._conn = sqlite3.connect(":memory:")
         self._conn.executescript(
-            """CREATE TABLE files(url TEXT, title TEXT, published_time TEXT, first_seen TEXT, deleted_at TEXT);
+            """CREATE TABLE files(url TEXT, title TEXT, published_time TEXT, first_seen TEXT, deleted_at TEXT, local_path TEXT, sha256 TEXT);
+            CREATE TABLE catalog_items(file_url TEXT, file_sha256 TEXT, sha256 TEXT);
             CREATE TABLE rag_kb_files(kb_id TEXT, file_url TEXT);
             CREATE TABLE rag_knowledge_bases(kb_id TEXT, manifest_profile TEXT, index_path TEXT);"""
         )
@@ -61,7 +62,7 @@ class Storage:
         ]
         for url, title, _, date in self.rows:
             self._conn.execute(
-                "INSERT INTO files VALUES (?, ?, ?, ?, NULL)",
+                "INSERT INTO files VALUES (?, ?, ?, ?, NULL, 'fixture.pdf', 'sha')",
                 (url, title, None if url == SURVEY else date, "2026-07-01"),
             )
             self._conn.execute("INSERT INTO rag_kb_files VALUES ('public', ?)", (url,))
@@ -753,7 +754,7 @@ def test_skill_contract_and_host_rejects_forged_quote(research):
         message="请总结主要发现",
         locale="zh",
         registry=registry,
-        context=RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"})),
+        context=RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"})),
         model=model,
         execute=execute,
         selected_target=target.model_dump(),
@@ -803,7 +804,7 @@ def test_skill_host_builds_chinese_answer_from_current_exact_quote(research):
         message="请总结主要发现",
         locale="zh",
         registry=registry,
-        context=RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"})),
+        context=RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"})),
         model=model,
         execute=execute,
     )
@@ -876,7 +877,7 @@ def test_findings_route_verifies_after_optional_readiness(research, with_readine
         registry=registry,
         context=RunContext(
             principal="test",
-            scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+            scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
         ),
         model=model,
         execute=lambda tool, args, context, remaining: getattr(
@@ -902,7 +903,7 @@ def test_guarded_single_ready_finding_uses_current_quote_and_host_source(
     calls = []
     context = RunContext(
         principal="test",
-        scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
 
     def model(prompt, remaining):
@@ -1064,7 +1065,7 @@ def test_explicit_original_quote_request_uses_current_guarded_excerpt(research):
         registry=registry,
         context=RunContext(
             principal="test",
-            scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+            scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
         ),
         model=model,
         execute=execute,
@@ -1088,7 +1089,7 @@ def test_body_findings_prompt_distinguishes_evidence_id_from_section_id(research
         message="请引用 Key Findings 原文并用中文说明。",
         locale="zh",
         registry=Registry((MANIFEST,), frozenset(tool.executor for tool in MANIFEST.tools)),
-        context=RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"})),
+        context=RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"})),
         model=model,
         execute=lambda *_: pytest.fail("clarify must not call a tool"),
     )
@@ -1184,7 +1185,7 @@ def test_guarded_finding_never_promotes_invalid_or_unverified_content(
         registry=registry,
         context=RunContext(
             principal="test",
-            scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+            scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
         ),
         model=model,
         execute=lambda tool, args, context, remaining: getattr(
@@ -1299,7 +1300,7 @@ def test_guarded_route_leaves_other_questions_and_evidence_on_existing_path(rese
         registry=registry,
         context=RunContext(
             principal="test",
-            scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+            scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
         ),
         model=model,
         execute=execute,
@@ -1351,7 +1352,7 @@ def test_guarded_feature_rechecks_body_scope_before_releasing_summary(
     _, storage, _, _ = research
     auth = AuthContext(
         {"id": 7, "group_name": "registered"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     current_auth = [auth]
     request = SimpleNamespace(
@@ -1441,7 +1442,7 @@ def test_findings_and_readiness_descriptions_keep_separate_routes(research):
     )
     assert registry.tool("document_research", "document_research.readiness").required_scopes == {
         "chat.query",
-        "markdown.read",
+        "ai.explain",
     }
     observed = executors.readiness(facade, {"kb_id": "public", "file_id": SURVEY})
     assert observed.status == "ok"
@@ -1474,7 +1475,7 @@ def test_host_answers_usable_ready_and_soft_stale_status(research):
         message="Is this survey Ready, and is it stale?",
         locale="en",
         registry=registry,
-        context=RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"})),
+        context=RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"})),
         model=model,
         execute=lambda tool, args, context, remaining: executors.readiness(facade, args),
     )
@@ -1549,7 +1550,7 @@ def test_host_renders_only_supported_finding_from_two_current_sections(research)
         message="请总结主要发现",
         locale="zh",
         registry=registry,
-        context=RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"})),
+        context=RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"})),
         model=model,
         execute=execute,
     )
@@ -1601,7 +1602,7 @@ def test_host_verifies_summary_against_displayed_quote(research):
         message="请总结主要发现",
         locale="zh",
         registry=registry,
-        context=RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"})),
+        context=RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"})),
         model=model,
         execute=execute,
     )
@@ -1662,7 +1663,7 @@ def test_host_keeps_only_complete_cited_findings_near_answer_limit(research):
         message="Summarize the Key Findings",
         locale="en",
         registry=registry,
-        context=RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"})),
+        context=RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"})),
         model=model,
         execute=execute,
     )
@@ -1727,7 +1728,7 @@ def test_host_omits_unverified_summary_but_keeps_exact_excerpt(
             raise RuntimeError("test provider error")
         return verification
 
-    context = RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"}))
+    context = RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"}))
     context.model_attempts = used_attempts
     result = run(
         message="请总结主要发现",
@@ -1746,7 +1747,7 @@ def test_host_omits_unverified_summary_but_keeps_exact_excerpt(
 def test_late_verification_result_cannot_publish_summary(research):
     facade, _, _, _ = research
     registry = Registry((MANIFEST,), frozenset(tool.executor for tool in MANIFEST.tools))
-    context = RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"}))
+    context = RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"}))
 
     def execute(tool, args, run_context, remaining):
         return getattr(executors, tool.executor.split(".")[1])(facade, args)
@@ -1893,7 +1894,7 @@ def test_body_read_error_preserves_only_unique_found_report(
         message="Please read the report and summarize its findings",
         locale="en",
         registry=registry,
-        context=RunContext(principal="test", scopes=frozenset({"chat.query", "markdown.read"})),
+        context=RunContext(principal="test", scopes=frozenset({"chat.query", "ai.explain"})),
         model=lambda prompt, remaining: json.dumps(next(actions)),
         execute=execute,
     )
@@ -1927,7 +1928,7 @@ def test_followup_body_read_error_uses_only_current_valid_target(
     _, storage, _, _ = research
     auth = AuthContext(
         {"id": 7, "group_name": "registered"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     current_auth = [auth]
     request = SimpleNamespace(
@@ -1992,7 +1993,7 @@ def test_feature_rejects_removed_catalog_evidence(research, monkeypatch, failure
     _, storage, _, _ = research
     auth = AuthContext(
         {"id": 7, "group_name": "registered"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     request = SimpleNamespace(
         app=SimpleNamespace(
@@ -2101,7 +2102,7 @@ def test_loop_invalidates_catalog_id_after_target_not_found(research):
         registry=registry,
         context=RunContext(
             principal="test",
-            scopes=frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+            scopes=frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
         ),
         model=model,
         execute=lambda tool, args, context, remaining: getattr(
@@ -2157,7 +2158,7 @@ def test_feature_rechecks_auth_between_skill_calls(research, monkeypatch):
     facade, storage, _, _ = research
     full = AuthContext(
         {"id": 7, "group_name": "registered"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     revoked = AuthContext(
         {"id": 7, "group_name": "registered"},
@@ -2210,7 +2211,7 @@ def test_feature_target_roundtrip_refresh_and_correction(research, monkeypatch):
     _, storage, _, state = research
     auth = AuthContext(
         {"id": 7, "group_name": "registered"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     request = SimpleNamespace(
         app=SimpleNamespace(
@@ -2404,7 +2405,7 @@ def test_discovery_contract_read_and_follow_up_share_host_provenance(
     storage.close = lambda: None  # Keep the task fixture alive across two request turns.
     auth = AuthContext(
         {"subject": "operator"},
-        frozenset({"chat.query", "catalog.read", "files.read", "markdown.read"}),
+        frozenset({"chat.query", "catalog.read", "files.read", "ai.explain"}),
     )
     monkeypatch.setattr(host.chat, "Storage", lambda _database: storage)
     monkeypatch.setattr(host.chat, "_resolve_chat_user", lambda request, auth: ("operator", None))
@@ -2525,3 +2526,14 @@ def test_discovery_contract_read_and_follow_up_share_host_provenance(
         json.loads(follow_prompts[0]["prompt"])["selected_target"] == first.response.selected_target
     )
     assert follow.runtime.evidence_ids != ()
+
+
+def test_catalog_only_member_cannot_supply_an_outdated_body(research):
+    facade, storage, _, _ = research
+    target = SelectedTarget(kb_id="public", file_id=SURVEY)
+    storage._conn.execute("INSERT INTO catalog_items VALUES (?, 'outdated', 'outdated')", (SURVEY,))
+    assert facade._document(target) is None
+    assert any(doc.target == target for doc in facade.find_documents("SOA"))
+    storage._conn.execute("DELETE FROM catalog_items")
+    storage._conn.execute("UPDATE files SET local_path=NULL WHERE url=?", (SURVEY,))
+    assert facade._document(target) is None

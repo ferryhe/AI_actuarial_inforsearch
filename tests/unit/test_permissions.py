@@ -13,6 +13,7 @@ from ai_actuarial.shared_auth import (
     OPERATOR_PERMISSIONS,
     PERMISSIONS,
     PREMIUM_PERMISSIONS,
+    PUBLIC_PERMISSIONS_WHEN_AUTH_DISABLED,
     REGISTERED_PERMISSIONS,
     permissions_for_group,
 )
@@ -25,7 +26,22 @@ class TestPermissionGroups:
         """Guest should have read permissions but not write."""
         assert "files.read" in GUEST_PERMISSIONS
         assert "catalog.read" in GUEST_PERMISSIONS
-        assert "markdown.read" in GUEST_PERMISSIONS
+        assert "markdown.read" not in GUEST_PERMISSIONS
+        assert "assistant.internal" not in GUEST_PERMISSIONS
+        assert PUBLIC_PERMISSIONS_WHEN_AUTH_DISABLED == GUEST_PERMISSIONS
+        for group in (
+            "guest",
+            "anonymous",
+            "reader",
+            "registered",
+            "premium",
+            "operator",
+            "operator_ai",
+            "admin",
+        ):
+            permissions = permissions_for_group(group)
+            assert "ai.explain" in permissions
+            assert ("markdown.read" in permissions) == (group not in {"guest", "anonymous"})
         assert "chat.query" in GUEST_PERMISSIONS
         assert "stats.read" in GUEST_PERMISSIONS
         assert "tasks.view" not in GUEST_PERMISSIONS

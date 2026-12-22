@@ -199,6 +199,36 @@ def parse_file_list_query(raw_query: Mapping[str, str | None]) -> FileListQuery:
     )
 
 
+def public_metadata(value: Any) -> Any:
+    """Nested catalog/weekly metadata can include raw extraction and evidence fields."""
+    if isinstance(value, dict):
+        return {
+            key: public_metadata(item)
+            for key, item in value.items()
+            if key
+            not in {
+                "content",
+                "markdown_content",
+                "markdown",
+                "document_content",
+                "raw_text",
+                "full_text",
+                "body",
+                "body_markdown_zh",
+                "body_markdown_en",
+                "text_snippet",
+                "evidence",
+                "retrieved_blocks",
+                "citations",
+                "chunks",
+                "quote",
+            }
+        }
+    if isinstance(value, list):
+        return [public_metadata(item) for item in value]
+    return value
+
+
 def _project_file_row(
     file_row: dict[str, Any], *, include_sensitive: bool = False
 ) -> dict[str, Any]:
@@ -522,12 +552,18 @@ def get_file_detail(
                 "SELECT url, deleted_at FROM files WHERE id = ?", (file_id,)
             ).fetchone()
             file_data = (
-                storage.get_file_with_catalog(str(row[0]), include_markdown=not compact)
+                storage.get_file_with_catalog(
+                    str(row[0]), include_markdown=allow_material_markdown and not compact
+                )
                 if row and row[0] and not row[1]
                 else None
             )
         else:
-            file_data = storage.get_file_with_catalog(url, include_markdown=not compact)
+            file_data = storage.get_file_with_catalog(
+                url, include_markdown=allow_material_markdown and not compact
+            )
+        if file_data and file_data.get("deleted_at"):
+            return None
         if file_data:
             from ai_actuarial.api.services.files_write import has_local_original
             from ai_actuarial.publication_date_site import (
@@ -562,6 +598,8 @@ def get_file_detail(
         storage.close()
     if not file_data:
         return None
+    if not allow_material_markdown:
+        file_data = public_metadata(file_data)
     if include_sensitive:
         return file_data
     return {
@@ -573,9 +611,12 @@ def get_file_detail(
     }
 
 
-def get_file_markdown(*, db_path: str, url: str) -> dict[str, Any]:
+def get_file_markdown(*, db_path: str, url: str) -> dict[str, Any] | None:
     storage = Storage(db_path)
     try:
+        record = storage.get_file_by_url(url)
+        if not record or record.get("deleted_at") or not record.get("local_path"):
+            return None
         markdown_data = storage.get_file_markdown(url)
     finally:
         storage.close()
@@ -634,7 +675,7 @@ def list_files(
                 else {key: public_date_decision(value) for key, value in dates.items()}
             )
     return {
-        "files": projected,
+        "files": projected if allow_material_markdown else public_metadata(projected),
         "total": total,
         "limit": query.limit,
         "offset": query.offset,

@@ -86,7 +86,7 @@ vi.mock("@/context/AuthContext", () => ({
   useAuth: () => ({
     user: { role: testState.guest ? "guest" : "registered" },
     isLoggedIn: !testState.guest,
-    permissions: testState.guest ? [] : ["chat.conversations"],
+    permissions: testState.guest ? ["chat.query","ai.explain"] : ["chat.query","ai.explain","chat.conversations"],
     isLoading: false,
   }),
 }));
@@ -107,7 +107,6 @@ vi.mock("@/lib/navigation", async (importOriginal) => ({
 vi.mock("./api", () => ({
   fetchAvailableDocuments: vi.fn().mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0 }),
   fetchDocumentCategories: vi.fn().mockResolvedValue([]),
-  fetchDocumentMarkdown: vi.fn(),
   clearChatDocumentScope: vi.fn().mockResolvedValue(undefined),
   fetchKnowledgeBases: vi.fn().mockResolvedValue([]),
   queryChat: vi.fn(),
@@ -159,7 +158,7 @@ vi.mock("./useChatSession", async () => {
 
 import { ApiError } from "@/lib/api";
 import Chat from "../Chat";
-import { clearChatDocumentScope, fetchDocumentMarkdown, fetchKnowledgeBases, queryChat } from "./api";
+import { clearChatDocumentScope, fetchKnowledgeBases, queryChat } from "./api";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -182,10 +181,6 @@ beforeEach(() => {
       keywords: [],
     },
   };
-  vi.mocked(fetchDocumentMarkdown).mockResolvedValue({
-    success: true,
-    markdown: { markdown_content: "  \n\t " },
-  });
   vi.mocked(queryChat).mockRejectedValue(new ApiError(
     "Document markdown content is unavailable.",
     422,
@@ -203,46 +198,54 @@ beforeEach(() => {
 
 afterEach(() => cleanup());
 
-it("retries a detail explanation that could not read its markdown without a failed model request", async () => {
+it("retries a detail explanation using the original document identifier", async () => {
   const source = { file_url: "https://example.test/report.pdf", filename: "report.pdf", title: "Report" };
-  testState.routeState = { explainDocument: source, requireDocumentContent: true };
-  vi.mocked(fetchDocumentMarkdown)
-    .mockRejectedValueOnce(new Error("Markdown transport failed"))
-    .mockResolvedValueOnce({ success: true, markdown: { markdown_content: "Report evidence" } });
-  vi.mocked(queryChat).mockResolvedValue({ data: { response: "Line [1]", citations: [] } });
+  testState.routeState = { explainDocument: { ...source, document_content: "discard old text" } };
   render(<Chat />);
   expect(await screen.findByText("Document markdown content is unavailable.")).toBeInTheDocument();
-  expect(queryChat).not.toHaveBeenCalled();
+  vi.mocked(queryChat).mockResolvedValueOnce({ data: { response: "Line [1]", citations: [] } });
   await userEvent.click(screen.getByRole("button", { name: "Retry" }));
-  await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(1));
-  expect(queryChat).toHaveBeenCalledWith(expect.objectContaining({
-    document_file_url: source.file_url,
-    document_content: "Report evidence",
-  }));
+  await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(2));
+  for (const [request] of vi.mocked(queryChat).mock.calls) {
+    expect(request.document_scope).toEqual([source]);
+    expect(request).not.toHaveProperty("document_content");
+    expect(JSON.stringify(request)).not.toContain("discard old text");
+  }
+  expect(vi.mocked(queryChat).mock.calls[1][0].document_scope_switch).toBe(false);
 });
 
-it("only asks about the latest detail when another document replaces a pending load", async () => {
+it("retries the unconfirmed switch only from its prior scope", async () => {
+  const first = { file_url: "https://example.test/a.pdf", filename: "a.pdf", title: "A" };
+  const second = { file_url: "https://example.test/b.pdf", filename: "b.pdf", title: "B" };
+  testState.initialDocumentScope = [first];
+  testState.initialActiveConversationId = "conv-switch";
+  testState.routeState = { explainDocument: second };
+  vi.mocked(queryChat)
+    .mockRejectedValueOnce(new ApiError("Empty", 422, "Empty", {
+      code: "CHAT_DOCUMENT_EMPTY", retryable: true,
+      data: { conversation_id: "conv-switch", message_id: "msg-b", document_scope_from: [first.file_url] },
+    }))
+    .mockResolvedValueOnce({ data: { response: "Ready", citations: [] } });
+  render(<Chat />);
+  await userEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(2));
+  expect(vi.mocked(queryChat).mock.calls[1][0]).toMatchObject({
+    conversation_id: "conv-switch", document_scope: [second],
+    document_scope_switch: true, document_scope_from: [first.file_url],
+  });
+});
+
+it("consumes each detail entry once and switches when a new document replaces it", async () => {
   const first = { file_url: "https://example.test/first.pdf", filename: "first.pdf", title: "First" };
   const second = { file_url: "https://example.test/second.pdf", filename: "second.pdf", title: "Second" };
-  testState.routeState = { explainDocument: first, requireDocumentContent: true };
-  let resolveFirst: () => void = () => {};
-  const firstLoad = new Promise<Awaited<ReturnType<typeof fetchDocumentMarkdown>>>((resolve) => {
-    resolveFirst = () => resolve({ success: true, markdown: { markdown_content: "First body" } });
-  });
-  vi.mocked(fetchDocumentMarkdown).mockReturnValueOnce(firstLoad).mockResolvedValueOnce({
-    success: true, markdown: { markdown_content: "Second body" },
-  });
+  testState.routeState = { explainDocument: first };
   vi.mocked(queryChat).mockResolvedValue({ data: { response: "Line [1]", citations: [] } });
   const { rerender } = render(<Chat />);
-  await waitFor(() => expect(fetchDocumentMarkdown).toHaveBeenCalledWith(first.file_url));
-  testState.routeState = { explainDocument: second, requireDocumentContent: true };
-  rerender(<Chat />);
-  await act(async () => { resolveFirst(); });
   await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(1));
-  expect(queryChat).toHaveBeenCalledWith(expect.objectContaining({
-    document_file_url: second.file_url,
-    document_content: "Second body",
-  }));
+  testState.routeState = { explainDocument: second };
+  rerender(<Chat />);
+  await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(2));
+  expect(vi.mocked(queryChat).mock.calls.map(([request]) => request.document_scope)).toEqual([[first],[second]]);
 });
 
 it("does not replay a detail explanation after returning while its answer is pending", async () => {
@@ -251,7 +254,6 @@ it("does not replay a detail explanation after returning while its answer is pen
   testState.navigate.mockImplementationOnce((_path, options) => {
     if (options?.replace) testState.routeState = options.state;
   });
-  vi.mocked(fetchDocumentMarkdown).mockResolvedValue({ success: true, markdown: { markdown_content: "Pending evidence" } });
   const answer = { data: { response: "Pending evidence [1]", citations: [] } };
   let finish: () => void = () => {};
   let consumedBeforeSend = false;
@@ -264,8 +266,7 @@ it("does not replay a detail explanation after returning while its answer is pen
     const first = render(<Chat />);
     await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(1));
     expect(queryChat).toHaveBeenCalledWith(expect.objectContaining({
-      document_file_url: source.file_url,
-      document_content: "Pending evidence",
+      document_scope: [source],
     }));
 
     first.unmount();
@@ -347,7 +348,7 @@ it("uses the server's daily quota for guest Chat with existing history", async (
 
   await user.type(screen.getByTestId("input-chat-message"), "One more question");
   await user.click(screen.getByTestId("button-send-message"));
-  expect(await screen.findByText(quotaError)).toBeInTheDocument();
+  expect(await screen.findByText("access.quota")).toBeInTheDocument();
   expect(queryChat).toHaveBeenCalledTimes(2);
 });
 
@@ -357,9 +358,7 @@ describe("Issue 347 empty Markdown Chat flow", () => {
 
     await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(1));
     expect(queryChat).toHaveBeenCalledWith(expect.objectContaining({
-      document_content: "",
-      document_filename: "empty.md",
-      document_file_url: "https://example.test/empty.md",
+      document_scope: [{ file_url:"https://example.test/empty.md",filename:"empty.md",title:"Empty report" }],
     }));
 
     await waitFor(() => expect(testState.activeConversationId).toBe("conv-empty"));
@@ -378,14 +377,12 @@ describe("Issue 347 empty Markdown Chat flow", () => {
     expect(testState.messages.some((message) => message.role === "assistant")).toBe(false);
   });
 
-  it("sends Markdown transport failures to the backend as structured source errors", async () => {
-    vi.mocked(fetchDocumentMarkdown).mockRejectedValueOnce(new Error("Markdown transport failed"));
+  it("handles structured source errors without fetching Markdown", async () => {
 
     render(<Chat />);
 
     await waitFor(() => expect(queryChat).toHaveBeenCalledTimes(1));
     expect(queryChat).toHaveBeenCalledWith(expect.objectContaining({
-      document_content: "",
       document_scope: [{
         file_url: "https://example.test/empty.md",
         filename: "empty.md",
@@ -412,10 +409,6 @@ describe("Issue 347 empty Markdown Chat flow", () => {
       keywords: [],
     };
     testState.routeState = { explainDocument: sourceA };
-    vi.mocked(fetchDocumentMarkdown).mockImplementation(async (url) => ({
-      success: true,
-      markdown: { markdown_content: `Markdown for ${url}` },
-    }));
     vi.mocked(queryChat).mockImplementation(async (payload) => ({
       data: {
         conversation_id: typeof payload.conversation_id === "string" ? payload.conversation_id : "conv-prefix",
@@ -442,8 +435,6 @@ describe("Issue 347 empty Markdown Chat flow", () => {
           filename: sourceA.filename,
           title: sourceA.title,
         }],
-        document_file_url: sourceA.file_url,
-        document_content: `Markdown for ${sourceA.file_url}`,
       });
     }
 
@@ -457,8 +448,6 @@ describe("Issue 347 empty Markdown Chat flow", () => {
         filename: sourceB.filename,
         title: sourceB.title,
       }],
-      document_file_url: sourceB.file_url,
-      document_content: `Markdown for ${sourceB.file_url}`,
     });
   });
 
@@ -471,10 +460,6 @@ describe("Issue 347 empty Markdown Chat flow", () => {
     testState.routeState = null;
     testState.initialActiveConversationId = "conv-restored";
     testState.initialDocumentScope = [source];
-    vi.mocked(fetchDocumentMarkdown).mockResolvedValue({
-      success: true,
-      markdown: { markdown_content: "Restored CAS markdown" },
-    });
     vi.mocked(queryChat).mockResolvedValue({
       data: { conversation_id: "conv-restored", response: "Scoped answer", citations: [] },
     });
@@ -495,7 +480,6 @@ describe("Issue 347 empty Markdown Chat flow", () => {
       kb_ids: undefined,
     }));
     expect(vi.mocked(queryChat).mock.calls[0][0]).not.toHaveProperty("document_content");
-    expect(fetchDocumentMarkdown).not.toHaveBeenCalled();
   });
 
   it("blocks follow-ups after restore fails and retries with the restored document scope", async () => {
@@ -511,10 +495,6 @@ describe("Issue 347 empty Markdown Chat flow", () => {
       setScope([source]);
       setLoadError(false);
     };
-    vi.mocked(fetchDocumentMarkdown).mockResolvedValue({
-      success: true,
-      markdown: { markdown_content: "Restored CAS source text" },
-    });
     vi.mocked(queryChat).mockResolvedValue({
       data: { conversation_id: "conv-restore-failed", response: "Scoped answer", citations: [] },
     });
@@ -537,8 +517,6 @@ describe("Issue 347 empty Markdown Chat flow", () => {
     expect(queryChat).toHaveBeenCalledWith(expect.objectContaining({
       conversation_id: "conv-restore-failed",
       document_scope: [source],
-      document_file_url: source.file_url,
-      document_content: "Restored CAS source text",
     }));
   });
 
@@ -553,10 +531,6 @@ describe("Issue 347 empty Markdown Chat flow", () => {
         keywords: [],
       },
     };
-    vi.mocked(fetchDocumentMarkdown).mockResolvedValue({
-      success: true,
-      markdown: { markdown_content: "CAS source text" },
-    });
     vi.mocked(queryChat)
       .mockResolvedValueOnce({
         data: { conversation_id: "conv-guest", response: "Scoped answer", citations: [] },
@@ -619,10 +593,6 @@ describe("Issue 347 empty Markdown Chat flow", () => {
     testState.initialActiveConversationId = "conv-quota-scope";
     testState.initialDocumentScope = [sourceA];
     testState.routeState = { explainDocument: sourceB };
-    vi.mocked(fetchDocumentMarkdown).mockResolvedValue({
-      success: true,
-      markdown: { markdown_content: "SOA source text" },
-    });
     vi.mocked(queryChat)
       .mockRejectedValueOnce(new ApiError(
         "Daily AI chat limit reached (5/day). Please upgrade for higher limits.",
@@ -659,7 +629,7 @@ describe("Issue 347 empty Markdown Chat flow", () => {
       document_scope: [sourceB],
       document_scope_switch: true,
     });
-    expect(await screen.findByText("Daily AI chat limit reached (5/day). Please upgrade for higher limits.")).toBeInTheDocument();
+    expect(await screen.findByText("access.quota")).toBeInTheDocument();
     expect(testState.documentScope).toEqual([sourceB]);
 
     await user.type(screen.getByTestId("input-chat-message"), "Retry after quota");

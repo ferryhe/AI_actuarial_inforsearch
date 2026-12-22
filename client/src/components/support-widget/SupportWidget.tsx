@@ -122,7 +122,7 @@ function AssistantDialog({ open, onClose, label, children }: { open: boolean; on
 
 export default function SupportWidget({ onOpenChange }: { onOpenChange?: (panel: OpenSupportPanel) => void }) {
   const { t, lang } = useTranslation();
-  const { user, permissions } = useAuth();
+  const { user, permissions, readerScope } = useAuth();
   const [location] = useLocation();
   const isChat = location.split("?")[0] === "/chat";
   const [enabled, setEnabled] = useState(false);
@@ -298,7 +298,7 @@ export default function SupportWidget({ onOpenChange }: { onOpenChange?: (panel:
             <IconButton label={t("a11y.close_feedback")} onClick={close}><X className="h-4 w-4" /></IconButton>
           </div>
         }>
-          <AssistantPanel t={t} lang={lang} open={open} onClose={close} feedbackEnabled={feedbackEnabled} identity={JSON.stringify([user?.id, user?.email, permissions])} query={queryAssistant} />
+          <AssistantPanel key={readerScope} t={t} lang={lang} open={open} onClose={close} feedbackEnabled={feedbackEnabled} identity={JSON.stringify([user?.id, user?.email, permissions])} query={queryAssistant} />
         </Suspense>
       ) : <FeedbackForm t={t} lang={lang} open={open} onClose={close} />}
     </SupportPanelErrorBoundary>

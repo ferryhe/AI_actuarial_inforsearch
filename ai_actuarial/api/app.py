@@ -4,12 +4,16 @@ import logging
 import os
 import re
 import secrets
+import time
 
 from fastapi import FastAPI, HTTPException
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from itsdangerous import BadSignature, URLSafeSerializer
 
+from ai_actuarial.answer_policy import AnswerUsage, current_usage
 from ai_actuarial.assistant.router import router as assistant_router
 from ai_actuarial.build_info import public_build_info
 from ai_actuarial.config import settings
@@ -164,6 +168,22 @@ def _bootstrap_admin_token(database) -> None:
         storage.close()
 
 
+def _private_response(path: str) -> bool:
+    return path.startswith(
+        (
+            "/api/chat/",
+            "/api/assistant/",
+            "/api/agentic-rag/",
+            "/api/files/",
+            "/api/rag/files/",
+            "/api/article-interpretations",
+            "/api/download",
+            "/api/export",
+            "/api/auth/me",
+        )
+    )
+
+
 def create_app() -> FastAPI:
     validate_proxy_config()
     config_data = load_sites_config(require_writable=True)
@@ -188,6 +208,15 @@ def create_app() -> FastAPI:
             500: {"description": "Internal server error"},
         },
     )
+
+    app.state.anonymous_ai_explain_enabled = _env_bool("ANONYMOUS_AI_EXPLAIN_ENABLED", True)
+
+    async def validation_error(request, exc):
+        if _private_response(request.url.path):
+            return JSONResponse(status_code=422, content={"detail": "Invalid request"})
+        return await request_validation_exception_handler(request, exc)
+
+    app.add_exception_handler(RequestValidationError, validation_error)
 
     app.add_middleware(
         CORSMiddleware,
@@ -383,7 +412,54 @@ def create_app() -> FastAPI:
 
     class _MetricsMiddleware(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
-            response = await call_next(request)
+            if request.url.path in {
+                "/api/chat/query",
+                "/api/agentic-rag/chat",
+                "/api/assistant/query",
+                "/api/assistant/v1/query",
+                "/api/assistant/runtime/query",
+            }:
+                usage = AnswerUsage()
+                token = current_usage.set(usage)
+                started = time.monotonic()
+                try:
+                    response = await call_next(request)
+                finally:
+                    current_usage.reset(token)
+                if usage.anonymous is not None:
+                    sdk_retries = max(0, usage.http_attempts - usage.calls)
+                    missing_cost = usage.missing_cost + sdk_retries
+                    known_cost = usage.cost_usd if usage.calls > usage.missing_cost else "unknown"
+                    logger.info(
+                        "ai_usage site=%s endpoint=%s anonymous=%d status=%d latency_ms=%d "
+                        "calls=%d http_attempts=%d input_tokens=%d output_tokens=%d missing_usage=%d "
+                        "cost_usd=%s known_cost_usd=%s missing_cost=%d observed_answers=%d "
+                        "copy_hits=%d false_positives=unknown",
+                        app.state.feedback_site_key
+                        or (app.state.site_config.get("article_interpretation") or {}).get(
+                            "environment", "local"
+                        ),
+                        request.url.path,
+                        int(usage.anonymous),
+                        response.status_code,
+                        (time.monotonic() - started) * 1000,
+                        usage.calls,
+                        usage.http_attempts,
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.missing_usage + sdk_retries,
+                        known_cost if not missing_cost else "unknown",
+                        known_cost,
+                        missing_cost,
+                        usage.observed,
+                        usage.hits,
+                    )
+            else:
+                response = await call_next(request)
+            if _private_response(request.url.path) or (
+                request.url.path == "/api/files" and getattr(request.state, "auth_context", None)
+            ):
+                response.headers["Cache-Control"] = "private, no-store"
             record_request(request.url.path)
             return response
 

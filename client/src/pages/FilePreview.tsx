@@ -15,6 +15,8 @@ import {
 } from "lucide-react";
 import { buildFileDetailPath, sanitizeReturnPath, useRawSearchParams } from "@/lib/navigation";
 import { useTranslation } from "@/components/Layout";
+import { ReaderAccess } from "@/components/ReaderAccess";
+import { accessError } from "@/lib/access-error";
 import { useAuth } from "@/context/AuthContext";
 import { useLatestRequestGuard } from "@/hooks/use-latest-request";
 import { apiGet, apiGetBlob, getStoredAuthToken } from "@/lib/api";
@@ -237,9 +239,9 @@ function OriginalPane({ fileInfo, canDownload }: { fileInfo: FileInfo; canDownlo
         <span className="text-[10px] text-muted-foreground ml-auto">{formatBytes(fileInfo.bytes)}</span>
       </div>
       <div className="flex-1 overflow-y-auto p-3">
-        {isPdf ? (
+        {isPdf && canDownload ? (
           <PdfViewer fileUrl={fileInfo.url} errorText={t("fp.preview_error")} />
-        ) : isImage ? (
+        ) : isImage && canDownload ? (
           <ImageViewer key={fileInfo.url} fileUrl={fileInfo.url} errorText={t("fp.preview_error")} />
         ) : (
           <div className="text-center py-12">
@@ -315,6 +317,13 @@ function ChunksPane({ chunks, chunkSets, activeChunkSetId, onChunkSetChange }: {
 }
 
 export default function FilePreview() {
+  const { permissions, readerScope, isLoading } = useAuth();
+  if (isLoading || readerScope === null) return null;
+  if (!permissions.includes("markdown.read")) return <ReaderAccess />;
+  return <PreviewReader key={readerScope} />;
+}
+
+function PreviewReader() {
   const { t } = useTranslation();
   const { permissions } = useAuth();
   const canDownload = permissions.includes("files.download");
@@ -344,9 +353,9 @@ export default function FilePreview() {
       if (!isLatest()) return;
       setData(d);
       setActiveChunkSetId(d.active_chunk_set_id || "");
-    } catch {
+    } catch (error) {
       if (!isLatest()) return;
-      setError(t("fp.preview_error"));
+      setError(accessError(error, t) || t("fp.preview_error"));
     } finally {
       if (isLatest()) setLoading(false);
     }
