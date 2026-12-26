@@ -125,7 +125,13 @@ def main():
         assert request(host, "/assets/world.json")[1] == b"globe"
         assert request(host, "/_internal/reg-prod/access", status=404)[1] == b""
         visited = len(seen)
-        for page in ("/reg_prod/us", "/reg_prod/us/", "/reg_prod/hk", "/reg_prod/hk/", "/reg_prod/markets"):
+        for page in (
+            "/reg_prod/us",
+            "/reg_prod/us/",
+            "/reg_prod/hk",
+            "/reg_prod/hk/",
+            "/reg_prod/markets",
+        ):
             res, _ = request(host, page, status=302, **{"If-None-Match": '"fixture"'})
             assert res.getheader("Location") == "/login?next=" + quote(page, safe="")
         for path in ("/reg_prod/assets/main.js", DIRECTORY, SUMMARY + "/", "/api/v1/reg-prod"):
