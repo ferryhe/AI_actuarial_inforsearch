@@ -964,6 +964,35 @@ def test_authentication_failure_stops_remaining_english_batch(storage):
     assert len(generator.calls) == 1
 
 
+def test_oversized_translation_input_shares_evidence_without_dropping_claims():
+    quote = "Source excerpt " * 260
+    shared = {"id": "e1", "quote": quote, "section": "Results"}
+    optional = {"id": "e2", "quote": "Extra evidence.", "section": "Method"}
+    claims = [
+        {"text": f"测试陈述 {index}", "kind": "source", "evidence": [shared]} for index in range(10)
+    ]
+    claims[-1]["evidence"] = [optional, shared]
+    source = {
+        "title_zh": "样例",
+        "sections": [{"role": "intro", "heading_zh": "摘要", "claims": claims}],
+    }
+    assert len(english._json(source)) > english.MAX_INPUT_CHARS
+    draft = {"coverage": {"context_tokens": 128_000}}
+    messages, _, _ = EnglishTranslationService._build_messages(None, source, draft)
+    payload = json.loads(messages[1]["content"])
+    shared_evidence = payload.pop("source_evidence")
+    assert set(shared_evidence) == {"e1", "e2"}
+    for section in payload["sections"]:
+        for claim in section["claims"]:
+            claim["evidence"] = [shared_evidence[key] for key in claim.pop("evidence_ids")]
+    assert payload == source
+    assert len(messages[1]["content"]) < len(english._json(source)) // 2
+
+    draft["coverage"]["context_tokens"] = english.MAX_OUTPUT_TOKENS
+    with pytest.raises(ValueError, match="english_translation_input_too_large"):
+        EnglishTranslationService._build_messages(None, source, draft)
+
+
 def test_translation_requires_room_for_its_bounded_correction(storage):
     draft = _draft(storage)
     material = english._material(draft)
