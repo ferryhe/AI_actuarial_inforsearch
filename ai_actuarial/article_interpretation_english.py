@@ -77,6 +77,21 @@ def _sha(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def editorial_revision_digest(draft: dict, translation: dict) -> str:
+    """Bind an editorial translation to the Chinese revision and both final texts."""
+    return _sha(
+        _json(
+            [
+                draft.get("manual_edit_revision"),
+                draft.get("title_zh"),
+                draft.get("body_markdown_zh"),
+                translation.get("title_en"),
+                translation.get("body_markdown_en"),
+            ]
+        )
+    )
+
+
 def _source_sections(draft: dict) -> list[dict]:
     claims = draft.get("claims")
     body = str(draft.get("body_markdown_zh") or "").split("\n## 原文出处与阅读", 1)[0]
@@ -1020,12 +1035,12 @@ def read_english_interpretations(database, *, file_url="", interpretation_id="")
                 continue
             source_body_sha256 = _sha(str(draft.get("body_markdown_zh") or ""))
             current_edit_revision = str(draft.get("manual_edit_revision") or "")
-            if current_edit_revision:
-                continue
             translation_edit_revision = str(translation.get("source_manual_edit_revision") or "")
             if current_edit_revision and (
                 translation.get("source_body_sha256") != source_body_sha256
                 or translation_edit_revision != current_edit_revision
+                or translation.get("editorial_revision_sha256")
+                != editorial_revision_digest(draft, translation)
             ):
                 continue
             if (
