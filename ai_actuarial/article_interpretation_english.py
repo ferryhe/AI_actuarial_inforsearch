@@ -145,6 +145,28 @@ def _material(draft: dict) -> dict:
     }
 
 
+def _compact_material(material: dict) -> dict | None:
+    evidence = {}
+    sections = []
+    repeated = False
+    for section in material["sections"]:
+        claims = []
+        for claim in section["claims"]:
+            evidence_ids = []
+            for item in claim["evidence"]:
+                identity = item["id"]
+                repeated |= identity in evidence
+                evidence[identity] = item
+                evidence_ids.append(identity)
+            claims.append(
+                {"text": claim["text"], "kind": claim["kind"], "evidence_ids": evidence_ids}
+            )
+        sections.append({**section, "claims": claims})
+    if not repeated:
+        return None
+    return {**material, "sections": sections, "source_evidence": evidence}
+
+
 def _quote_values(text: str) -> list[str]:
     return [
         next(value for value in match if value)
@@ -442,13 +464,7 @@ class EnglishTranslationService:
         }
 
     def _build_messages(self, material, draft, correction=None, prior_calls=0):
-        messages = [
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": _json(material)},
-        ]
         feedback = _correction_feedback(correction)
-        chars = sum(len(message["content"]) for message in messages)
-        input_bytes = sum(len(message["content"].encode("utf-8")) + 16 for message in messages)
         if feedback:
             feedback_chars = len(feedback)
             feedback_bytes = len(feedback.encode("utf-8")) + 16
@@ -461,12 +477,37 @@ class EnglishTranslationService:
             (draft.get("coverage") or {}).get("context_tokens")
             or MAX_INPUT_CHARS + MAX_OUTPUT_TOKENS + 16
         )
-        if (
-            chars + feedback_chars > MAX_INPUT_CHARS
-            or input_bytes + feedback_bytes + MAX_OUTPUT_TOKENS > context_tokens
-        ):
-            raise ValueError("english_translation_input_too_large")
-        return messages, context_tokens, feedback
+
+        def fits(messages):
+            chars = sum(len(message["content"]) for message in messages)
+            input_bytes = sum(len(message["content"].encode("utf-8")) + 16 for message in messages)
+            return (
+                chars + feedback_chars <= MAX_INPUT_CHARS
+                and input_bytes + feedback_bytes + MAX_OUTPUT_TOKENS <= context_tokens
+            )
+
+        messages = [
+            {"role": "system", "content": PROMPT},
+            {"role": "user", "content": _json(material)},
+        ]
+        if fits(messages):
+            return messages, context_tokens, feedback
+        compact = _compact_material(material)
+        if compact is not None:
+            messages = [
+                {
+                    "role": "system",
+                    "content": PROMPT
+                    + (
+                        "\nEach claim's evidence_ids refers to the source_evidence object. "
+                        "Use only the entries listed for that claim."
+                    ),
+                },
+                {"role": "user", "content": _json(compact)},
+            ]
+            if fits(messages):
+                return messages, context_tokens, feedback
+        raise ValueError("english_translation_input_too_large")
 
     def _content_calls_exhausted_reason(self) -> str:
         runtime = getattr(getattr(self, "generator", None), "runtime", None)
