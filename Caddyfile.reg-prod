@@ -11,7 +11,7 @@ handle @regProdRoutes {
 	}
 	@regProdChat {
 		method POST
-		path_regexp ^/api/v1/reg-prod/markets/us/releases/[^/]+/chat$
+		path_regexp ^/api/v1/reg-prod/markets/(?:us|hk)/releases/[^/]+/chat$
 	}
 	route {
 		vars reg_prod_proxy active
@@ -36,7 +36,7 @@ handle @regProdRoutes {
 			}
 		}
 		map {path} {reg_prod_cache} {
-			~^/reg_prod/(?:us|markets)(?:/|$) "private, no-store"
+			~^/reg_prod/(?:us|hk|markets)(?:/|$) "private, no-store"
 			default "private, no-cache"
 		}
 		header @regProdProtected {

@@ -23,11 +23,12 @@ function authResponse(registered: boolean) {
   } });
 }
 
-function mockNetwork({ ready = true, map = true, preparing = false, registered = false,
+function mockNetwork({ ready = true, map = true, preparing = false, hkOpen = false, registered = false,
   authReply = () => Promise.resolve(authResponse(registered)) } = {}) {
   const fetch = vi.fn(async (path: string) => {
     if (path === "/api/v1/reg-prod/markets") {
-      return ready ? Response.json({ markets: [preparing ? { region_id: "US", status: "preparing" } : US, HK], preview: true })
+      return ready ? Response.json({ markets: [preparing ? { region_id: "US", status: "preparing" } : US,
+        hkOpen ? { ...US, region_id: "HK", release_id: "hk-fixture" } : HK], preview: true })
         : new Response(null, { status: 503 });
     }
     if (path === "/globe/country-boundaries.json") {
@@ -58,6 +59,15 @@ afterEach(() => {
 });
 
 describe("Regulations & Products", () => {
+  it.each([true, false])("opens an available Hong Kong market (registered %s)", async (registered) => {
+    mockNetwork({ hkOpen: true, registered });
+    render(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: /Hong Kong/ }));
+    const name = registered ? "Explore Hong Kong" : "Sign in to explore Hong Kong";
+    expect(await screen.findByRole("link", { name })).toHaveAttribute("href",
+      registered ? "/reg_prod/hk" : "/login?next=%2Freg_prod%2Fhk");
+  });
+
   it.each([true, false])("uses the canonical market link until the session check completes (registered %s)", async (registered) => {
     let finishAuth: () => void = () => {};
     const pending = new Promise<Response>((resolve) => {

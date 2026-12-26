@@ -65,8 +65,8 @@ export default function RegProd() {
   const detail = markets.find(({ region_id }) => region_id === hover) ?? selected;
   const open = markets.filter((item) => item.status === "open");
   const statuses = new Map(markets.map((item) => [item.region_id, item.status]));
-  const explore = selected?.region_id === "US" && selected.status === "open"
-    ? "/reg_prod/us" : undefined;
+  const openRegion = selected?.status === "open" ? selected.region_id : undefined;
+  const explore = openRegion ? `/reg_prod/${openRegion.toLowerCase()}` : undefined;
   const signInRequired = readerScope !== null && !(user?.id && user.email && user.is_active);
   const numbers = new Intl.NumberFormat(lang);
   const dates = new Intl.DateTimeFormat(lang, { dateStyle: "medium", timeZone: "UTC" });
@@ -175,13 +175,13 @@ export default function RegProd() {
             </dl> : <p className="text-sm text-muted-foreground">{t(`reg_prod.${detail.status}`)}</p>}
           </div>}
 
-          {explore && <a href={signInRequired ? regProdAuthPath("login", explore) : explore}
+          {openRegion && explore && <a href={signInRequired ? regProdAuthPath("login", explore) : explore}
             className="mt-auto flex min-h-11 items-center justify-between gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:bg-primary/90"
             onClick={(event) => {
               if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
               try { sessionStorage.setItem(RETURN_KEY, "1"); } catch { /* Navigation still works. */ }
             }}>
-            {t(signInRequired ? "reg_prod.sign_in_US" : "reg_prod.explore_US")} <ArrowRight aria-hidden="true" className="size-4 shrink-0" />
+            {t(signInRequired ? `reg_prod.sign_in_${openRegion}` : `reg_prod.explore_${openRegion}`)} <ArrowRight aria-hidden="true" className="size-4 shrink-0" />
           </a>}
         </section>
       </div>
