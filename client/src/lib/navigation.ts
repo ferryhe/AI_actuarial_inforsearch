@@ -20,7 +20,7 @@ export function sanitizeReturnPath(value: string | null | undefined): string | n
 }
 
 export function regProdReturnPath(value: string | null): string | null {
-  const match = value?.match(/^\/reg_prod\/(?:us|markets)\/?(?:\?[^#\s]*)?$/);
+  const match = value?.match(/^\/reg_prod\/(?:us|hk|markets)\/?(?:\?[^#\s]*)?$/);
   return match?.[0] === value ? value : null;
 }
 

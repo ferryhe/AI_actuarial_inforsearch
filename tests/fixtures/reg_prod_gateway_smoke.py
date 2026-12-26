@@ -16,6 +16,7 @@ from urllib.parse import quote
 CN, US = "aiactuary.cn", "www.aiinforsearch.com"
 SUMMARY = "/api/v1/reg-prod/markets"
 CHAT = f"{SUMMARY}/us/releases/example/chat"
+HK_CHAT = f"{SUMMARY}/hk/releases/example/chat"
 DIRECTORY = f"{SUMMARY}/us/releases/example/catalog"
 MARKDOWN = "/api/files/" + quote("https://example.org/report.pdf?q=a%2Fb", safe="") + "/markdown"
 BODY = json.dumps({"body": "Congressional evidence, rule § 6. " * 250}).encode()
@@ -53,11 +54,13 @@ def main():
                 elif status == 401 and uri in {
                     "/reg_prod/us",
                     "/reg_prod/us/",
+                    "/reg_prod/hk",
+                    "/reg_prod/hk/",
                     "/reg_prod/markets",
                 }:
                     status = 302
                     reply["Location"] = "/login?next=" + quote(uri, safe="")
-                if status == 204 and method == "POST" and uri.partition("?")[0] == CHAT:
+                if status == 204 and method == "POST" and uri.partition("?")[0] in {CHAT, HK_CHAT}:
                     reply["X-Reg-Prod-Turn"] = TURN
                 authorization_ms.append((time.perf_counter() - started) * 1000)
                 self.respond(status, reply)
@@ -66,13 +69,13 @@ def main():
             body = self.rfile.read(int(headers.get("content-length", "0")))
             seen.append((self.command, self.path, headers, body))
             reply = {"Content-Type": "application/json", "ETag": '"fixture"'}
-            if self.path.startswith("/reg_prod/us"):
+            if self.path.startswith(("/reg_prod/us", "/reg_prod/hk")):
                 reply["Content-Type"] = "text/html"
             for status in (502, 504):
                 if self.path == f"{DIRECTORY}/response-{status}":
                     self.respond(status, reply, b"upstream response")
                     return
-            if self.path.startswith(CHAT):
+            if self.path.startswith((CHAT, HK_CHAT)):
                 if headers.get("x-reg-prod-snapshot") == "old-snapshot":
                     self.respond(409, {}, b"snapshot conflict")
                     return
@@ -122,7 +125,7 @@ def main():
         assert request(host, "/assets/world.json")[1] == b"globe"
         assert request(host, "/_internal/reg-prod/access", status=404)[1] == b""
         visited = len(seen)
-        for page in ("/reg_prod/us", "/reg_prod/us/", "/reg_prod/markets"):
+        for page in ("/reg_prod/us", "/reg_prod/us/", "/reg_prod/hk", "/reg_prod/hk/", "/reg_prod/markets"):
             res, _ = request(host, page, status=302, **{"If-None-Match": '"fixture"'})
             assert res.getheader("Location") == "/login?next=" + quote(page, safe="")
         for path in ("/reg_prod/assets/main.js", DIRECTORY, SUMMARY + "/", "/api/v1/reg-prod"):
@@ -135,6 +138,8 @@ def main():
         assert len(seen) == visited
 
         response, _ = request(host, "/reg_prod/us", session="reader")
+        assert response.getheader("Cache-Control") == "private, no-store", response.getheaders()
+        response, _ = request(host, "/reg_prod/hk", session="reader")
         assert response.getheader("Cache-Control") == "private, no-store", response.getheaders()
         request(host, DIRECTORY, session="reader")
         assert "x-reg-prod-turn" not in seen[-1][2]
@@ -185,6 +190,9 @@ def main():
             host, question, "POST", 429, "reader", b'{"fixture":"limit"}', **forged
         )
         assert response.getheader("Retry-After") == "42" and output == b"quotas exhausted"
+        request(host, HK_CHAT, "POST", 401, body=b"{}", **{"X-Reg-Prod-Turn": "client-value"})
+        request(host, HK_CHAT, "POST", session="reader", body=b"{}", **forged)
+        assert seen[-1][2]["x-reg-prod-turn"] == TURN
 
     def measure_directory(host):
         samples = []
