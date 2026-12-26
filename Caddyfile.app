@@ -69,16 +69,6 @@ http://:80 {
 		match status 300 301 302 303 305 306 307 308 4xx 5xx
 	}
 
-	@mainHtml not path /reg_prod/us /reg_prod/us/* /reg_prod/hk /reg_prod/hk/* /reg_prod/markets /reg_prod/markets/*
-	header @mainHtml {
-		defer
-		Cache-Control "no-cache"
-		match {
-			status 2xx
-			header Content-Type text/html*
-		}
-	}
-
 	import {$CADDY_REG_PROD_ROUTES:/etc/caddy/disabled-reg-prod-*.caddy}
 
 	handle /api/* {
@@ -100,6 +90,13 @@ http://:80 {
 	}
 
 	handle {
+		header {
+			Cache-Control "no-cache"
+			match {
+				status 2xx
+				header Content-Type text/html*
+			}
+		}
 		reverse_proxy frontend:5173
 	}
 }
