@@ -90,13 +90,15 @@ http://:80 {
 	}
 
 	handle {
-		header {
-			Cache-Control "no-cache"
-			match {
+		reverse_proxy frontend:5173 {
+			@frontendHtml {
 				status 2xx
 				header Content-Type text/html*
 			}
+			handle_response @frontendHtml {
+				header Cache-Control "no-cache"
+				copy_response
+			}
 		}
-		reverse_proxy frontend:5173
 	}
 }
