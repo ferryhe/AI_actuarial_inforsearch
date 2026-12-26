@@ -96,7 +96,10 @@ http://:80 {
 				header Content-Type text/html*
 			}
 			handle_response @frontendHtml {
-				header Cache-Control "no-cache"
+				header {
+					defer
+					Cache-Control "no-cache"
+				}
 				copy_response
 			}
 		}
