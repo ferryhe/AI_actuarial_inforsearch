@@ -8,7 +8,7 @@ if (!output || !["0", "1"].includes(overseas)) {
 
 const origin = overseas === "1" ? "https://www.aiinforsearch.com" : "https://aiactuary.cn";
 const robots = overseas === "1"
-  ? readFileSync(new URL("../config/robots.overseas.txt", import.meta.url), "utf8")
+  ? readFileSync(new URL("../config/robots.overseas.txt", import.meta.url), "utf8").replaceAll("\r\n", "\n")
   : "User-agent: *\nDisallow: /api/files/\n";
 const index = join(output, "index.html");
 const html = readFileSync(index, "utf8");
