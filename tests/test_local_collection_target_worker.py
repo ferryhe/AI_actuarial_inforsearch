@@ -578,6 +578,16 @@ class _FakeConnection:
         return {"source_site"} if table == "catalog_items" else set()
 
     def execute(self, statement: str, params: tuple):
+        if "c.pipeline_version=?" in statement:
+            candidates = set(params[1]) if len(params) > 1 else self.storage.rows.keys()
+            return _ChunkSetCursor(
+                [
+                    (url, self.storage.rows[url]["sha256"])
+                    for url in candidates
+                    if self.storage.rows.get(url, {}).get("pipeline_version") == params[0]
+                    and not self.storage.rows[url].get("deleted_at")
+                ]
+            )
         if "UPDATE catalog_items SET source_site = ? WHERE file_url = ?" in statement:
             row = self.storage.rows.get(params[1])
             if row:
@@ -836,6 +846,48 @@ def test_worker_startup_exception_json_retains_payload_target(monkeypatch) -> No
     reply = json.loads(output.getvalue())
     assert reply["target"] == "china"
     assert reply["error"] == "database unavailable"
+
+
+def test_pending_derivative_allows_ordinary_unrelated_ready_and_new_original(tmp_path, monkeypatch):
+    monkeypatch.setattr(capacity, "ensure_capacity", lambda **_: None)
+    storage = _FakeStorage(tmp_path)
+    old = _item(
+        "https://example.test/current.pdf", b"%PDF-1.7\noriginal", "Pricing models use AI methods."
+    )
+    unrelated = _item(
+        "https://example.test/other.pdf",
+        b"%PDF-1.7\nother",
+        "Pricing models use AI methods.",
+        version=18,
+    )
+    builds = []
+    assert (
+        _apply_payload(tmp_path, storage, "overseas", [old, unrelated], builds)["ready_status"]
+        == "succeeded"
+    )
+    storage.rows[old["url"]]["pipeline_version"] = worker._DERIVATIVE_PENDING_PIPELINE
+    checked = []
+
+    def confirm(_, kb, articles):
+        checked.append(articles)
+        return {"index_version_id": kb.kb_id}
+
+    monkeypatch.setattr(worker, "_confirm_current_ready", confirm)
+    ready_other = _apply_payload(
+        tmp_path,
+        storage,
+        "overseas",
+        [],
+        builds,
+        ready_pending=True,
+        ready_checks=[(unrelated["url"], unrelated["raw_sha256"])],
+    )
+    assert ready_other["ready_status"] == "succeeded"
+    assert checked == [{(unrelated["url"], unrelated["raw_sha256"])}]
+    replacement = _item(old["url"], b"%PDF-1.7\nnew original", old["markdown"], version=19)
+    newer = _apply_payload(tmp_path, storage, "overseas", [replacement], builds)
+    assert newer["ready_status"] == "succeeded"
+    assert newer["acknowledgements"][0]["raw_sha256"] == replacement["raw_sha256"]
 
 
 def test_worker_main_accepts_valid_source_batch_above_interpretation_stream_cap(

@@ -62,6 +62,10 @@ interface FileData {
   crawl_time?: string;
   last_seen?: string;
   publication_date?: string | null;
+  date_evidence?: Partial<Record<"cover" | "document_version" | "revision", {
+    status: string;
+    value?: string;
+  }>>;
   category?: string;
   summary?: string;
   keywords?: string[];
@@ -1106,6 +1110,18 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
                   ? <time dateTime={file.publication_date}>{formatPublicationDate(file.publication_date, lang)}</time>
                   : t("db.publication_date_unknown")}
               </MetaRow>
+              {([
+                ["cover", "fv.cover_date"],
+                ["document_version", "fv.document_version_date"],
+                ["revision", "fv.revision_date"],
+              ] as const).map(([semantic, label]) => {
+                const date = file.date_evidence?.[semantic];
+                return date?.status === "verified" && date.value ? (
+                  <MetaRow key={semantic} label={t(label)} testId={`text-${semantic}-date`}>
+                    <time dateTime={date.value}>{formatPublicationDate(date.value, lang)}</time>
+                  </MetaRow>
+                ) : null;
+              })}
               <MetaRow label={t("fv.collected_date")} testId="text-collected">{formatDate(file.crawl_time || file.last_seen)}</MetaRow>
             </tbody>
           </table>

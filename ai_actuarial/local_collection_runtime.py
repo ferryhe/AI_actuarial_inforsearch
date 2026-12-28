@@ -55,6 +55,7 @@ from ai_actuarial.collection_catalog import (
     scope_key,
     stage_catalog_candidates,
 )
+from ai_actuarial.collection_quality import collection_quality_candidates, finish_collection_quality
 from ai_actuarial.collection_site_skills import (
     CAS_GRANTS,
     IABA_FILES,
@@ -4728,6 +4729,11 @@ def _prepare_hub_article(
                 category_keys and category_keys[0] == "AI" and source_primary_category == "AI"
             ),
             "legacy_hub_annotation": not newly_enriched,
+            **(
+                {"requires_derivative_repair": True}
+                if existing.get("requires_derivative_repair")
+                else {}
+            ),
         },
         new_version,
         newly_enriched,
@@ -5764,6 +5770,7 @@ def _stream_target(
     *,
     preview: bool = False,
     ready_checks: list[tuple[str, str]] | None = None,
+    original_derivative: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if any(
         item.get("registry_version") is not None
@@ -5780,9 +5787,12 @@ def _stream_target(
         raise RuntimeErrorSafe("fresh Hub source override state is required before dispatch")
     payload_items = []
     for item in items:
-        raw = Path(item["artifact_path"]).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != item["raw_sha256"]:
-            raise RuntimeErrorSafe("target source bytes changed after Hub validation")
+        source_bytes = {}
+        if original_derivative is None:
+            raw = Path(item["artifact_path"]).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != item["raw_sha256"]:
+                raise RuntimeErrorSafe("target source bytes changed after Hub validation")
+            source_bytes["raw_bytes_b64"] = base64.b64encode(raw).decode("ascii")
         payload_items.append(
             {
                 key: item.get(key)
@@ -5826,7 +5836,12 @@ def _stream_target(
                 if item.get("registry_version") is not None
                 else {}
             )
-            | {"raw_bytes_b64": base64.b64encode(raw).decode("ascii")}
+            | (
+                {"requires_derivative_repair": True}
+                if item.get("requires_derivative_repair")
+                else {}
+            )
+            | source_bytes
         )
     return _invoke_target_worker(
         config,
@@ -5839,6 +5854,7 @@ def _stream_target(
             **({"ready_checks": ready_checks} if ready_checks else {}),
             "preview_only": bool(preview),
             "approved_categories": _load_category_keys(),
+            **({"original_derivative": original_derivative} if original_derivative else {}),
         },
     )
 
@@ -6090,9 +6106,15 @@ def _sync_versioned_evidence(
             "target": target,
             **(worker_options or {}),
         }
+        quality_versions = payload.pop("quality_versions", None)
+        quality_params = {"quality_versions": quality_versions} if quality_versions else {}
+        quality_ids = {item["version_id"] for item in quality_versions or ()}
         revision = None
         try:
-            reply = _invoke_target_worker(config, target, {**payload, "events": []})
+            reply = _invoke_target_worker(
+                config, target, {**payload, **quality_params, "events": []}
+            )
+            quality_readback = reply.get("quality_readback")
             observed = reply[revision_key]
             if type(observed) is not int or observed < 0:
                 raise RuntimeErrorSafe(f"target returned an invalid {revision_key}")
@@ -6101,7 +6123,20 @@ def _sync_versioned_evidence(
                 events = read_page(revision, database_url=hub)
                 if not events:
                     break
-                reply = _invoke_target_worker(config, target, {**payload, "events": events})
+                changed_quality = quality_ids and any(
+                    event["source_version"]["version_id"] in quality_ids for event in events
+                )
+                reply = _invoke_target_worker(
+                    config,
+                    target,
+                    {
+                        **payload,
+                        **(quality_params if changed_quality else {}),
+                        "events": events,
+                    },
+                )
+                if changed_quality:
+                    quality_readback = reply.get("quality_readback")
                 if reply[revision_key] != events[-1]["revision"]:
                     raise RuntimeErrorSafe(f"target did not confirm all {operation} revisions")
                 revision = reply[revision_key]
@@ -6109,6 +6144,8 @@ def _sync_versioned_evidence(
             for key in diagnostics:
                 if reply.get(key):
                     results[target][key] = reply[key]
+            if quality_readback is not None:
+                results[target]["quality_readback"] = quality_readback
             if read_page(revision, database_url=hub, limit=1):
                 results[target]["pending"] = True
         except Exception as exc:
@@ -6130,7 +6167,7 @@ def _sync_report_materials(config, hub):
     )
 
 
-def _sync_original_dates(config, hub, *, pending_after_version=0):
+def _sync_original_dates(config, hub, *, pending_after_version=0, quality_versions=None):
     from ai_actuarial.publication_date_hub import date_projection_page
 
     return _sync_versioned_evidence(
@@ -6139,8 +6176,11 @@ def _sync_original_dates(config, hub, *, pending_after_version=0):
         date_projection_page,
         "sync_original_dates",
         "date_revision",
-        ("pending_dates", "pending_dates_next_after_version"),
-        worker_options={"pending_after_version": pending_after_version},
+        ("pending_dates", "pending_dates_next_after_version", "quality_readback"),
+        worker_options={
+            "pending_after_version": pending_after_version,
+            **({"quality_versions": quality_versions} if quality_versions else {}),
+        },
     )
 
 
@@ -10340,6 +10380,16 @@ def _run_site(
             )
         )
     state.pop("active_source_portal_daily_run", None)
+    quality = None
+    quality_candidates = []
+    quality_truncated = False
+    if not preview and config.get("_daily_quality"):
+        try:
+            quality_candidates, quality_truncated = collection_quality_candidates(
+                state, site_id, captured, processed, hub
+            )
+        except Exception as exc:
+            quality = {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"}
     if not preview:
         try:
             rechecks = _persist_report_observations(state, config, hub, site_id)
@@ -10368,8 +10418,17 @@ def _run_site(
                     )
         except Exception as exc:
             evidence.append(f"Report relationships queued for retry: {type(exc).__name__}: {exc}")
+        date_targets = {}
         try:
-            for target, result in _sync_original_dates(config, hub).items():
+            quality_versions = [
+                row["identity"]
+                for row in quality_candidates
+                if row["reading"] and row["reading"].get("primary") == "AI"
+            ]
+            date_targets = _sync_original_dates(
+                config, hub, **({"quality_versions": quality_versions} if quality_versions else {})
+            )
+            for target, result in date_targets.items():
                 if result.get("error"):
                     evidence.append(f"Original dates pending in {target}: {result['error']}")
                 elif result.get("pending"):
@@ -10380,6 +10439,15 @@ def _run_site(
                     )
         except Exception as exc:
             evidence.append(f"Original dates queued for retry: {type(exc).__name__}: {exc}")
+        if config.get("_daily_quality") and quality is None:
+            quality = finish_collection_quality(
+                state,
+                site_id,
+                date_text,
+                quality_candidates,
+                date_targets,
+                truncated=quality_truncated,
+            )
     scan_error = None
     if not preview:
         try:
@@ -10428,6 +10496,13 @@ def _run_site(
     else:
         source_error = None
         source_status = "succeeded"
+    if (
+        quality
+        and quality.get("status") == "checked"
+        and not quality["checked_count"]
+        and source_status != "succeeded"
+    ):
+        quality["status"] = "not_run"
     if captured["request_count"]:
         evidence.append(
             f"HTTP requests={captured['request_count']}/{budget_pause['cap']}; frontier_remaining={captured['frontier_remaining']}; downloaded={len(downloaded)}"
@@ -10613,7 +10688,7 @@ def _run_site(
             **({"catalog_runs": [catalog_run]} if catalog_run else {}),
         }
     if catalog_run is not None:
-        return _publish_catalog_receipt(
+        receipt = _publish_catalog_receipt(
             receipts_dir,
             state,
             inventory,
@@ -10623,15 +10698,17 @@ def _run_site(
             source_error or catalog_error,
             telemetry,
         )
-    return _write_receipt(
-        receipts_dir,
-        date_text,
-        site_id,
-        stages,
-        evidence,
-        source_error,
-        telemetry,
-    )
+    else:
+        receipt = _write_receipt(
+            receipts_dir,
+            date_text,
+            site_id,
+            stages,
+            evidence,
+            source_error,
+            telemetry,
+        )
+    return {**receipt, "collection_quality": quality} if quality is not None else receipt
 
 
 def _restore_hub_blob(version: dict[str, Any], raw: bytes, hub: DatabaseConfig) -> None:
@@ -10667,11 +10744,14 @@ def _restore_hub_blob(version: dict[str, Any], raw: bytes, hub: DatabaseConfig) 
 
 
 def _refresh_pending_target_item(
-    item: dict[str, Any], hub: DatabaseConfig
+    item: dict[str, Any], hub: DatabaseConfig, *, schema: str | None = None
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Re-read durable retries so old any-category-AI snapshots cannot publish."""
     current = content_hub_read_version(
-        str(item.get("url") or ""), str(item.get("raw_sha256") or ""), hub
+        str(item.get("url") or ""),
+        str(item.get("raw_sha256") or ""),
+        hub,
+        **({"schema": schema} if schema is not None else {}),
     )
     if not current or current.get("excluded_reason"):
         return None, "exact Hub version is missing, excluded, or no longer enriched"
@@ -10725,6 +10805,11 @@ def _refresh_pending_target_item(
         "result_sha256": annotation.get("result_sha256"),
         "legacy_hub_annotation": True,
         "blob_availability": "present" if current.get("blob_available") else "missing",
+        **(
+            {"requires_derivative_repair": True}
+            if current.get("requires_derivative_repair")
+            else {}
+        ),
     }
     return refreshed, None
 
@@ -11235,6 +11320,9 @@ def _daily_run(
             else _connection_url(Path(config["hub_connection_file"]).expanduser())
         )
         results = []
+        site_config = (
+            {**config, "_daily_quality": True} if not (preview or observe_only) else config
+        )
         run_count = 0
         shared_catalog = {}
         planned = [
@@ -11265,7 +11353,7 @@ def _daily_run(
                         _run_site(
                             site,
                             date_text,
-                            config,
+                            site_config,
                             state,
                             hub,
                             shared_catalog=shared_catalog,
@@ -11318,6 +11406,21 @@ def _daily_run(
             "run_count": run_count,
             "preview": preview,
             "elapsed_seconds": time.perf_counter() - run_started,
+            **(
+                {
+                    "collection_quality": {
+                        "schema_version": 1,
+                        "sites": {
+                            row["site_id"]: row.pop("collection_quality", None)
+                            or {"status": "not_run"}
+                            for row in results
+                        },
+                        "pending_retries": len(state.get("collection_quality_pending", {})),
+                    }
+                }
+                if not (preview or observe_only)
+                else {}
+            ),
         }
 
 
@@ -11390,6 +11493,11 @@ def build_parser() -> argparse.ArgumentParser:
     dates.add_argument("--version-id", type=int, action="append", default=[])
     dates.add_argument("--limit", type=int, default=100)
     dates.add_argument("--apply", action="store_true")
+    dates.add_argument(
+        "--expect-preview",
+        type=Path,
+        help="apply only matching explicit versions from a prior JSON preview",
+    )
     dates.add_argument("--json", action="store_true")
     sync_dates = sub.add_parser(
         "sync-dates", help="resume each serving site's independent date projection"
@@ -11402,6 +11510,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="continue a site's pending date review page",
     )
     sync_dates.add_argument("--json", action="store_true")
+    derivative = sub.add_parser(
+        "repair-original-derivative", help="preview or resume one exact archived Markdown repair"
+    )
+    derivative.add_argument("--config", type=Path, required=True)
+    derivative.add_argument("--candidate", type=Path, required=True)
+    derivative.add_argument("--apply-preview", type=Path)
+    derivative.add_argument("--receipt", type=Path)
+    derivative.add_argument("--json", action="store_true")
     shadow = sub.add_parser(
         "shadow-weekly-dates", help="compare frozen weekly members in a local site copy"
     )
@@ -11582,6 +11698,19 @@ def main(argv: list[str] | None = None) -> int:
                 output = shadow_weekly_dates(storage, args.snapshot_id, bindings=bindings)
             finally:
                 storage.close()
+        elif args.command == "repair-original-derivative":
+            from ai_actuarial.original_derivative_repair import repair_original_derivative
+
+            config = _load_config(args.config.resolve())
+            hub = _connection_url(Path(config["hub_connection_file"]).expanduser())
+            with _exclusive_lock(Path(config["state_root"]).resolve() / "runtime.lock"):
+                output = repair_original_derivative(
+                    config,
+                    hub,
+                    args.candidate,
+                    preview_path=args.apply_preview,
+                    receipt_path=args.receipt,
+                )
         elif args.command in {
             "backfill-dates",
             "sync-dates",
@@ -11601,6 +11730,11 @@ def main(argv: list[str] | None = None) -> int:
                     limit=args.limit,
                     version_ids=args.version_id,
                     apply=args.apply,
+                    expected_preview=(
+                        json.loads(args.expect_preview.read_text(encoding="utf-8-sig"))
+                        if args.expect_preview
+                        else None
+                    ),
                 )
             elif args.command == "sync-dates":
                 if args.pending_after_version < 0:
@@ -11843,6 +11977,18 @@ def main(argv: list[str] | None = None) -> int:
                     row.get("pending")
                     or (args.command == "sync-materials" and row.get("conflicts"))
                     for row in output["targets"].values()
+                )
+                else 0
+            )
+        if args.command == "backfill-dates" and args.expect_preview:
+            return (
+                2 if any(entry["disposition"] == "conflict" for entry in output["versions"]) else 0
+            )
+        if args.command == "repair-original-derivative" and args.apply_preview:
+            return (
+                2
+                if any(
+                    entry.get("ready_status") != "succeeded" for entry in output["targets"].values()
                 )
                 else 0
             )

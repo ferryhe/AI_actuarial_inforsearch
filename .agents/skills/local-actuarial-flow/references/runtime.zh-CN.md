@@ -91,6 +91,27 @@ python .agents/skills/local-actuarial-flow/scripts/local_flow.py report --date 2
 
 `--runtime-output` 仅为日报补充执行、异常和总耗时证据，不改变回执或 case ledger。没有传运行输出时，无回执不能证明未运行；计划与实际收据站点仍分开显示。报告中的观察数会累加同日重试，唯一数按回执中的精确身份集合去重。旧回执没有的请求、页面、文件类型、转换或分类指标显示“未记录”，不能填成零。AI 首类仅读取运行时明确记录的首类候选，不能从旧版任意类别 AI 候选或日期推断。
 
+06:00 运行清单的 `collection_quality` 留存确切原件的日期、网页页头和正文质检，以及两个目标各自的实际读回。每个来源每轮最多核查 100 个确切原件，包含最多 8 个之前尚未确认的重试。质检复用既有日期投影请求，从本机 Hub 和两站当前版本取证。两站读回、待确认和重试恢复分别呈现。09:00 日报沿用前日的运行清单，有检查而无异常时明确写 0 项。缺少对应的运行清单时标记未知。
+
+### 历史原件的精确修复
+
+先用两站在用原件的 URL、SHA-256 和 Hub 版本号形成同批清单。日期预览和应用使用同组 `--version-id`，每批最多 100 项。保留预览 JSON 作为审批和复核依据。
+
+```powershell
+python -m ai_actuarial.local_collection_runtime backfill-dates --config <isolated-config.json> --version-id 11 --json
+python -m ai_actuarial.local_collection_runtime backfill-dates --config <isolated-config.json> --version-id 11 --expect-preview <date-preview.json> --apply --json
+python -m ai_actuarial.local_collection_runtime sync-dates --config <isolated-config.json> --json
+```
+
+正文修复使用逐原件 JSON。清单记录 `version_id`、`url`、`raw_sha256`、旧 Markdown 变体和 Hub 摘要哈希（`prior_markdown_text_variant_id`、`prior_bound_markdown_sha256`、`prior_annotation_result_sha256`）、候选正文相对路径和 UTF-8 SHA-256（`candidate_markdown_file`、`candidate_markdown_sha256`），以及 `recipe`、`run_id` 和既有富信息合同下经过校对的 `candidate_enrichment`。保存预览和应用回执到不同文件。
+
+```powershell
+python -m ai_actuarial.local_collection_runtime repair-original-derivative --config <isolated-config.json> --candidate <one-original.json> --json
+python -m ai_actuarial.local_collection_runtime repair-original-derivative --config <isolated-config.json> --candidate <one-original.json> --apply-preview <derivative-preview.json> --receipt <apply-receipt.json> --json
+```
+
+预览记录各站旧稿、语言包、原件和索引锚点。应用按站核对当前身份和预览后是否有人工更正，再按原生流程写入变体、双语衍生内容、索引和 Ready 确认。中途中断时用同一预览和回执继续。只有活动索引的块确实指向新稿哈希，才记为 Ready。回退按预览锚点恢复旧 Hub 变体、目标衍生物和绑定，复验索引和两站读回。生产应用前需用在服版本演练，保留原件、旧注释、数据与活动发布的外部备份。
+
 ### 独立来源故障探索（web-listening 3.3.0）
 
 来源站点失败且需要单独复现公开页面或附件时，可运行隔离安装的 `web-listening 3.3.0`。该版本要求 Python 3.12；从仓库私有目录选择这个明确的可执行文件，不调用全局 `web-listening` 0.1.0，不自动安装或升级：

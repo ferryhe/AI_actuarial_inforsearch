@@ -24,6 +24,7 @@ from ai_actuarial.api.services.weekly_updates import (
     get_weekly_update_summary_files,
     shadow_weekly_dates,
 )
+from ai_actuarial.collectors.web_page import WebPageCollector
 from ai_actuarial.publication_date_hub import (
     backfill_original_dates,
     date_projection_page,
@@ -36,6 +37,7 @@ from ai_actuarial.publication_dates import (
     operator_publication_decision,
     pending_date_decisions,
     report_date_bindings,
+    select_original_date_title,
 )
 from ai_actuarial.report_material_site import apply_material_projection
 from ai_actuarial.report_materials import (
@@ -65,6 +67,173 @@ def test_url_date_precedes_webpage_date():
     url = "https://example.org/2025/10/report/"
     proof = extract_original_dates(_html("<p>Published: November 2026</p>", url=url), url, TITLE)
     assert date_decision(proof["evidence"])["publication"]["value"] == "2025-10"
+
+
+@pytest.mark.parametrize(
+    ("label", "slot", "value", "semantic"),
+    [
+        ("Publication date", "21-09-2026", "2026-09-21", "publication"),
+        ("Date de publication", "21-09-2026", "2026-09-21", "publication"),
+        ("Date de publication", "03-04-2026", "2026-04-03", "publication"),
+    ],
+)
+def test_cia_publication_header(label, slot, value, semantic, tmp_path):
+    url = "https://www.cia-ica.ca/publications/example/"
+    intro = "The paper introduces a long-term capital framework and explains its uses in insurance."
+    raw = _html(
+        f'<div class="meta-details"><h1>{TITLE}</h1><datetime>{label}: {slot}</datetime>'
+        "<p>Version: Current</p><p>Language available: Bilingual</p>"
+        '<a data-type="file" href="/download.php?p=1&amp;fid=2">Download publication</a>'
+        f'</div><div class="row mb-3"><p>{intro}</p><p>{intro}</p></div>',
+        url=url,
+    ).replace(f"<h1>{TITLE}</h1>".encode(), b"", 1)
+    (fact,) = extract_original_dates(raw, url, TITLE)["evidence"]
+    assert (fact["semantic"], fact["value"], fact["excerpt"]) == (
+        semantic,
+        value,
+        f"{label}: {slot}",
+    )
+    assert fact["location"].endswith("/datetime")
+    markdown = runtime._extract_markdown(raw, "text/html", url, tmp_path)
+    assert markdown.startswith(f"# {TITLE}\n\n{label}: {slot}")
+    assert "Version: Current" in markdown
+    assert "Language available: Bilingual" in markdown
+    assert "[Download publication](https://www.cia-ica.ca/download.php?p=1&fid=2)" in markdown
+    assert markdown.count(intro) == 1
+
+
+def test_cia_header_preserves_legacy_readable_sections(tmp_path):
+    url = "https://www.cia-ica.ca/fr/publications/example/"
+    intro = "Cette publication présente un cadre de gestion du capital pour les assureurs."
+    section = "Le document décrit les tests de sensibilité, leur portée et l’interprétation des résultats."
+    raw = _html(
+        f'<div class="meta-details"><h1>{TITLE}</h1><datetime>Date de publication: 21-09-2026</datetime>'
+        "<p>Version: En cours</p><p>Langue disponible: Bilingue</p>"
+        '<a data-type="file" href="/download?f=2">Télécharger la publication</a></div>'
+        f'<div class="row mb-3"><p>{intro}</p><p>{intro}</p></div>'
+        f'<div class="row mb-3"><h2>Résultats et recommandations</h2><p>{section}</p></div>'
+        '<nav><a href="/menu">Voir la navigation latérale</a></nav>',
+        url=url,
+    ).replace(f"<h1>{TITLE}</h1>".encode(), b"", 1)
+    baseline = WebPageCollector._readable_text(raw.decode(), url)
+    assert "Résultats et recommandations" in baseline and section in baseline
+    markdown = runtime._extract_markdown(raw, "text/html", url, tmp_path)
+    assert markdown.startswith(f"# {TITLE}\n\nDate de publication: 21-09-2026")
+    assert "[Télécharger la publication](https://www.cia-ica.ca/download?f=2)" in markdown
+    assert markdown.count(intro) == 1
+    assert "Résultats et recommandations" in markdown and section in markdown
+    assert "Voir la navigation latérale" not in markdown
+
+
+@pytest.mark.parametrize(
+    ("machine", "visible", "expected"),
+    [("2026-07-15T12:00:00Z", "07/15/2026", "2026-07-15"), ("2026-07-16", "07/15/2026", None)],
+)
+def test_cas_article_byline_compares_time_to_machine_value(machine, visible, expected, tmp_path):
+    url = "https://www.casact.org/article/example"
+    raw = _html(
+        f'<div class="node__meta"><time datetime="{machine}">{visible}</time></div>'
+        "<p>An article about actuarial modelling, computation and insurance portfolios.</p>",
+        url=url,
+    )
+    dates = date_decision(extract_original_dates(raw, url, TITLE)["evidence"])
+    assert dates["publication"].get("value") == expected
+    if expected:
+        assert dates["publication"]["evidence"][0]["excerpt"] == visible
+        assert dates["publication"]["evidence"][0]["value_excerpt"] == machine
+        assert visible in runtime._extract_markdown(raw, "text/html", url, tmp_path)
+    else:
+        assert dates["publication"]["reason"] == "conflicting_dates"
+
+
+def test_pdf_letter_dated_at_issue_excludes_the_course_date():
+    title = "Programma del corso"
+    url = "https://www.sia-attuari.it/corsi/Circ_FAC_05_2026.pdf"
+    raw = _cover(
+        title,
+        "Roma, 28 aprile 2026",
+        "A tutti gli iscritti",
+        "Albo Nazionale Attuari",
+        "Prot. n. 010/26",
+        "Cari Colleghi",
+        "Il corso si terra il 13 maggio 2026.",
+        language="it",
+    )
+    extraction = extract_original_dates(raw, url, title)
+    result = date_decision(extraction["evidence"])["publication"]
+    assert result["value"] == "2026-04-28"
+    assert result["evidence"][0]["excerpt"] == "Roma, 28 aprile 2026"
+    for wrong_title, wrong_url in (
+        (TITLE, url),
+        (title, url.replace("sia-attuari.it", "example.org")),
+    ):
+        assert not extract_original_dates(raw, wrong_url, wrong_title)["evidence"]
+
+
+@pytest.mark.parametrize(
+    ("title", "lines", "url", "semantic", "value"),
+    [
+        (
+            "Materiale didattico",
+            ("Design of Actuarial", "Models and Workflows", "13 Maggio 2026", "The Speaker"),
+            "https://www.sia-attuari.it/materiale/Corso_Attuari_FAC_example.pdf",
+            "cover",
+            "2026-05-13",
+        ),
+        (
+            "Claims Analysis: Appendix C. Technical Methodology",
+            (
+                "Claims Analysis",
+                "Appendix C. Technical Methodology",
+                "Version: 3.0",
+                "Date: December 16, 2025",
+            ),
+            "https://forum.casact.org/article/example/attachment/350586.pdf",
+            "document_version",
+            "2025-12-16",
+        ),
+        (
+            "Explainable AI for Executives in the Insurance Industry",
+            (
+                "EXPLAINABLE ARTIFICIAL INTELLIGENCE",
+                "FOR C-LEVEL EXECUTIVES IN INSURANCE",
+                "SEPTEMBER 2024",
+                "[Image]",
+                "AAE",
+                "DISCUSSION",
+                "PAPER",
+            ),
+            "https://actuary.eu/wp-content/uploads/2024/08/AAE-Discussion-Paper-on-XAI-DEF.pdf",
+            "publication",
+            "2024-09",
+        ),
+    ],
+)
+def test_pdf_source_context_keeps_date_semantics_and_precision(title, lines, url, semantic, value):
+    proof = extract_original_dates(_cover(title, *lines), url, title)
+    dates = date_decision(proof["evidence"])
+    assert dates[semantic]["value"] == value
+    if semantic != "publication":
+        assert dates["publication"]["status"] == "pending"
+
+
+def test_aae_cover_date_requires_an_equivalent_title_not_an_extra_topic():
+    url = "https://actuary.eu/wp-content/uploads/2024/08/AAE-Discussion-Paper-on-XAI-DEF.pdf"
+    cover_title = "Explainable Artificial Intelligence for C-Level Executives in Insurance"
+    alias = "Explainable AI for Executives in the Insurance Industry"
+    unrelated = "Explainable AI for Insurance Executives: A Survey of Fraud Detection Models"
+    raw = _cover(
+        cover_title,
+        "EXPLAINABLE ARTIFICIAL INTELLIGENCE",
+        "FOR C-LEVEL EXECUTIVES IN INSURANCE",
+        "SEPTEMBER 2024",
+        "AAE DISCUSSION PAPER",
+    )
+    bad = extract_original_dates(raw, url, unrelated)
+    assert date_decision(bad["evidence"], bad["reason"])["publication"]["status"] == "pending"
+    selected = select_original_date_title(raw, url, [alias, unrelated, cover_title])
+    assert unrelated not in selected.get("title_candidates", ())
+    assert date_decision(selected["extraction"]["evidence"])["publication"]["value"] == "2024-09"
 
 
 def test_url_and_cover_dates_take_precedence_over_markdown_dates():

@@ -36,7 +36,7 @@ NEW_PUBLICATION_MAX_AGE_DAYS = 30
 _LABEL = re.compile(
     r"(?P<label>(?:(?:the |this )?report |(?:this )?article )?"
     r"(?:first published(?: online)?|originally published|published(?: online)?|publication date|last updated|updated|modified|revised|"
-    r"revision date|document version date|version date|发布日期|出版日期|修订日期))"
+    r"date de publication|revision date|document version date|version date|发布日期|出版日期|修订日期))"
     r"(?:\s+on)?(?:(?:\s*[:：]\s*|\s+)(?P<date>.*))?",
     re.I,
 )
@@ -96,6 +96,7 @@ _ISSUE_MASTHEAD = re.compile(
 _MONTHS = (
     "january february march april may june july august september october november december".split()
 )
+_ITALIAN_MONTHS = "gennaio febbraio marzo aprile maggio giugno luglio agosto settembre ottobre novembre dicembre".split()
 _PRECISION = {4: "year", 7: "month", 10: "day"}
 
 
@@ -129,6 +130,10 @@ def normalize_date(value):
     match = re.fullmatch(r"(\d{1,2})\s+([A-Za-z]+)\.?\s+(\d{4})", text)
     if match:
         day, month, year = match.groups()
+        if month.casefold() in _ITALIAN_MONTHS:
+            return normalize_date(
+                f"{year}-{_ITALIAN_MONTHS.index(month.casefold()) + 1:02}-{int(day):02}"
+            )
         return normalize_date(f"{month} {day}, {year}")
     return None
 
@@ -543,7 +548,15 @@ def _byline_nodes(region, heading):
     seen_heading = False
     headings = ("h1", "h2", "h3", "h4", "h5", "h6")
     for node in region.iterdescendants(
-        *headings, "p", "div", "span", *_DATE_ELEMENT_ATTRIBUTES, "meta", "header", "small"
+        *headings,
+        "p",
+        "div",
+        "span",
+        *_DATE_ELEMENT_ATTRIBUTES,
+        "datetime",
+        "meta",
+        "header",
+        "small",
     ):
         if node is heading:
             seen_heading = True
@@ -551,6 +564,75 @@ def _byline_nodes(region, heading):
             break
         elif node.tag not in headings:
             yield node
+
+
+def _publisher_page_kind(url):
+    source = urlsplit(url)
+    if source.hostname in {"cia-ica.ca", "www.cia-ica.ca"} and re.fullmatch(
+        r"/(?:fr/)?publications/[^/]+/?", source.path
+    ):
+        return "cia"
+    if source.hostname in {"casact.org", "www.casact.org"} and re.fullmatch(
+        r"/article/[^/]+/?", source.path
+    ):
+        return "cas"
+    return None
+
+
+def _publisher_date_node(heading, kind):
+    if heading is None or kind is None:
+        return None
+    following = next((node for node in heading.itersiblings() if isinstance(node.tag, str)), None)
+    if following is None or _inside_navigation(following):
+        return None
+    if (
+        kind == "cia"
+        and following.tag == "datetime"
+        and any(
+            "meta-details" in node.get("class", "").split() for node in heading.iterancestors("div")
+        )
+    ):
+        return following
+    if kind == "cas" and "node__meta" in following.get("class", "").split():
+        dates = following.xpath("./time[@datetime]")
+        if (
+            len(dates) == 1
+            and dates[0].get("itemprop") in (None, "datePublished")
+            and _text(dates[0].text_content()) == _text(following.text_content())
+        ):
+            return dates[0]
+    return None
+
+
+def _publisher_date_facts(node, path):
+    displayed = _text(node.text_content())
+    if node.tag == "datetime":
+        match = _LABEL.fullmatch(displayed)
+        if not match or match["label"].casefold() not in {
+            "publication date",
+            "date de publication",
+        }:
+            return []
+        value = match["date"]
+        if value and (parts := re.fullmatch(r"(\d{1,2})-(\d{1,2})-(\d{4})", value)):
+            day, month, year = parts.groups()
+            value = f"{year}-{int(month):02}-{int(day):02}"
+        return [_visible_date_fact("publication", value, displayed, path)]
+
+    if parts := re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", displayed):
+        month, day, year = parts.groups()
+        value = f"{year}-{int(month):02}-{int(day):02}"
+    else:
+        value = displayed
+    visible = _fact("publication", value, displayed, path)
+    raw_value = node.get("datetime")
+    attribute = f"{path}/@datetime"
+    machine = _fact("publication", raw_value, raw_value, attribute)
+    if visible and machine and visible["value"] == machine["value"]:
+        return [{**visible, "value_excerpt": raw_value, "value_location": attribute}]
+    if visible and machine:
+        return [visible, machine]
+    return [fact for fact in (visible, machine) if fact]
 
 
 def _plain_date_inline(node):
@@ -896,6 +978,7 @@ def _html_evidence(raw, url, title, *, normalize_html_url=None):
         if semantic and context is not None:
             text = node.get("content")
             add(_fact(semantic, text, text, tree.getpath(node) + "/@content"), context)
+    publisher_node = _publisher_date_node(main_heading, _publisher_page_kind(url))
     for region in regions:
         region_headings = region.xpath(".//h1")
         if not region_headings or _title(region_headings[0].text_content()) != _title(headline):
@@ -924,6 +1007,10 @@ def _html_evidence(raw, url, title, *, normalize_html_url=None):
                 continue
             path = tree.getpath(node)
             text = _text(node.text_content())
+            if node is publisher_node:
+                for fact in _publisher_date_facts(node, path):
+                    add(fact, context)
+                continue
             byline = next(
                 (
                     parent
@@ -1020,6 +1107,115 @@ def _html_evidence(raw, url, title, *, normalize_html_url=None):
     return language, evidence, None
 
 
+def _italian_letter_issues(url, title, cover):
+    source = urlsplit(url)
+    if not (
+        source.hostname in {"sia-attuari.it", "www.sia-attuari.it"}
+        and re.fullmatch(r"/corsi/Circ_FAC_\d+_\d{4}\.pdf", source.path, re.I)
+        and _title(title) == "programmadelcorso"
+    ):
+        return []
+    preamble = cover[:10]
+    markers = {text.casefold() for _, text in preamble}
+    if "albo nazionale attuari" not in markers or not any(
+        re.fullmatch(r"prot\.\s*n\.\s*\d+/\d+", text, re.I) for _, text in preamble
+    ):
+        return []
+    return [
+        fact
+        for index, text in preamble
+        if (match := re.fullmatch(r"Roma,\s+(\d{1,2} [a-z]+ \d{4})", text, re.I))
+        and (fact := _fact("publication", match[1], text, f"page 1, text line {index}"))
+    ]
+
+
+def _course_cover(url, title, cover, end):
+    source = urlsplit(url)
+    if not (
+        source.hostname in {"sia-attuari.it", "www.sia-attuari.it"}
+        and re.fullmatch(r"/materiale/Corso_Attuari_FAC_.+\.pdf", source.path, re.I)
+    ):
+        return None
+    candidates = (
+        cover[end : end + 1]
+        if end is not None
+        else (cover[1:4] if _title(title) == "materialedidattico" else [])
+    )
+    for index, text in candidates:
+        if re.fullmatch(r"\d{1,2} [a-z]+ \d{4}", text, re.I):
+            return _fact("cover", text, text, f"page 1, text line {index}")
+    return None
+
+
+def _aae_uploaded_discussion_paper(url):
+    source = urlsplit(url)
+    return (
+        source.hostname in {"actuary.eu", "www.actuary.eu"}
+        and source.path.startswith("/wp-content/uploads/")
+        and re.search(r"/AAE-Discussion-Paper[-_]", source.path, re.I)
+    )
+
+
+def _aae_cover_heading(url, title, cover):
+    if not (
+        _aae_uploaded_discussion_paper(url)
+        and re.search(r"\bAAE DISCUSSION PAPER\b", " ".join(text for _, text in cover[:10]), re.I)
+    ):
+        return None
+    for end in range(1, min(len(cover), 5)):
+        if len(normalize_date(cover[end][1]) or "") != 7:
+            continue
+        heading = " ".join(text for _, text in cover[:end])
+        if _aae_title_equivalent(title) and _aae_title_equivalent(heading):
+            return end, heading
+    return None
+
+
+def _aae_title_equivalent(title):
+    # A shortened title can drop "C-level" or spell AI out while retaining the complete subject.
+    return bool(
+        re.fullmatch(
+            r"explainable (?:ai|artificial intelligence) for (?:c[-– ]level )?"
+            r"(?:executives in (?:the )?insurance(?: industry)?|insurance executives)",
+            _text(title).rstrip("."),
+            re.I,
+        )
+    )
+
+
+def original_date_title_matches(event, title):
+    cover_titles = [
+        fact["source_title"] for fact in event["extraction"]["evidence"] if fact.get("source_title")
+    ]
+    if cover_titles and not _aae_title_equivalent(title):
+        return False
+    verified = [event["title"], *cover_titles]
+    if cover_titles:
+        verified.extend(event.get("title_candidates", ()))
+    return any(_title(title or "") == _title(candidate) for candidate in verified)
+
+
+def _version_cover_date(lines, position):
+    if position == 0:
+        return None
+    index, text = lines[position]
+    previous_index, previous = lines[position - 1]
+    version = re.fullmatch(r"Version\s*:\s*(\d+(?:\.\d+)+)", previous, re.I)
+    date_label = re.fullmatch(r"Date\s*:\s*(.+)", text, re.I)
+    if version and date_label and previous_index == index - 1:
+        fact = _visible_date_fact(
+            "document_version", date_label[1], text, f"page 1, text line {index}"
+        )
+        if fact:
+            fact.update(
+                version=version[1],
+                version_excerpt=previous,
+                version_location=f"page 1, text line {previous_index}",
+            )
+        return fact
+    return None
+
+
 def _pdf_evidence(raw, title, url):
     reader, language = _read_report_pdf(raw)
     try:
@@ -1029,7 +1225,11 @@ def _pdf_evidence(raw, title, url):
         lines = (page.extract_text() or "").splitlines()
     except (PyPdfError, OSError, ValueError, LookupError, TypeError):
         return language, [], "pdf_cover_read_failed"
-    cover = [(index, _text(line)) for index, line in enumerate(lines, 1) if _title(line)]
+    cover = [
+        (index, _text(line))
+        for index, line in enumerate(lines, 1)
+        if _title(line) and not re.fullmatch(r"\s*(?:\[image\]|<!--\s*image\s*-->)\s*", line, re.I)
+    ]
     if not cover:
         return language, [], "pdf_cover_no_text"
     for boundary, (_, text) in enumerate(cover):
@@ -1053,6 +1253,15 @@ def _pdf_evidence(raw, title, url):
     expected = _title(title)
     leading_lines = range(min(4, len(cover)))
     end = subject_end(expected, leading_lines)
+    evidence = _italian_letter_issues(url, title, cover)
+    if evidence:
+        return language or "it", evidence, None
+    course_cover = _course_cover(url, title, cover, end)
+    if course_cover and end is None:
+        return language or "it", [course_cover], None
+    aae_heading = _aae_cover_heading(url, title, cover)
+    if aae_heading and end is None:
+        end = aae_heading[0]
     heading, separator, subtitle = title.partition(":")
     if end is None and separator and _australian_report_pdf(url):
         main = _title(heading)
@@ -1066,7 +1275,7 @@ def _pdf_evidence(raw, title, url):
             end = heading_end
     if not expected or end is None:
         return language, [], "pdf_cover_title_unconfirmed"
-    evidence = []
+    evidence = [course_cover] if course_cover else []
     if _australian_report_pdf(url) and _australian_dialogue_cover(
         _title(reader.metadata.title or "") if reader.metadata else "",
         expected,
@@ -1086,9 +1295,13 @@ def _pdf_evidence(raw, title, url):
         if index == claimed_value_line:
             continue
         location = f"page 1, text line {index}"
-        fact = _labelled(text, location)
+        fact = _labelled(text, location) or _version_cover_date(cover_lines, position)
         label = _LABEL.fullmatch(text)
-        if position in activity_positions:
+        if (
+            position in activity_positions
+            or fact
+            or (course_cover and location == course_cover["location"])
+        ):
             explicit_label_seen = True
         if label:
             explicit_label_seen = True
@@ -1117,6 +1330,8 @@ def _pdf_evidence(raw, title, url):
             value = normalize_date(text)
             if value and len(value) == 7:
                 fact = _fact("publication", value, text, location)
+                if aae_heading:
+                    fact["source_title"] = aae_heading[1]
         evidence.append(fact)
     return language, evidence, None
 
@@ -1141,7 +1356,7 @@ def extract_original_dates(raw, url, title, *, normalize_html_url=None):
     cover_date = kind == "pdf" and any(
         fact["semantic"] == "publication" and fact.get("value") for fact in facts
     )
-    if url_date and not cover_date:
+    if url_date and not cover_date and not (kind == "pdf" and _aae_uploaded_discussion_paper(url)):
         facts = [
             fact
             for fact in facts
@@ -1200,6 +1415,10 @@ def select_original_date_title(raw, url, titles):
     if len(matched) <= 1:
         return {"title": title, "extraction": extraction}
     titles = sorted(candidate for candidate, _ in matched)
+    if all(candidate == extraction for _, candidate in matched) and any(
+        fact.get("source_title") for fact in extraction["evidence"]
+    ):
+        return {"title": titles[0], "title_candidates": titles, "extraction": extraction}
     return {
         "title": titles[0],
         "title_candidates": titles,
@@ -1213,7 +1432,7 @@ def select_original_date_title(raw, url, titles):
 
 def date_decision(evidence, reason=None, *, prioritize_sources=True):
     dates = {}
-    for semantic in ("publication", "revision", "document_version"):
+    for semantic in ("publication", "revision", "document_version", "cover"):
         facts = [fact for fact in evidence if fact["semantic"] == semantic]
         if semantic == "publication" and prioritize_sources:
             cover = [
