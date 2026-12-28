@@ -980,6 +980,8 @@ def test_oversized_translation_input_shares_evidence_without_dropping_claims():
     draft = {"coverage": {"context_tokens": 128_000}}
     messages, _, _ = EnglishTranslationService._build_messages(None, source, draft)
     payload = json.loads(messages[1]["content"])
+    contract = payload.pop("quantity_contract")
+    assert contract["claim_1_1"] == ["('number', Decimal('0'), 0)"]
     shared_evidence = payload.pop("source_evidence")
     assert set(shared_evidence) == {"e1", "e2"}
     for section in payload["sections"]:
@@ -1596,3 +1598,80 @@ def test_task_runtime_runs_enabled_translation_after_chinese_and_strips_schedule
     result = runtime._run_collection("cleanup-task", "article_interpretation", {"file_url": URL})
     assert result.metadata.get("english_translation") is None
     assert [kind for kind, _kwargs in calls] == ["chinese"]
+
+
+def test_translation_prompt_exposes_numeric_contract_without_relaxing_input_limit(
+    monkeypatch,
+):
+    from ai_actuarial import article_interpretation_english as english
+
+    source = {
+        "title_zh": "保险模型",
+        "sections": [
+            {
+                "role": "intro",
+                "heading_zh": "背景",
+                "claims": [
+                    {
+                        "text": "这是业务审查的一部分。",
+                        "kind": "source",
+                        "evidence": [],
+                    },
+                    {
+                        "text": "报告版权年份为2021年。",
+                        "kind": "source",
+                        "evidence": [],
+                    },
+                ],
+            }
+        ],
+    }
+    messages, _, _ = english.EnglishTranslationService._build_messages(
+        None, source, {"coverage": {"context_tokens": 128_000}}, prior_calls=1
+    )
+    assert json.loads(messages[1]["content"])["quantity_contract"] == {
+        "claim_1_1": ["('number', Decimal('1'), 0)"],
+        "claim_1_2": ["('year', Decimal('2021'), 0)"],
+    }
+    assert "the year YYYY" in messages[0]["content"]
+    original_chars = len(english.PROMPT) + len(english._json(source))
+    monkeypatch.setattr(english, "MAX_INPUT_CHARS", original_chars)
+    fallback, _, _ = english.EnglishTranslationService._build_messages(
+        None, source, {"coverage": {"context_tokens": 128_000}}, prior_calls=1
+    )
+    assert fallback == [
+        {"role": "system", "content": english.PROMPT},
+        {"role": "user", "content": english._json(source)},
+    ]
+
+    for claim in source["sections"][0]["claims"]:
+        claim["text"] = "报告讨论保险模型。"
+    monkeypatch.setattr(english, "MAX_INPUT_CHARS", 32_000)
+    messages, _, _ = english.EnglishTranslationService._build_messages(
+        None, source, {"coverage": {"context_tokens": 128_000}}, prior_calls=1
+    )
+    assert json.loads(messages[1]["content"])["quantity_contract"] == {}
+
+
+def test_translation_prefers_compact_quantity_contract_to_unlabelled_full_input(monkeypatch):
+    evidence = {"id": "e1", "quote": "Source evidence " * 100, "section": "Results"}
+    source = {
+        "title_zh": "样例",
+        "sections": [{
+            "role": "intro",
+            "heading_zh": "背景",
+            "claims": [
+                {"text": "结果为1。", "kind": "source", "evidence": [evidence]},
+                {"text": "报告在2021年发布。", "kind": "source", "evidence": [evidence]},
+            ],
+        }],
+    }
+    monkeypatch.setattr(
+        english, "MAX_INPUT_CHARS", len(english.PROMPT) + len(english._json(source))
+    )
+    messages, _, _ = EnglishTranslationService._build_messages(
+        None, source, {"coverage": {"context_tokens": 128_000}}, prior_calls=1
+    )
+    payload = json.loads(messages[1]["content"])
+    assert payload["source_evidence"] == {"e1": evidence}
+    assert payload["quantity_contract"]["claim_1_2"] == ["('year', Decimal('2021'), 0)"]

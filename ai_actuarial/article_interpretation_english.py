@@ -281,6 +281,32 @@ def _quantity_events(text: str, *, english: bool = False):
     return [signature for _, _, signature in sorted(events, key=lambda item: (item[0], item[1]))]
 
 
+def _quantity_contract(material: dict) -> dict[str, list[str]]:
+    fields = {"title_en": material["title_zh"]}
+    for index, section in enumerate(material["sections"], 1):
+        fields[f"heading_{index}"] = section["heading_zh"]
+        for offset, claim in enumerate(section["claims"], 1):
+            fields[f"claim_{index}_{offset}"] = claim["text"]
+
+    return {
+        field: list(map(str, events))
+        for field, value in fields.items()
+        if (events := _quantity_events(value))
+    }
+
+
+QUANTITY_INSTRUCTIONS = """
+The input may include quantity_contract, keyed by title_en, heading_N, and claim_N_M
+(1-based section and paragraph positions). Preserve each field's ordered quantities and
+precision. An unlisted field expects no quantities. Do not add inferred counts such as
+"the two", or replace an expected bare 1 with "a" or "another". For calendar years
+use "the year YYYY" where the contract expects a year, including range endpoints.
+Keep durations and return periods as "N years", even for four-digit durations.
+A bare number must not gain a unit. Preserve full dates, original quotes and formulae.
+Return only the requested translation JSON.
+"""
+
+
 def _check_quantities(label: str, original: str, translated: str, evidence_ids=()) -> None:
     expected = _quantity_events(original)
     actual = _quantity_events(translated, english=True)
@@ -495,33 +521,52 @@ class EnglishTranslationService:
 
         def fits(messages):
             chars = sum(len(message["content"]) for message in messages)
-            input_bytes = sum(len(message["content"].encode("utf-8")) + 16 for message in messages)
+            input_bytes = sum(
+                len(message["content"].encode("utf-8")) + 16 for message in messages
+            )
             return (
                 chars + feedback_chars <= MAX_INPUT_CHARS
                 and input_bytes + feedback_bytes + MAX_OUTPUT_TOKENS <= context_tokens
             )
 
-        messages = [
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": _json(material)},
-        ]
-        if fits(messages):
-            return messages, context_tokens, feedback
+        try:
+            contract = _quantity_contract(material)
+        except ValueError:
+            contract = None
+        candidates = [(material, PROMPT)]
         compact = _compact_material(material)
         if compact is not None:
-            messages = [
-                {
-                    "role": "system",
-                    "content": PROMPT
+            candidates.append(
+                (
+                    compact,
+                    PROMPT
                     + (
                         "\nEach claim's evidence_ids refers to the source_evidence object. "
                         "Use only the entries listed for that claim."
                     ),
-                },
-                {"role": "user", "content": _json(compact)},
+                )
+            )
+
+        fallback = None
+        for source, system in candidates:
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": _json(source)},
             ]
-            if fits(messages):
-                return messages, context_tokens, feedback
+            if contract is not None:
+                with_contract = [
+                    {"role": "system", "content": system + QUANTITY_INSTRUCTIONS},
+                    {
+                        "role": "user",
+                        "content": _json({**source, "quantity_contract": contract}),
+                    },
+                ]
+                if fits(with_contract):
+                    return with_contract, context_tokens, feedback
+            if fallback is None and fits(messages):
+                fallback = messages
+        if fallback is not None:
+            return fallback, context_tokens, feedback
         raise ValueError("english_translation_input_too_large")
 
     def _content_calls_exhausted_reason(self) -> str:
