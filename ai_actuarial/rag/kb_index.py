@@ -21,6 +21,8 @@ from ai_actuarial.storage import Storage
 
 logger = logging.getLogger(__name__)
 
+_INDEX_READ_BATCH_SIZE = 256
+
 FAILURE_CATEGORIES = frozenset(
     {
         "invalid_selector",
@@ -691,37 +693,44 @@ def build_kb_index(
         raise KBIndexStopped
 
     _progress(progress_callback, "Ensure missing embeddings", 1, 4)
-    try:
-        ensured = ensure_chunk_embeddings(
-            storage=storage,
-            chunks=chunks,
-            identity=identity,
-            generator=generator,
-            batch_size=identity.config.embedding_batch_size,
-            stop_check=stop_check,
-        )
-    except KBIndexStopped:
-        raise
-    except Exception as exc:
-        raise KBIndexContractError(
-            "missing_or_failed_embedding",
-            "embedding initialization or generation failed",
-        ) from exc
-    if ensured.stopped:
-        raise KBIndexStopped
-    if ensured.failed or ensured.ready_count != len(chunks):
-        raise KBIndexContractError(
-            "missing_or_failed_embedding", "one or more bound chunks have no valid embedding"
-        )
-    embedding_rows = storage.read_valid_chunk_embeddings(
-        [str(chunk["chunk_id"]) for chunk in chunks],
-        identity=identity.as_dict(),
-    )
-    valid = embedding_rows["valid"]
-    if len(valid) != len(chunks):
-        raise KBIndexContractError(
-            "missing_or_failed_embedding", "persisted embedding coverage is incomplete"
-        )
+    # Keep only one batch of JSON and Python floats alongside the final FAISS matrix.
+    vectors = np.empty((len(chunks), identity.dimension), dtype="float32")
+    for start in range(0, len(chunks), _INDEX_READ_BATCH_SIZE):
+        if stop_check is not None and stop_check():
+            raise KBIndexStopped
+        batch = chunks[start : start + _INDEX_READ_BATCH_SIZE]
+        ids = [str(chunk["chunk_id"]) for chunk in batch]
+        try:
+            valid = storage.read_valid_chunk_embeddings(ids, identity=identity.as_dict())["valid"]
+            missing = [chunk for chunk in batch if str(chunk["chunk_id"]) not in valid]
+            if missing:
+                ensured = ensure_chunk_embeddings(
+                    storage=storage,
+                    chunks=missing,
+                    identity=identity,
+                    generator=generator,
+                    batch_size=identity.config.embedding_batch_size,
+                    stop_check=stop_check,
+                )
+                if ensured.stopped:
+                    raise KBIndexStopped
+                if ensured.failed or ensured.ready_count != len(missing):
+                    raise KBIndexContractError(
+                        "missing_or_failed_embedding",
+                        "one or more bound chunks have no valid embedding",
+                    )
+                valid = storage.read_valid_chunk_embeddings(ids, identity=identity.as_dict())[
+                    "valid"
+                ]
+            vectors[start : start + len(batch)] = [valid[key] for key in ids]
+        except KBIndexContractError:
+            raise
+        except Exception as exc:
+            raise KBIndexContractError(
+                "missing_or_failed_embedding",
+                "embedding initialization or generation failed",
+            ) from exc
+        del valid
 
     _progress(progress_callback, "Build/validate", 2, 4)
     index_version_id = f"idxv_{uuid.uuid4().hex}"
@@ -733,7 +742,6 @@ def build_kb_index(
         Path(effective_config.data_dir) / kid / "versions" / index_version_id / "index.faiss"
     )
     try:
-        vectors = np.asarray([valid[str(chunk["chunk_id"])] for chunk in chunks], dtype="float32")
         if vectors.shape != (len(chunks), identity.dimension) or not np.isfinite(vectors).all():
             raise ValueError("candidate vector matrix is invalid")
         metadata = [

@@ -226,7 +226,9 @@ def test_binding_resolver_rejects_partial_binding_and_partial_file_selector(tmp_
         storage.close()
 
 
-def test_kb_index_uses_persisted_embeddings_and_commits_ordinal_mapping(tmp_path: Path) -> None:
+def test_kb_index_uses_persisted_embeddings_and_commits_ordinal_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     storage = Storage(postgres_url_for_path(str(tmp_path / "index.db")))
     try:
         manager, _chunk_set, identity = _seed_bound_kb(
@@ -235,6 +237,16 @@ def test_kb_index_uses_persisted_embeddings_and_commits_ordinal_mapping(tmp_path
             chunk_count=65,
         )
         snapshot = resolve_kb_bound_chunks(storage, "kb-238")
+
+        monkeypatch.setattr("ai_actuarial.rag.kb_index._INDEX_READ_BATCH_SIZE", 32)
+        reads = []
+        read = storage.read_valid_chunk_embeddings
+
+        def track_read(ids, *, identity):
+            reads.append(len(ids))
+            return read(ids, identity=identity)
+
+        monkeypatch.setattr(storage, "read_valid_chunk_embeddings", track_read)
 
         class MustNotGenerate:
             def generate_embeddings(self, _texts):  # pragma: no cover - failure path
@@ -250,6 +262,7 @@ def test_kb_index_uses_persisted_embeddings_and_commits_ordinal_mapping(tmp_path
             config=manager.config,
         )
 
+        assert reads == [32, 32, 1]
         assert result == {
             "contract_version": 1,
             "index_version_id": result["index_version_id"],
@@ -275,12 +288,14 @@ def test_kb_index_uses_persisted_embeddings_and_commits_ordinal_mapping(tmp_path
             ("kb-238",),
         ).fetchone()
         assert tuple(ready) == (result["index_version_id"], result["artifact_digest"])
-        assert Path(
-            storage._conn.execute(
-                "SELECT artifact_path FROM kb_index_versions WHERE index_version_id = ?",
-                (result["index_version_id"],),
-            ).fetchone()[0]
-        ).is_file()
+        import faiss
+
+        path = storage._conn.execute(
+            "SELECT artifact_path FROM kb_index_versions WHERE index_version_id = ?",
+            (result["index_version_id"],),
+        ).fetchone()[0]
+        index = faiss.read_index(str(path))
+        assert [index.reconstruct(i)[0] for i in range(65)] == list(range(1, 66))
     finally:
         storage.close()
 
@@ -1084,6 +1099,12 @@ def test_embedding_provider_initialization_failure_is_canonical_and_preserves_re
             identity=identity,
             config=manager.config,
         )
+
+        storage._conn.execute(
+            "DELETE FROM chunk_embeddings WHERE chunk_id = ?",
+            (snapshot["chunks"][-1]["chunk_id"],),
+        )
+        storage._conn.commit()
 
         def fail_provider_init(**_kwargs: object) -> object:
             raise RuntimeError("provider init leaked-secret-value")
