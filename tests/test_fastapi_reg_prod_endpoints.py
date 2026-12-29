@@ -83,7 +83,8 @@ def test_internal_answer_requires_its_bearer_token(monkeypatch) -> None:
     assert client.post("/api" + PATH, headers=HEADERS, json=PAYLOAD).status_code == 404
 
 
-def test_access_requires_a_session_and_keeps_api_unauthorized(monkeypatch) -> None:
+@pytest.mark.parametrize("market", ["us", "hk"])
+def test_access_requires_a_session_and_keeps_api_unauthorized(monkeypatch, market) -> None:
     from ai_actuarial.api.deps import AuthContext
 
     monkeypatch.setattr(
@@ -93,16 +94,38 @@ def test_access_requires_a_session_and_keeps_api_unauthorized(monkeypatch) -> No
     headers = {"X-Forwarded-Method": "GET", "If-None-Match": '"stale"'}
     page = client.get(
         ACCESS_PATH,
-        headers={**headers, "X-Forwarded-Uri": "/reg_prod/us/?lang=zh"},
+        headers={**headers, "X-Forwarded-Uri": f"/reg_prod/{market}/?lang=zh"},
         follow_redirects=False,
     )
     assert page.status_code == 302
-    assert page.headers["location"] == "/login?next=%2Freg_prod%2Fus%2F%3Flang%3Dzh"
+    assert page.headers["location"] == f"/login?next=%2Freg_prod%2F{market}%2F%3Flang%3Dzh"
     assert page.headers["cache-control"] == "no-store"
     api = client.get(
-        ACCESS_PATH, headers={**headers, "X-Forwarded-Uri": "/api/v1/reg-prod/markets/us"}
+        ACCESS_PATH, headers={**headers, "X-Forwarded-Uri": f"/api/v1/reg-prod/markets/{market}"}
     )
     assert api.status_code == 401
+
+
+def test_hong_kong_chat_requires_a_session_and_uses_the_existing_turn(monkeypatch) -> None:
+    monkeypatch.setenv("REG_PROD_INTERNAL_TOKEN", "internal-test-token")
+    issue_turn = Mock(return_value=FAKE_TURN)
+    monkeypatch.setattr(reg_prod, "_issue_turn", issue_turn)
+    client = _app_client()
+    headers = {
+        "X-Forwarded-Method": "POST",
+        "X-Forwarded-Uri": "/api/v1/reg-prod/markets/hk/releases/hk-01/chat",
+    }
+    context = Mock(return_value=reg_prod.AuthContext(None, frozenset()))
+    monkeypatch.setattr(reg_prod, "get_auth_context", context)
+    assert client.get(ACCESS_PATH, headers=headers).status_code == 401
+    issue_turn.assert_not_called()
+    context.return_value = reg_prod.AuthContext(
+        {"_email_user": {"id": 34, "is_active": True}}, frozenset()
+    )
+    response = client.get(ACCESS_PATH, headers=headers)
+    assert response.status_code == 204
+    assert response.headers[reg_prod.TURN_HEADER] == FAKE_TURN
+    issue_turn.assert_called_once_with("test-db", 34)
 
 
 @pytest.mark.parametrize("path,payload", [(PATH, PAYLOAD), (GENERATE_PATH, GENERATE_PAYLOAD)])

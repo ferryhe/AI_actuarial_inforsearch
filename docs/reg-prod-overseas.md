@@ -29,7 +29,9 @@
 
 地球 `/reg_prod`、`/reg_prod/`、其共用静态资源与精确 `GET /api/v1/reg-prod/markets` 公开。市场页、备用页、专属静态资源和其余数据接口都先核对本站有效邮箱会话，再读取或重验证缓存。未登录的页面进入邮箱登录。登录与注册之间保留本站目标，成功后整页进入门户。Token 身份走已有主站流程，市场入口要求邮箱账号。
 
-Caddy 用原会话、`X-Forwarded-Method` 和 `X-Forwarded-Uri` 调用私网 `GET /_internal/reg-prod/access`。成功返回 204。只有 `POST /api/v1/reg-prod/markets/us/releases/{release}/chat` 的成功会话校验会签发 `X-Reg-Prod-Turn`。网关清除客户端提供的值，仅将签发值和可信 `X-Reg-Prod-IP` 送到市场，保留原请求方法、URL、JSON、Content-Type 与 `X-Reg-Prod-Snapshot`。Cookie、Authorization、X-Auth-Token、X-API-Token 留在本站。公开网关不得发布 `/_internal/reg-prod/*`。
+Caddy 用原会话、`X-Forwarded-Method` 和 `X-Forwarded-Uri` 调用私网 `GET /_internal/reg-prod/access`。成功返回 204。`us` 和 `hk` 市场的版本问答 POST 在成功校验会话后签发 `X-Reg-Prod-Turn`。网关清除客户端提供的值，仅将签发值和可信 `X-Reg-Prod-IP` 送到市场，保留原请求方法、URL、JSON、Content-Type 与 `X-Reg-Prod-Snapshot`。Cookie、Authorization、X-Auth-Token、X-API-Token 留在本站。公开网关不得发布 `/_internal/reg-prod/*`。
+
+香港地图入口由市场接口的状态控制。只有市场服务报告 `HK` 为 `open` 时，地图才提供 `/reg_prod/hk` 入口。开通前先部署兼容主站和网关，再通过受保护的市场服务验证香港发布、登录回跳和新旧版本引文。市场概览若返回 FastAPI 旧接口 410，先确认实际站点加载了法规路由片段，并核对市场上游。
 
 市场先校验问题、版本、快照和可用证据，再发送 `Authorization: Bearer <REG_PROD_INTERNAL_TOKEN>`、同一 `X-Reg-Prod-Turn` 和 `Content-Type: application/json`。追问使用新凭证。
 

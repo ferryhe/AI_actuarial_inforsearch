@@ -29,8 +29,8 @@ from ai_actuarial.storage import Storage
 router = APIRouter()
 ACCESS_PATH = "/_internal/reg-prod/access"
 TURN_HEADER = "X-Reg-Prod-Turn"
-_CHAT_PATH = re.compile(r"/api/v1/reg-prod/markets/us/releases/[^/]+/chat")
-_PORTAL_RETURN = re.compile(r"/reg_prod/(?:us|markets)/?(?:\?[^#\x00-\x20]*)?")
+_CHAT_PATH = re.compile(r"/api/v1/reg-prod/markets/(?:us|hk)/releases/[^/]+/chat")
+_PORTAL_RETURN = re.compile(r"/reg_prod/(?:us|hk|markets)/?(?:\?[^#\x00-\x20]*)?")
 TIMEOUT_SECONDS = 32.0
 MAX_BODY_BYTES = 256 * 1024
 GENERATE_TIMEOUT_SECONDS = 180.0
