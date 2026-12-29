@@ -83,7 +83,7 @@ running = json.load(sys.stdin)[0]
 assert running["Config"]["Labels"]["com.docker.compose.service"] == "api"
 mounts = {mount["Destination"]: mount for mount in running["Mounts"]}
 assert mounts["/app/runtime-config"]["Type"] == "bind"
-env = dict(setting.split("=", 1) for setting in running["Config"]["Env"])
+env = dict(setting.split("=", 1) for setting in running["Config"]["Env"] if "=" in setting)
 api = {"volumes": [], "environment": {key: env[key] for key in ("CONFIG_PATH", "API_IMAGE_DIGEST") if key in env}}
 override = {"services": {"api": api}}
 for target in ("/app/data", "/app/runtime-config"):
