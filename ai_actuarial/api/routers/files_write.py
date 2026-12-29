@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 from ai_actuarial.storage import Storage
 
+from ..content_limits import mark_content
 from ..deps import AuthContext, require_permissions
 from ..services.files_write import (
     FileWriteError,
@@ -150,7 +151,8 @@ def api_download(
     url = str(request.query_params.get("url", "") or "").strip()
     _check_document_membership(request, _auth, url)
     try:
-        path, filename = get_downloadable_file(db_path=_db_path(request), url=url)
+        path, filename, original = get_downloadable_file(db_path=_db_path(request), url=url)
+        mark_content(request, _auth, [original], operation="download")
         return FileResponse(path=path, filename=filename)
     except FileWriteError as exc:
         return _json_error(exc)
@@ -228,12 +230,17 @@ def api_rag_files_preview(
     chunk_set_id = str(request.query_params.get("chunk_set_id", "") or "").strip() or None
     _check_document_membership(request, auth, file_url)
     try:
-        return get_rag_file_preview(
+        result = get_rag_file_preview(
             db_path=_db_path(request),
             file_url=file_url,
             chunk_set_id=chunk_set_id,
             include_sensitive=_can_view_sensitive_file_fields(auth),
         )
+        if (result["markdown"]["content"] or "").strip() or any(
+            (chunk["content"] or "").strip() for chunk in result["chunks"]
+        ):
+            mark_content(request, auth, [result["file_info"]["url"]])
+        return result
     except FileWriteError as exc:
         return _json_error(exc)
 
@@ -254,6 +261,7 @@ def api_rag_files_preview_raw(
             file_url,
             request.client.host if request.client else "",
         )
+        mark_content(request, auth, [file_url])
         return FileResponse(
             path=path,
             filename=filename,

@@ -1250,9 +1250,7 @@ def test_manual_chinese_edit_blocks_translation_of_old_structured_claims(storage
     assert read_english_interpretations(storage.database, file_url=URL) == []
 
 
-def test_manual_revision_hides_english_even_when_old_claim_translation_has_matching_metadata(
-    storage,
-):
+def test_manual_revision_requires_review_of_the_current_english_text(storage):
     draft = _draft(storage)
     manually_edited_body = draft["body_markdown_zh"].replace("中文正文。", "手工修订正文。", 1)
     edit = articles.update_interpretation_body(
@@ -1287,6 +1285,26 @@ def test_manual_revision_hides_english_even_when_old_claim_translation_has_match
         (json.dumps(saved, ensure_ascii=False), draft["interpretation_id"]),
     )
 
+    assert read_english_interpretations(storage.database, file_url=URL) == []
+
+    reviewed = saved["english_translation"]
+    reviewed.update(
+        title_en="Reviewed English title",
+        body_markdown_en="This translation reflects the revised Chinese text.",
+    )
+    reviewed["editorial_revision_sha256"] = english.editorial_revision_digest(saved, reviewed)
+    storage._conn.execute(
+        "UPDATE article_interpretations SET payload_json=?::jsonb WHERE interpretation_id=?",
+        (json.dumps(saved, ensure_ascii=False), draft["interpretation_id"]),
+    )
+    [visible] = read_english_interpretations(storage.database, file_url=URL)
+    assert visible["body_markdown_en"] == reviewed["body_markdown_en"]
+
+    reviewed["body_markdown_en"] = "This replacement has not been reviewed."
+    storage._conn.execute(
+        "UPDATE article_interpretations SET payload_json=?::jsonb WHERE interpretation_id=?",
+        (json.dumps(saved, ensure_ascii=False), draft["interpretation_id"]),
+    )
     assert read_english_interpretations(storage.database, file_url=URL) == []
 
 

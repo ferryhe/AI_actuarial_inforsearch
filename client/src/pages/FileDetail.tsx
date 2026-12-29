@@ -28,6 +28,7 @@ import {
 import { buildFileDetailPath, buildFilePreviewPath, sanitizeReturnPath, useRawSearchParams } from "@/lib/navigation";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "@/components/Layout";
+import { contentLimitError } from "@/lib/access-error";
 import { apiGet, apiPost } from "@/lib/api";
 import { useTaskOptions } from "@/hooks/use-task-options";
 import { useLatestRequestGuard } from "@/hooks/use-latest-request";
@@ -401,7 +402,9 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
   const [showCategoryPicker, setShowCategoryPicker] = useState(false);
 
   const [markdown, setMarkdown] = useState<MarkdownData | null>(null);
+  const [markdownError, setMarkdownError] = useState<unknown>(null);
   const [interpretation, setInterpretation] = useState<{ identity: string; item: ArticleInterpretation } | null>(null);
+  const [interpretationError, setInterpretationError] = useState<{ identity: string; error: unknown } | null>(null);
   const [interpretationExpanded, setInterpretationExpanded] = useState(false);
   const [interpretationRevision, setInterpretationRevision] = useState(0);
   const [interpretationEditing, setInterpretationEditing] = useState(false);
@@ -497,6 +500,7 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
     const isLatest = beginMarkdownRequest(requestIdentity);
     if (!requestIdentity || !isLatest()) return;
     setMdLoading(true);
+    setMarkdownError(null);
     try {
       const res = await apiGet<{ markdown?: MarkdownData }>(`/api/files/${encodeURIComponent(requestIdentity)}/markdown`);
       if (!isLatest()) return;
@@ -508,8 +512,11 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
         markdown_updated_at: res.markdown?.markdown_updated_at,
       } : current);
       if (res.markdown?.markdown_content) setMdEditContent(res.markdown.markdown_content);
-    } catch {
-      if (isLatest()) setMarkdown(null);
+    } catch (error) {
+      if (isLatest()) {
+        setMarkdown(null);
+        setMarkdownError(error);
+      }
     } finally {
       if (isLatest()) setMdLoading(false);
     }
@@ -546,6 +553,7 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
     const identity = interpretationIdentity;
     const isLatest = beginInterpretationRequest(identity);
     setInterpretation(null);
+    setInterpretationError(null);
     const editDraft = interpretationEditDraft.current;
     if (editDraft?.fileUrl === resolvedFileUrl) {
       setInterpretationEditContent(editDraft.body);
@@ -568,8 +576,8 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
         const item = response.interpretations?.[0];
         setInterpretation(item ? { identity, item } : null);
       }
-    } catch {
-      if (isLatest()) setInterpretation(null);
+    } catch (error) {
+      if (isLatest()) setInterpretationError({ identity, error });
     }
   }, [beginInterpretationRequest, interpretationIdentity, lang, resolvedFileUrl]);
 
@@ -910,6 +918,9 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
   const interpretationSourceName = lang === "en"
     ? currentInterpretation?.references?.source?.name_en
     : currentInterpretation?.references?.source?.name_zh;
+  const interpretationLimit = interpretationError?.identity === interpretationIdentity
+    ? contentLimitError(interpretationError.error, t) : undefined;
+  const markdownLimit = contentLimitError(markdownError, t);
   const interpretationSourceEnglishName = currentInterpretation?.references?.source?.name_en;
   const interpretationPublishedTime = currentInterpretation?.references?.published_time;
   const draftOnlyInterpretation = !currentInterpretation
@@ -1231,6 +1242,7 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
         </div>
       </motion.div>
 
+      {interpretationLimit && <p role="status" className="rounded-lg border border-border p-4 text-sm text-muted-foreground">{interpretationLimit}</p>}
       {currentInterpretation && (
         <section className="rounded-xl border border-border bg-card overflow-hidden" data-testid="article-interpretation" data-interpretation-id={currentInterpretation.interpretation_id}>
           <div className="px-4 py-3 bg-muted/30 flex flex-wrap items-center justify-between gap-2">
@@ -1440,6 +1452,8 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
         <div className="p-4">
           {mdLoading ? (
             <div className="flex items-center gap-2 text-xs text-muted-foreground"><Loader2 className="w-3.5 h-3.5 animate-spin" />{t("fv.loading")}</div>
+          ) : mdTab === "view" && markdownLimit ? (
+            <p role="status" className="text-sm text-muted-foreground">{markdownLimit}</p>
           ) : mdTab === "view" ? (
             markdownContent.trim() ? (
               <div className={cn("min-w-0 max-w-full overflow-y-auto transition-all", mdExpanded ? "max-h-none" : "max-h-[60vh]")}

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import os
 import re
 import secrets
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -173,17 +173,23 @@ def register_user(
     if len(display_name) > 100:
         raise AuthApiError("Display name too long (max 100 characters)", status_code=400)
 
+    started = time.perf_counter()
     storage = Storage(_db_path(request))
     try:
-        user_id = storage.create_user(
-            email=email,
-            password_hash=hash_password(password),
-            role="registered",
-            display_name=display_name or None,
-        )
-        storage.log_user_activity(
-            "register", user_id=user_id, ip_address=client_ip(request), detail=f"email={email}"
-        )
+        password_hash = hash_password(password)
+        with storage.transaction():
+            user_id = storage.create_user(
+                email=email,
+                password_hash=password_hash,
+                role="registered",
+                display_name=display_name or None,
+            )
+            storage.log_user_activity(
+                "register", user_id=user_id, ip_address=client_ip(request), detail=f"email={email}"
+            )
+            quota = getattr(request.app.state, "content_limits", None)
+            if quota is not None:
+                quota.registration(storage, request, user_id, started)
     except ValueError as exc:
         raise AuthApiError(str(exc), status_code=409) from exc
     finally:
