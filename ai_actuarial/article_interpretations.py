@@ -387,7 +387,9 @@ def _quantities(
         "年": "year",
     }
     values = set()
-    index_map = list(range(len(text))) if occurrences is not None else None
+    index_map = (
+        [(index, index + 1) for index in range(len(text))] if occurrences is not None else None
+    )
     recorded = set()
 
     def add_value(signature, start=None, end=None):
@@ -397,12 +399,13 @@ def _quantities(
         original = index_map[start:end]
         if not original:
             return
-        original_start, original_end = min(original), max(original) + 1
+        original_start, original_end = original[0][0], original[-1][1]
         value = signature[1]
         exponent = value.as_tuple().exponent if isinstance(value, Decimal) else None
         record = (original_start, original_end, signature[0], value, exponent)
-        if record not in recorded:
-            recorded.add(record)
+        occurrence = (*record, start, end)
+        if occurrence not in recorded:
+            recorded.add(occurrence)
             occurrences.append(record)
 
     def substitute(pattern, replacement, flags=0):
@@ -419,10 +422,11 @@ def _quantities(
             value = replacement(match) if callable(replacement) else match.expand(replacement)
             pieces.append(value)
             source = old_map[match.start() : match.end()]
-            if len(value) == len(source):
+            if value == match[0]:
                 mapped.extend(source)
             elif source:
-                mapped.extend(source[min(i, len(source) - 1)] for i in range(len(value)))
+                # A normalized number may use fewer characters or expand into several values.
+                mapped.extend([(source[0][0], source[-1][1])] * len(value))
             cursor = match.end()
         pieces.append(old_text[cursor:])
         mapped.extend(old_map[cursor:])

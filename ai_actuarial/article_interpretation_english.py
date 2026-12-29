@@ -8,7 +8,7 @@ import json
 import re
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -234,9 +234,168 @@ def _date_events(text: str):
     return matches
 
 
-def _quantity_events(text: str, *, english: bool = False):
+# shortcut: cover recognizable indefinite phrases; other ambiguous counts require a faithful rewrite.
+_INDEFINITE_STUDY = r"(?:^|(?<=[。；]))一项(?=[\u4e00-\u9fff]{0,12}研究(?:使用|采用|分析))"
+_INDEFINITE_THRESHOLD = r"(?<=的)一项(?=门槛)"
+_CHINESE_NON_COUNTS = re.compile(
+    r"进一步|的一部分|另一层(?=难题|问题|困难)|(?<=而不是)一项"
+    rf"|{_INDEFINITE_THRESHOLD}|{_INDEFINITE_STUDY}"
+)
+_EXACT_CHINESE_COUNT = re.compile(
+    r"(?:[只仅](?:须|需|要|能|可)?(?:有|为|剩|限|用|采用|满足|达到|选择)?"
+    r"|唯一|恰好|正好|总共|一共|共(?:有)?)\s*的?\s*$"
+)
+_SENTENCE_END = re.compile(r"[。！？!?\n]|(?<!\d)\.|\.(?!\d)")
+_COUNT_CLAUSE_BREAK = re.compile(
+    r"[,，;；、]|(?:而|但(?:是)?|另(?:有)?|或|与|和|及)\s*(?=[\d零一二两三四五六七八九十])"
+)
+_ENGLISH_NON_COUNTS = (
+    (r"一一对应", r"\bone[-‐‑‒–—]to[-‐‑‒–—]one\b"),
+    (
+        r"二分类",
+        r"\btwo[-‐‑‒–—]class(?=\s+(?:and\s+multi[- ]?class\s+)?classification\b)",
+    ),
+    (
+        r"某个案例",
+        r"\b(?:results?\s+(?:of|from|in)|outcomes?\s+of|performance\s+in)\s+one(?=\s+case\b)",
+    ),
+    (
+        r"某(?:一|个|种)?[\u4e00-\u9fff]{0,6}神经网络",
+        r"\bone(?=\s+(?:artificial\s+)?neural network\b)",
+    ),
+    (r"某一[\u4e00-\u9fff]", r"\bany\s+one\b(?!\s+of\b)"),
+    (
+        r"某类[^。；]{0,30}另一(?:个|类)?群体",
+        r"\bone(?=\s+(?:cohort|population|group)\b[^.!?]*\banother\b)",
+    ),
+    (r"举出的情形|举例", r"(?:^|(?<=[.!?])\s+)\bone(?=\s+example\s+is\b)"),
+    (r"(?:只|仅)是[^。；]{0,30}的一部分", r"\bonly\s+one(?=\s+(?:part|component|element) of\b)"),
+    (r"的一部分", r"\bone(?=\s+(?:part|component|element) of\b)"),
+    (_INDEFINITE_THRESHOLD, r"\bone(?=\s+(?:barrier|threshold|hurdle)\b)"),
+    (_INDEFINITE_STUDY, r"^\s*\bone(?=\s+(?:[a-z]+\s+){0,4}study\b)"),
+    (
+        r"^一种[^。；]{0,8}(?:做法|方法)是",
+        r"^\s*\bone(?=\s+(?:[a-z]+\s+){0,3}(?:approach|method)\s+is\b)",
+    ),
+    (r"另一(?:条|种)机制", r"\bone(?=\s+(?:further|additional)\s+mechanism\b)"),
+    (
+        r"另一层(?:难题|问题|困难)",
+        r"\bone(?=\s+(?:further|additional)\s+(?:challenge|difficulty|problem)\b)",
+    ),
+    (r"两者|二者", r"\b(?:between|conflat(?:e|ing))\s+the\s+two\b(?!\s+\w)"),
+)
+_BALANCED_HANDS = re.compile(
+    r"\bon the one hand\b(?=(?:[^.!?]|(?<=\d)\.(?=\d))*\bon the other\b)", re.I
+)
+_EXACT_ENGLISH_COUNT = re.compile(
+    r"\b(?:only|just|exactly|precisely|at (?:least|most)|no (?:more|fewer) than|a total of)\s*$",
+    re.I,
+)
+_EXACT_ENGLISH_COUNT_SUFFIX = re.compile(
+    r"\s+[a-z]+(?:[ -][a-z]+){0,3}(?:\s+(?:only|alone)(?=\s*[,.;!?)]|$)"
+    r"|\s*,?\s+(?:in\s+total|altogether)\b|\s*[,;]?\s+and\s+no\s+(?:others?|more)\b)",
+    re.I,
+)
+_YEAR_NUMBER = r"[12][0-9]{3}"
+_CHINESE_YEAR_RANGE = re.compile(
+    rf"(?<![\d+\-−])(?P<first>{_YEAR_NUMBER})(?P<separator>[-–—]){_YEAR_NUMBER}年"
+)
+_YEAR_CUES = re.compile(
+    rf"\b(?:copyright\s+(?:year\s+(?:is|of)\s+|©\s*)?|issued\s+(?:in|before|after)\s+)"
+    rf"(?P<year>{_YEAR_NUMBER})\b",
+    re.I,
+)
+_YEAR_RANGES = re.compile(
+    rf"\b(?P<first>{_YEAR_NUMBER})(?:\s*(?:[-–—]|\bto\b)\s*(?:the year\s+)?)"
+    rf"(?P<last>{_YEAR_NUMBER}|[0-9]{{2}})\b"
+)
+
+
+def _english_year_spans(text: str) -> dict[tuple[int, int], Decimal]:
+    years = {match.span("year"): Decimal(match["year"]) for match in _YEAR_CUES.finditer(text)}
+    for match in _YEAR_RANGES.finditer(text):
+        before = text[max(0, match.start() - 50) : match.start()]
+        after = text[match.end() :]
+        if not (
+            re.search(
+                r"\b(?:data|dataset|series|records)\s+(?:covers?|covered|includes?|spans?|spanned|from)"
+                r"(?:\s+\w+){0,3}\s+$",
+                before,
+                re.I,
+            )
+            and re.match(r"\s*[,.;)]|$", after)
+            or re.match(r"\s+(?:[A-Z][\w’'-]*\s+){1,8}(?:Report|Study|Survey)\b", after)
+        ):
+            continue
+        first, last = match["first"], match["last"]
+        years[match.span("first")] = Decimal(first)
+        years[match.span("last")] = Decimal(first[:2] + last if len(last) == 2 else last)
+    return years
+
+
+def _is_chinese_non_count(text, match):
+    before = text[: match.start()]
+    if _EXACT_CHINESE_COUNT.search(before):
+        return False
+    if match[0] == "一项":
+        # Keep both counts when the sentence compares groups, including across a semicolon.
+        left = _SENTENCE_END.split(before)[-1]
+        right = _SENTENCE_END.split(text[match.end() :], maxsplit=1)[0]
+        negated = "不是" in left
+        if negated:
+            other = f"{left} {right}"
+        else:
+            other = "，".join(
+                [*_COUNT_CLAUSE_BREAK.split(left)[:-1], *_COUNT_CLAUSE_BREAK.split(right)[1:]]
+            )
+        if (
+            any(unit == "number" for unit, _ in articles._quantities(other))
+            or re.search(r"(?:^|[,，;；])\s*[二两三四五六七八九十]", other)
+            or (negated and ("而是" in right or re.search(r"[二两三四五六七八九十]", other)))
+        ):
+            return False
+    return True
+
+
+def _english_non_count_matches(text, original):
+    claimed = []
+    yield from _BALANCED_HANDS.finditer(text)
+    for chinese, phrase in _ENGLISH_NON_COUNTS:
+        source = (
+            match
+            for match in re.finditer(chinese, original)
+            if _is_chinese_non_count(original, match)
+            and not any(match.start() < end and start < match.end() for start, end in claimed)
+        )
+        for saved, translated in zip(source, re.finditer(phrase, text, re.I)):
+            if not (
+                _EXACT_ENGLISH_COUNT.search(text[: translated.start()])
+                or _EXACT_ENGLISH_COUNT_SUFFIX.match(text, translated.end())
+            ):
+                claimed.append(saved.span())
+                yield translated
+
+
+def _quantity_spans(text: str, *, english=False, original="", year_spans=None, strict=True):
     occurrences = []
-    articles._quantities(text, strict=True, occurrences=occurrences)
+    non_counts = (
+        _english_non_count_matches(text, original)
+        if english
+        else (
+            match
+            for match in _CHINESE_NON_COUNTS.finditer(text)
+            if _is_chinese_non_count(text, match)
+        )
+    )
+    masked = list(text)
+    for match in non_counts:
+        masked[match.start() : match.end()] = " " * len(match[0])
+    years = year_spans or {}
+    if not english:
+        for match in _CHINESE_YEAR_RANGE.finditer(text):
+            masked[match.start("separator")] = "–"
+            years[match.span("first")] = Decimal(match["first"])
+    articles._quantities("".join(masked), strict=strict, occurrences=occurrences)
     dates = _date_events(text)
     one_hot_spans = {
         (match.start(), match.start() + len(match.group("one")))
@@ -267,6 +426,14 @@ def _quantity_events(text: str, *, english: bool = False):
             )
         ):
             continue
+        if dimension == "number":
+            year = years.get((start, end))
+            if year is None and text[start] == "-":
+                year = years.get((start + 1, end))
+                if year is not None:
+                    start += 1
+            if year is not None:
+                dimension, value, exponent = "year", year, 0
         events.append((start, end, (dimension, value, exponent)))
     for start, end, year, month, day in dates:
         events = [event for event in events if not (start <= event[0] and event[1] <= end)]
@@ -278,16 +445,113 @@ def _quantity_events(text: str, *, english: bool = False):
             None if day is None else (Decimal(day), Decimal(day).as_tuple().exponent),
         )
         events.append((start, end, signature))
-    return [signature for _, _, signature in sorted(events, key=lambda item: (item[0], item[1]))]
+    return sorted(events, key=lambda item: (item[0], item[1]))
 
 
-def _check_quantities(label: str, original: str, translated: str, evidence_ids=()) -> None:
+def _quantity_events(text: str, **options):
+    return [signature for _, _, signature in _quantity_spans(text, **options)]
+
+
+def _quantity_without_precision(event):
+    return event[:2] if isinstance(event[1], Decimal) else event
+
+
+def _cited_quantities(evidence, expected):
+    matches = defaultdict(list)
+    if not expected:
+        return matches
+    expected_values = {_quantity_without_precision(event) for event in expected}
+    cited_ids = set()
+    for item in evidence:
+        identity = item.get("id")
+        if not identity or identity in cited_ids:
+            continue
+        cited_ids.add(identity)
+        text = articles._prose(str(item.get("quote") or ""))
+        year_spans = _english_year_spans(text)
+        spans = _quantity_spans(text, english=True, year_spans=year_spans, strict=False)
+        ranges = {
+            span: match[0]
+            for match in _YEAR_RANGES.finditer(text)
+            for span in (match.span("first"), match.span("last"))
+            if span in year_spans
+        }
+        for start, end, event in spans:
+            if _quantity_without_precision(event) in expected_values:
+                matches[event].append([identity, ranges.get((start, end), text[start:end]).strip()])
+    return matches
+
+
+def _quantity_contract(material: dict) -> dict:
+    fields = {"title_en": (material["title_zh"], [])}
+    for index, section in enumerate(material["sections"], 1):
+        fields[f"heading_{index}"] = (section["heading_zh"], [])
+        for offset, claim in enumerate(section["claims"], 1):
+            fields[f"claim_{index}_{offset}"] = (claim["text"], claim["evidence"])
+
+    contract = {}
+    for field, (text, evidence) in fields.items():
+        spans = _quantity_spans(text)
+        if spans:
+            counts = Counter(_quantity_without_precision(event) for _, _, event in spans)
+            span_counts = Counter((start, end) for start, end, _ in spans)
+            cited = _cited_quantities(evidence, {event for _, _, event in spans})
+            cited_counts = Counter()
+            for event, anchors in cited.items():
+                cited_counts[_quantity_without_precision(event)] += len(anchors)
+            matches = {
+                event: anchors[0]
+                for event, anchors in cited.items()
+                if counts[_quantity_without_precision(event)]
+                == cited_counts[_quantity_without_precision(event)]
+                == 1
+            }
+            contract[field] = [
+                {
+                    "saved": text[start:end],
+                    "unit": event[0],
+                    **({"value": str(event[1])} if span_counts[start, end] > 1 else {}),
+                    **({"cited": matches[event]} if event in matches else {}),
+                }
+                for start, end, event in spans
+            ]
+    return contract
+
+
+QUANTITY_INSTRUCTIONS = """
+The input may include quantity_contract, keyed by title_en, heading_N, and claim_N_M
+(1-based section and paragraph positions). Keep each field's saved quantities in order,
+with the same value, unit and precision. A cited [ID, original wording] is a candidate
+with a matching quantity in that paragraph's evidence. Use it only after checking that
+the wording around the number supports the same fact as the saved claim.
+Several entries can share the wording of a range, with each endpoint labeled by value.
+If no cited wording matches the fact, keep the saved quantity without adding a new one.
+An unlisted field expects no quantities. Use ordinary articles for indefinite expressions.
+Do not add inferred counts like "the two". For calendar years use "the year YYYY" when
+natural wording is ambiguous. Keep year-based durations and return periods as "N years".
+A bare number must not gain a unit. Preserve full dates, original quotes and formulas.
+Return only the requested translation JSON.
+"""
+
+
+def _check_quantities(label: str, original: str, translated: str, evidence=()) -> None:
     expected = _quantity_events(original)
-    actual = _quantity_events(translated, english=True)
-    if Counter(actual) != Counter(expected) or actual != expected:
+    actual = _quantity_events(translated, english=True, original=original)
+    if actual != expected and (years := {event for event in expected if event[0] == "year"}):
+        natural_years = _english_year_spans(translated)
+        if natural_years and set(natural_years.values()) <= {
+            event[1] for event in _cited_quantities(evidence, years).keys() & years
+        }:
+            actual = _quantity_events(
+                translated,
+                english=True,
+                original=original,
+                year_spans=natural_years,
+            )
+    if actual != expected:
         raise ValueError(
             f"{label}_number_mismatch expected={list(map(str, expected))} "
-            f"actual={list(map(str, actual))} evidence={list(evidence_ids)}"
+            f"actual={list(map(str, actual))} evidence={[item.get('id') for item in evidence]}"
         )
 
 
@@ -357,8 +621,7 @@ def validate_english_output(raw: str, source: dict) -> dict:
             if not isinstance(text, str) or not text.strip() or len(text) > 6_000:
                 raise ValueError(f"{label}_invalid")
             _reject_model_evidence_marker(label, text)
-            evidence_ids = [item.get("id") for item in claim["evidence"]]
-            _check_quantities(label, claim["text"], text, evidence_ids)
+            _check_quantities(label, claim["text"], text, claim["evidence"])
             support = "\n".join(
                 articles._prose(str(item.get("quote") or ""))
                 + "\n"
@@ -501,27 +764,44 @@ class EnglishTranslationService:
                 and input_bytes + feedback_bytes + MAX_OUTPUT_TOKENS <= context_tokens
             )
 
-        messages = [
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": _json(material)},
-        ]
-        if fits(messages):
-            return messages, context_tokens, feedback
+        try:
+            contract = _quantity_contract(material)
+        except ValueError:
+            contract = None
+        candidates = [(material, PROMPT)]
         compact = _compact_material(material)
         if compact is not None:
-            messages = [
-                {
-                    "role": "system",
-                    "content": PROMPT
+            candidates.append(
+                (
+                    compact,
+                    PROMPT
                     + (
                         "\nEach claim's evidence_ids refers to the source_evidence object. "
                         "Use only the entries listed for that claim."
                     ),
-                },
-                {"role": "user", "content": _json(compact)},
+                )
+            )
+
+        fallback = None
+        for source, system in candidates:
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": _json(source)},
             ]
-            if fits(messages):
-                return messages, context_tokens, feedback
+            if contract is not None:
+                with_contract = [
+                    {"role": "system", "content": system + QUANTITY_INSTRUCTIONS},
+                    {
+                        "role": "user",
+                        "content": _json({**source, "quantity_contract": contract}),
+                    },
+                ]
+                if fits(with_contract):
+                    return with_contract, context_tokens, feedback
+            if fallback is None and fits(messages):
+                fallback = messages
+        if fallback is not None:
+            return fallback, context_tokens, feedback
         raise ValueError("english_translation_input_too_large")
 
     def _content_calls_exhausted_reason(self) -> str:
