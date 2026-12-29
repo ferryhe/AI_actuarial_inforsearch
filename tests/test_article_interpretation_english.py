@@ -981,7 +981,7 @@ def test_oversized_translation_input_shares_evidence_without_dropping_claims():
     messages, _, _ = EnglishTranslationService._build_messages(None, source, draft)
     payload = json.loads(messages[1]["content"])
     contract = payload.pop("quantity_contract")
-    assert contract["claim_1_1"] == ["('number', Decimal('0'), 0)"]
+    assert contract["claim_1_1"] == [{"saved": "0", "unit": "number"}]
     shared_evidence = payload.pop("source_evidence")
     assert set(shared_evidence) == {"e1", "e2"}
     for section in payload["sections"]:
@@ -1603,8 +1603,6 @@ def test_task_runtime_runs_enabled_translation_after_chinese_and_strips_schedule
 def test_translation_prompt_exposes_numeric_contract_without_relaxing_input_limit(
     monkeypatch,
 ):
-    from ai_actuarial import article_interpretation_english as english
-
     source = {
         "title_zh": "保险模型",
         "sections": [
@@ -1620,7 +1618,10 @@ def test_translation_prompt_exposes_numeric_contract_without_relaxing_input_limi
                     {
                         "text": "报告版权年份为2021年。",
                         "kind": "source",
-                        "evidence": [],
+                        "evidence": [
+                            {"id": "E4", "quote": "Policy count: 2021.", "section": "Results"},
+                            {"id": "E5", "quote": "Copyright © 2021. Policy count: 799."},
+                        ],
                     },
                 ],
             }
@@ -1630,8 +1631,7 @@ def test_translation_prompt_exposes_numeric_contract_without_relaxing_input_limi
         None, source, {"coverage": {"context_tokens": 128_000}}, prior_calls=1
     )
     assert json.loads(messages[1]["content"])["quantity_contract"] == {
-        "claim_1_1": ["('number', Decimal('1'), 0)"],
-        "claim_1_2": ["('year', Decimal('2021'), 0)"],
+        "claim_1_2": [{"saved": "2021年", "unit": "year", "cited": ["E5", "2021"]}],
     }
     assert "the year YYYY" in messages[0]["content"]
     original_chars = len(english.PROMPT) + len(english._json(source))
@@ -1657,14 +1657,16 @@ def test_translation_prefers_compact_quantity_contract_to_unlabelled_full_input(
     evidence = {"id": "e1", "quote": "Source evidence " * 100, "section": "Results"}
     source = {
         "title_zh": "样例",
-        "sections": [{
-            "role": "intro",
-            "heading_zh": "背景",
-            "claims": [
-                {"text": "结果为1。", "kind": "source", "evidence": [evidence]},
-                {"text": "报告在2021年发布。", "kind": "source", "evidence": [evidence]},
-            ],
-        }],
+        "sections": [
+            {
+                "role": "intro",
+                "heading_zh": "背景",
+                "claims": [
+                    {"text": "结果为1。", "kind": "source", "evidence": [evidence]},
+                    {"text": "报告在2021年发布。", "kind": "source", "evidence": [evidence]},
+                ],
+            }
+        ],
     }
     monkeypatch.setattr(
         english, "MAX_INPUT_CHARS", len(english.PROMPT) + len(english._json(source))
@@ -1674,4 +1676,338 @@ def test_translation_prefers_compact_quantity_contract_to_unlabelled_full_input(
     )
     payload = json.loads(messages[1]["content"])
     assert payload["source_evidence"] == {"e1": evidence}
-    assert payload["quantity_contract"]["claim_1_2"] == ["('year', Decimal('2021'), 0)"]
+    assert payload["quantity_contract"]["claim_1_2"] == [{"saved": "2021年", "unit": "year"}]
+
+
+@pytest.mark.parametrize(
+    ("original", "translated"),
+    [
+        ("行为只是客户情况的一部分。", "Behavior is only part of a customer's circumstances."),
+        ("行为只是客户情况的一部分。", "Behavior is only one part of a customer's circumstances."),
+        (
+            "行为只是客户情况的一部分。",
+            "Behavior is only one component of a customer's circumstances.",
+        ),
+        ("客户需要满足的一项门槛高于10%。", "Customers face one threshold higher than 10%."),
+        ("投保仅一项门槛。", "Applicants face only one threshold."),
+        ("资格审查共有一项门槛。", "Qualification has a total of one threshold."),
+        ("这是唯一的一项门槛。", "This is the only one threshold."),
+        ("客户只需满足一项门槛。", "Customers need to meet just one threshold."),
+        ("这不是一项研究，而是两项研究。", "This was not one study but two studies."),
+        ("这不是一项研究，是两项研究。", "This was not one study. There were two studies."),
+        ("这是两项研究，而不是一项研究。", "These were two studies, rather than one study."),
+        (
+            "这些是两个研究项目，而不是一项研究。",
+            "These were two research projects, rather than one study.",
+        ),
+        (
+            "这些是2类方案，而不是一项研究。",
+            "These were two types of proposals, rather than one study.",
+        ),
+        (
+            "这些是2份研究报告，而不是一项研究。",
+            "These were two research reports, rather than one study.",
+        ),
+        ("需要进一步说明。", "Further clarification is needed."),
+        (
+            "一方面讨论定价，另一方面讨论准备金。",
+            "On the one hand, it covers pricing, and on the other, reserving.",
+        ),
+        ("不能把某个案例的表现当作规律。", "The outcome of one case cannot be generalized."),
+        ("不能把某个案例的结果当作规律。", "The results from one case cannot be generalized."),
+        ("输入输出一一对应。", "Inputs map to outputs one-to-one."),
+        ("适用于二分类和多分类。", "Suited to two-class and multiclass classification."),
+        ("举出的情形是小型保险公司。", "One example is a small insurer."),
+        ("未把某一职位规定为通用答案。", "No rule prescribes any one position for this role."),
+        ("这是学习的一项门槛。", "This is one barrier to learning."),
+        ("一项早期研究使用车险数据。", "One early study used auto insurance data."),
+        ("一项研究足以验证。", "One study is enough to verify it."),
+        (
+            "一项研究支持提高费率。两项研究反对。",
+            "One study supports a rate increase. Two studies oppose it.",
+        ),
+    ],
+)
+def test_indefinite_phrases_keep_their_meaning_without_creating_counts(original, translated):
+    english._check_quantities("claim", original, translated)
+
+
+@pytest.mark.parametrize(
+    ("original", "translated"),
+    [
+        ("需要进一步明确标准。", "One reasonable standard is needed."),
+        ("采用各类方法。", "On the one hand, it covers pricing."),
+        ("不能把某个案例的表现当作规律。", "Only one case was reported."),
+        ("研究采用某个案例。", "We studied one case only."),
+        ("研究采用某个案例。", "We studied one case, and no others."),
+        ("研究采用某个案例。", "We studied one case."),
+        ("研究采用某个案例。", "We studied one case in total."),
+        ("研究采用某个案例。", "We studied one case altogether."),
+        ("研究采用某个案例的结果。", "We used the results of one case in total."),
+        ("研究采用某个案例的结果。", "We used the results of one case altogether."),
+        ("研究采用某个案例的结果。", "We used the results of one case, in total."),
+        ("这不是一项研究，而是两项研究。", "This was not a study but two studies."),
+        ("这不是一项研究，是两项研究。", "This was not a study. There were two studies."),
+        ("这是两项研究，而不是一项研究。", "These were two studies rather than a study."),
+        (
+            "这些是两个研究项目，而不是一项研究。",
+            "These were two research projects, rather than a study.",
+        ),
+        (
+            "这些是2类方案，而不是一项研究。",
+            "These were two types of proposals, rather than a study.",
+        ),
+        (
+            "这些是2份研究报告，而不是一项研究。",
+            "These were two research reports, rather than a study.",
+        ),
+        (
+            "这些是两类方案，而不是一项研究。",
+            "These were distinct types of proposals, rather than a study.",
+        ),
+        (
+            "这些是两份研究报告，而不是一项研究。",
+            "These were research reports, rather than a study.",
+        ),
+        ("投保仅一项门槛。", "Applicants face a threshold."),
+        ("资格审查共有一项门槛。", "Qualification has a threshold."),
+        ("这是唯一的一项门槛。", "This is a threshold."),
+        ("资格审查设有一项门槛。", "Qualification has a threshold."),
+        ("客户只需满足一项门槛。", "Customers need to meet a threshold."),
+        ("不能把某个案例的表现当作规律。", "One case was compared with one case."),
+        ("行为是客户情况的一部分。", "Behavior is exactly one part of a customer's circumstances."),
+        ("行为只是客户情况的一部分。", "Behavior is only one part of that and one part of that."),
+        ("输入输出一一对应。", "Inputs map one-to-one to one output."),
+        ("适用于二分类。", "Suited to two-class classification using two models."),
+        ("只有一项研究。", "A study was conducted."),
+        ("结果是1。", "There was a result."),
+        ("一项研究足以验证。", "A study is enough to verify it."),
+        (
+            "一项研究支持提高费率。两项研究反对。",
+            "Research supports a rate increase. Two studies oppose it.",
+        ),
+    ],
+)
+def test_indefinite_phrases_do_not_override_added_or_missing_counts(original, translated):
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities("claim", original, translated)
+
+
+@pytest.mark.parametrize("separator", ["，", "；", "而"])
+def test_parallel_research_counts_require_both_values(separator):
+    original = f"一项研究支持将费率上调4.5%{separator}两项研究反对。"
+    english._check_quantities(
+        "claim",
+        original,
+        "One study supports increasing rates by 4.5%, while two studies oppose it.",
+    )
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities(
+            "claim",
+            original,
+            "Research supports increasing rates by 4.5%, while two studies oppose it.",
+        )
+
+
+def test_third_party_insurance_is_not_a_parallel_count():
+    original = "一项早期车联网研究使用比利时保险公司的第三方责任险数据。"
+    english._check_quantities(
+        "claim",
+        original,
+        "An early telematics study used a Belgian insurer's third-party liability data.",
+    )
+
+
+def test_a_studys_own_sample_count_does_not_make_the_study_count_explicit():
+    english._check_quantities(
+        "claim", "一项早期研究使用了3个变量。", "An early study used 3 variables."
+    )
+
+
+def test_balanced_hands_allow_decimal_points_and_still_validate_the_percentages():
+    original = "一方面赔付率为4.5%，另一方面为5%。"
+    translated = "On the one hand, the loss ratio was 4.5%, and on the other hand, it was 5%."
+    english._check_quantities("claim", original, translated)
+    for wrong in (
+        translated.replace("4.5%", "4.6%"),
+        translated.replace("5%.", "5.0%."),
+        "On the one hand, the loss ratio was 4.5%. Later, it was 5%.",
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, wrong)
+
+
+def test_calendar_aliases_require_a_matching_cited_year_and_calendar_context():
+    original = "报告版权年份为2021年。"
+    natural = "The report's copyright year is 2021."
+    evidence = [{"id": "E4", "quote": "Copyright © 2021."}]
+    english._check_quantities("claim", original, natural, evidence)
+    year_of = "The report has a copyright year of 2021."
+    english._check_quantities("claim", original, year_of, evidence)
+    for wrong in ([], [{"id": "E5", "quote": "Sample count: 2021. Copyright © 2019."}]):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, natural, wrong)
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, year_of, wrong)
+    for wrong in (
+        "The sample count is 2021.",
+        "The report's copyright year is 2022.",
+        "The report has a copyright year of 2022.",
+        "The report's copyright year is 2021. Sample count: 2021.",
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, wrong, evidence)
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities("claim", "观察期为2021年。", natural, [])
+
+
+def test_year_ranges_keep_both_endpoints_but_omit_ambiguous_repeated_anchors():
+    saved = "案例依据2014—2015年报告，数据覆盖2009至2015年。"
+    natural = "The 2014–2015 Experience Report. The data cover 2009 to 2015."
+    evidence = [{"id": "E2", "quote": "The 2014-15 Experience Report. The data cover 2009-2015."}]
+    english._check_quantities("claim", saved, natural, evidence)
+    material = {
+        "title_zh": "案例",
+        "sections": [{"heading_zh": "数据", "claims": [{"text": saved, "evidence": evidence}]}],
+    }
+    quantities = english._quantity_contract(material)["claim_1_1"]
+    assert [entry.get("cited") for entry in quantities] == [
+        ["E2", "2014-15"],
+        None,
+        ["E2", "2009-2015"],
+        None,
+    ]
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities(
+            "claim", saved, natural.replace("2014–2015", "2015–2014"), evidence
+        )
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities(
+            "claim",
+            "保单数为2014，报告在2015年发布。",
+            "The 2014–2015 Experience Report.",
+            evidence,
+        )
+
+
+def test_year_range_with_ascii_hyphen_does_not_negate_the_second_year():
+    english._check_quantities(
+        "claim", "数据覆盖2014-2015年。", "The data cover the year 2014 to the year 2015."
+    )
+    english._check_quantities("claim", "财政年份为-2015年。", "The fiscal year -2015.")
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities("claim", "财政年份为-2015年。", "The fiscal year 2015.")
+
+
+def test_numeric_anchors_stay_in_the_claim_and_require_unambiguous_precision_and_units():
+    result = {"id": "E4", "quote": "The return was −2.00% and the sample used two models."}
+    unrelated = {"id": "E7", "quote": "Another return was −2.0% and there were two stages."}
+    material = {
+        "title_zh": "结果",
+        "sections": [
+            {
+                "heading_zh": "数据",
+                "claims": [
+                    {"text": "收益率为-2.00%，使用两个模型。", "evidence": [result]},
+                    {"text": "收益率为-2.00%。", "evidence": [unrelated]},
+                    {"text": "收益率为-2.0%。", "evidence": [result, unrelated]},
+                    {
+                        "text": "收益率为-2.00%。",
+                        "evidence": [result, {"id": "E9", "quote": "−2.00%"}],
+                    },
+                ],
+            }
+        ],
+    }
+    contract = english._quantity_contract(material)
+    assert [entry.get("cited") for entry in contract["claim_1_1"]] == [
+        ["E4", "−2.00%"],
+        ["E4", "two models"],
+    ]
+    assert "cited" not in contract["claim_1_2"][0]
+    assert "cited" not in contract["claim_1_3"][0]
+    assert "cited" not in contract["claim_1_4"][0]
+
+
+@pytest.mark.parametrize(
+    ("text", "spelling", "unit", "values"),
+    [
+        ("增长百分之二十五", "百分之二十五", "percent", ["25"]),
+        ("资产三十五万美元", "三十五万美元", "USD", ["3.5E+5"]),
+        ("over three decades", "three decades", "year", ["30"]),
+        ("growth of 5-to-8 percent", "5-to-8 percent", "percent", ["5", "8"]),
+        ("growth of 5-to-5 percent", "5-to-5 percent", "percent", ["5", "5"]),
+    ],
+)
+def test_normalized_quantities_keep_the_whole_spelling_and_each_occurrence(
+    text, spelling, unit, values
+):
+    occurrences = []
+    assert articles._quantities(text, strict=True, occurrences=occurrences) == articles._quantities(
+        text, strict=True
+    )
+    assert [
+        (text[start:end], dimension, str(value)) for start, end, dimension, value, _ in occurrences
+    ] == [(spelling, unit, value) for value in values]
+
+
+def test_range_contract_uses_the_original_phrase_and_labels_each_endpoint():
+    source = {"title_zh": "5-to-8 percent", "sections": []}
+    assert english._quantity_contract(source)["title_en"] == [
+        {"saved": "5-to-8 percent", "unit": "percent", "value": "5"},
+        {"saved": "5-to-8 percent", "unit": "percent", "value": "8"},
+    ]
+    english._check_quantities("claim", "从5%到5%", "from 5-to-5 percent")
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities("claim", "从5%到5%", "5 percent")
+
+
+def test_contract_omits_number_candidates_with_conflicting_precision():
+    source = {
+        "title_zh": "续保",
+        "sections": [
+            {
+                "heading_zh": "数据",
+                "claims": [
+                    {
+                        "text": "续保赔付率25%。",
+                        "evidence": [
+                            {"id": "E1", "quote": "New business loss ratio was 25%."},
+                            {"id": "E2", "quote": "Renewal loss ratio was 25.0%."},
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    assert english._quantity_contract(source)["claim_1_1"] == [{"saved": "25%", "unit": "percent"}]
+
+
+@pytest.mark.parametrize("first", ["5%", "5.0%"])
+def test_repeated_values_are_not_matched_to_citations_by_list_order(first):
+    source = {
+        "title_zh": "变化",
+        "sections": [
+            {
+                "heading_zh": "数据",
+                "claims": [
+                    {
+                        "text": f"首年保费上升{first}，末年赔付率上升5%，次年保费上升7%。",
+                        "evidence": [
+                            {"id": "E1", "quote": "The final-year loss ratio increased 5 percent."},
+                            {"id": "E2", "quote": "First-year premiums increased 5%."},
+                            {"id": "E3", "quote": "Premiums increased 7% in the following year."},
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    expected = [
+        {"saved": first, "unit": "percent"},
+        {"saved": "5%", "unit": "percent"},
+        {"saved": "7%", "unit": "percent", "cited": ["E3", "7%"]},
+    ]
+    assert english._quantity_contract(source)["claim_1_1"] == expected
+    source["sections"][0]["claims"][0]["evidence"].reverse()
+    assert english._quantity_contract(source)["claim_1_1"] == expected
