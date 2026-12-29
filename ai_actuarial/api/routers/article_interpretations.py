@@ -18,6 +18,7 @@ from ai_actuarial.article_interpretations import (
     update_interpretation_body,
 )
 
+from ..content_limits import mark_content
 from ..deps import AuthContext, require_permissions
 from ..services.read import public_metadata
 from .read import _check_document_membership, _get_db_path
@@ -151,7 +152,7 @@ def _read_overseas_english(request: Request, file_url: str) -> list[dict]:
     return []
 
 
-def _reader_result(items, *, locale: str, full: bool, single: bool):
+def _reader_result(items, *, locale: str, full: bool, single: bool, request=None, auth=None):
     result = []
     for item in items:
         public = public_metadata(item.get("references", {}))
@@ -170,6 +171,19 @@ def _reader_result(items, *, locale: str, full: bool, single: bool):
         result.append(item)
         if single or len(result) == 100:
             break
+    if full and single and request is not None:
+        # The existing unfiltered management list can return up to 100 full articles at once.
+        mark_content(
+            request,
+            auth,
+            (
+                item.get("file_url")
+                for item in result
+                if not item.get("truncated")
+                and not item.get("requires_login")
+                and (item.get(f"body_markdown_{locale}") or "").strip()
+            ),
+        )
     return {"interpretations": result}
 
 
@@ -214,6 +228,8 @@ def api_article_interpretations(
             locale=locale,
             full=full,
             single=single,
+            request=request,
+            auth=auth,
         )
     if locale != "zh":
         return {"interpretations": []}
@@ -254,7 +270,9 @@ def api_article_interpretations(
         if "content_warnings" in public and not public.get("content_warning_acceptance_available"):
             public["content_warnings"] = article_content_warning_codes(draft)
         public_drafts.append(public)
-    return _reader_result(public_drafts, locale=locale, full=full, single=single)
+    return _reader_result(
+        public_drafts, locale=locale, full=full, single=single, request=request, auth=auth
+    )
 
 
 @router.post("/article-interpretations/{interpretation_id}/body")

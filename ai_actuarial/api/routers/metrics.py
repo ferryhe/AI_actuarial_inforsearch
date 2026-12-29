@@ -5,8 +5,10 @@ import time
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
+from ai_actuarial.api.content_limit_metrics import metrics as content_limit_metrics
+from ai_actuarial.api.content_limits import DATABASE_ERRORS, RETENTION_SECONDS, _utc_epoch
 from ai_actuarial.api.deps import AuthContext, require_authenticated_permissions
 from ai_actuarial.api.middleware.rate_limit import ROLE_RATE_LIMITS
 from ai_actuarial.build_info import detailed_build_info, public_build_info
@@ -30,6 +32,33 @@ def record_request(endpoint: str) -> None:
 
 def get_uptime_seconds() -> float:
     return time.time() - _metrics_start_time
+
+
+@router.get("/metrics/content-limits")
+def get_content_limit_metrics(
+    request: Request,
+    response: Response,
+    start: str,
+    end: str,
+    _auth: AuthContext = Depends(require_authenticated_permissions("logs.system.read")),
+) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    quota = request.app.state.content_limits
+    if quota is None:
+        return {"mode": "unconfigured"}
+    try:
+        since, until = _utc_epoch(start), _utc_epoch(end)
+    except ValueError as exc:
+        raise HTTPException(422, "Provide UTC ISO timestamps.") from exc
+    if not 0 < until - since <= RETENTION_SECONDS or until > quota.now():
+        raise HTTPException(422, "Provide a past interval of at most 14 days.")
+    try:
+        return content_limit_metrics(quota, since, until)
+    except DATABASE_ERRORS as exc:
+        raise HTTPException(503, "Content limit metrics are temporarily unavailable.") from exc
+
+
+get_content_limit_metrics  # reason: FastAPI registers this handler through the router decorator.
 
 
 @router.get("/metrics")

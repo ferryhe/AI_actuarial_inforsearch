@@ -526,7 +526,13 @@ def test_file_detail_and_preview_guard_every_query_dependent_request_state():
     assert "if (isLatest()) setChunkSubmitting(false);" in detail_src
     assert detail_src.count("if (!isLatest()) return;") >= 3
     assert "if (isLatest()) setLoading(false);" in detail_src
-    assert "if (isLatest()) setMarkdown(null);" in detail_src
+    markdown_request = detail_src.split("const refreshMarkdown = useCallback", 1)[1].split(
+        "const refreshChunks = useCallback", 1
+    )[0]
+    assert (
+        "catch (error) { if (isLatest()) { setMarkdown(null); setMarkdownError(error); } }"
+        in " ".join(markdown_request.split())
+    )
     assert "if (isLatest()) setMdLoading(false);" in detail_src
     assert "if (isLatest()) setChunkSets([]);" in detail_src
     assert "if (isLatest()) setChunkSetsLoading(false);" in detail_src

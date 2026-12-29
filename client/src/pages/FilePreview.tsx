@@ -67,6 +67,7 @@ function formatBytes(bytes: number): string {
 
 function PdfViewer({ fileUrl, errorText }: { fileUrl: string; errorText: string }) {
   const { t } = useTranslation();
+  const limitText = t("access.read_limit_no_wait");
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [pdfDoc, setPdfDoc] = useState<any>(null);
   const [currentPage, setCurrentPage] = useState(1);
@@ -92,15 +93,15 @@ function PdfViewer({ fileUrl, errorText }: { fileUrl: string; errorText: string 
         setPdfDoc(doc);
         setTotalPages(doc.numPages);
         setCurrentPage(1);
-      } catch {
-        if (!cancelled) setPdfError(errorText);
+      } catch (error) {
+        if (!cancelled) setPdfError((error as { status?: number })?.status === 429 ? limitText : errorText);
       } finally {
         if (!cancelled) setPdfLoading(false);
       }
     }
     loadPdf();
     return () => { cancelled = true; };
-  }, [errorText, fileUrl]);
+  }, [errorText, fileUrl, limitText]);
 
   useEffect(() => {
     if (!pdfDoc || !canvasRef.current) return;
@@ -122,13 +123,13 @@ function PdfViewer({ fileUrl, errorText }: { fileUrl: string; errorText: string 
         if (ctx) {
           await page.render({ canvasContext: ctx, viewport: scaledViewport }).promise;
         }
-      } catch {
-        if (!cancelled) setPdfError(errorText);
+      } catch (error) {
+        if (!cancelled) setPdfError((error as { status?: number })?.status === 429 ? limitText : errorText);
       }
     }
     renderPage();
     return () => { cancelled = true; };
-  }, [pdfDoc, currentPage, errorText]);
+  }, [pdfDoc, currentPage, errorText, limitText]);
 
   if (pdfLoading) return <div className="flex items-center justify-center py-16"><Loader2 className="w-6 h-6 animate-spin text-muted-foreground" /></div>;
   if (pdfError) return <div className="text-xs text-destructive py-4 text-center flex items-center justify-center gap-2"><AlertCircle className="w-4 h-4" />{pdfError}</div>;
@@ -186,8 +187,9 @@ function loadPdfjsLib(): Promise<any> {
 }
 
 function ImageViewer({ fileUrl, errorText }: { fileUrl: string; errorText: string }) {
+  const { t } = useTranslation();
   const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<string>();
 
   useEffect(() => {
     let cancelled = false;
@@ -202,22 +204,22 @@ function ImageViewer({ fileUrl, errorText }: { fileUrl: string; errorText: strin
         objectUrl = nextUrl;
         setImageUrl(nextUrl);
       })
-      .catch(() => {
-        if (!cancelled) setFailed(true);
+      .catch((error) => {
+        if (!cancelled) setFailure(accessError(error, t) || errorText);
       });
     return () => {
       cancelled = true;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [fileUrl]);
+  }, [errorText, fileUrl, t]);
 
   return (
     <div className="overflow-auto rounded-lg border border-border bg-white dark:bg-gray-900 p-2">
-      {failed ? (
-        <p className="text-sm text-muted-foreground text-center py-8" role="status">{errorText}</p>
+      {failure ? (
+        <p className="text-sm text-muted-foreground text-center py-8" role="status">{failure}</p>
       ) : imageUrl ? (
         <img src={imageUrl} alt="File preview" className="max-w-full mx-auto" data-testid="img-preview"
-          onError={() => setFailed(true)} />
+          onError={() => setFailure(errorText)} />
       ) : (
         <div className="flex items-center justify-center py-16"><Loader2 className="w-6 h-6 animate-spin text-muted-foreground" /></div>
       )}
