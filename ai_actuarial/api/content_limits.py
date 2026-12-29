@@ -9,12 +9,15 @@ import json
 import logging
 import os
 import re
+import socket
+import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from os import getpid
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Timer
 from typing import Iterable
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 from uuid import uuid4
@@ -46,6 +49,9 @@ OBSERVATION_SECONDS = 7 * 86400
 RETENTION_SECONDS = 14 * 86400
 LEASE_SECONDS = 120
 RULE_VERSION = 1
+MAX_IDLE_METER_CONNECTIONS = 2
+METER_PROBE_TIMEOUT_SECONDS = 1.0
+SUPPORTS_METER_SOCKET_DEADLINE = sys.platform == "linux"
 
 # Additive API-owned tables leave the core schema version readable by older jobs and API builds.
 _SCHEMA = """
@@ -257,6 +263,66 @@ def limit_response(exc: ContentLimitExceeded | ContentLimitUnavailable, operatio
     )
 
 
+class _MeterConnectionCache:
+    def __init__(self) -> None:
+        self.pid = getpid()
+        self.lock = Lock()
+        self.idle: list[Storage] = []
+
+
+def _meter_connection_is_idle(storage: Storage) -> bool:
+    try:
+        return storage._tx_depth == 0 and not storage._conn.in_transaction
+    except DATABASE_ERRORS:
+        return False
+
+
+def _meter_connection_is_tcp(storage: Storage) -> bool:
+    try:
+        connection = socket.socket(fileno=storage._conn._connection.fileno())
+        try:
+            return connection.family in (socket.AF_INET, socket.AF_INET6)
+        finally:
+            connection.detach()
+    except (*DATABASE_ERRORS, OSError):
+        return False
+
+
+def _probe_meter_connection(storage: Storage) -> bool:
+    try:
+        # Duplicating the descriptor directly preserves libpq's nonblocking mode.
+        descriptor = os.dup(storage._conn._connection.fileno())
+        try:
+            duplicate = socket.socket(fileno=descriptor)
+        except OSError:
+            os.close(descriptor)
+            raise
+        with duplicate:
+            expired = False
+
+            def interrupt_probe() -> None:
+                nonlocal expired
+                expired = True
+                # On Linux this wakes libpq waiting on the same connected TCP socket.
+                with suppress(OSError):
+                    duplicate.shutdown(socket.SHUT_RDWR)
+
+            watchdog = Timer(METER_PROBE_TIMEOUT_SECONDS, interrupt_probe)
+            watchdog.daemon = True
+            try:
+                watchdog.start()
+            except RuntimeError:
+                return False
+            try:
+                storage._conn.execute("SELECT 1").close()
+            finally:
+                watchdog.cancel()
+                watchdog.join()
+            return not expired
+    except (*DATABASE_ERRORS, OSError):
+        return False
+
+
 class ContentLimits:
     def __init__(
         self,
@@ -286,6 +352,7 @@ class ContentLimits:
         self.fault_lock = Lock()
         self.ready = False
         self.now = time.time
+        self._meter_cache: _MeterConnectionCache | None = None
 
     @classmethod
     def from_environment(cls, database: DatabaseConfig) -> ContentLimits | None:
@@ -309,12 +376,72 @@ class ContentLimits:
         logger.warning("Content limit metering failure site=%s step=%s", self.site, step)
 
     @contextmanager
+    def reuse_connections(self):
+        if not SUPPORTS_METER_SOCKET_DEADLINE:
+            yield
+            return
+        cache = _MeterConnectionCache()
+        self._meter_cache = cache
+        try:
+            yield
+        finally:
+            if cache.pid == getpid():
+                with cache.lock:
+                    if self._meter_cache is cache:
+                        self._meter_cache = None
+                    idle, cache.idle = cache.idle, []
+                for storage in idle:
+                    with suppress(*DATABASE_ERRORS):
+                        storage.close()
+
+    @contextmanager
     def connection(self):
-        storage = Storage.open_existing(self.bounded_database)
+        pid = getpid()
+        cache = self._meter_cache
+        storage = None
+        if cache is not None and cache.pid == pid:
+            with cache.lock:
+                if cache.idle:
+                    storage = cache.idle.pop()
+
+        if storage is not None and (
+            not _meter_connection_is_idle(storage) or not _probe_meter_connection(storage)
+        ):
+            with suppress(*DATABASE_ERRORS):
+                storage.close()
+            storage = None
+        reused = storage is not None
+        if storage is None:
+            storage = Storage.open_existing(self.bounded_database)
+
+        reusable = False
         try:
             yield storage
+        except ContentLimitExceeded:
+            reusable = True
+            raise
+        else:
+            reusable = True
         finally:
-            storage.close()
+            if pid == getpid():
+                retained = False
+                if (
+                    reusable
+                    and cache is not None
+                    and cache.pid == pid
+                    and _meter_connection_is_idle(storage)
+                    and (reused or _meter_connection_is_tcp(storage))
+                ):
+                    with cache.lock:
+                        if (
+                            self._meter_cache is cache
+                            and len(cache.idle) < MAX_IDLE_METER_CONNECTIONS
+                        ):
+                            cache.idle.append(storage)
+                            retained = True
+                if not retained:
+                    with suppress(*DATABASE_ERRORS):
+                        storage.close()
 
     def initialize(self) -> None:
         initialize_postgresql_schema(self.bounded_database)

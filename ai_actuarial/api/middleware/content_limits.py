@@ -39,13 +39,14 @@ async def content_limit_lifespan(app):
             await anyio.sleep(30)
             await maintain_safely()
 
-    await maintain_safely()
-    async with anyio.create_task_group() as tasks:
-        tasks.start_soon(periodic)
-        try:
-            yield
-        finally:
-            tasks.cancel_scope.cancel()
+    with quota.reuse_connections():
+        await maintain_safely()
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(periodic)
+            try:
+                yield
+            finally:
+                tasks.cancel_scope.cancel()
 
 
 def _eligible_route(scope: Scope) -> bool:

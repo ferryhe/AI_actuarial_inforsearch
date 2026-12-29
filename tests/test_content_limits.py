@@ -4,9 +4,12 @@ import hashlib
 import json
 import multiprocessing
 import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+from threading import Barrier, Event, Timer
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -16,10 +19,17 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from ai_actuarial.api import content_limits
 from ai_actuarial.api.app import create_app
 from ai_actuarial.api.content_limits import RULES, Access, ContentLimitExceeded, ContentLimits
 from ai_actuarial.api.routers import article_interpretations
-from ai_actuarial.postgres import POSTGRES_SCHEMA_VERSION, DatabaseConfig, postgresql_schema_status
+from ai_actuarial.postgres import (
+    POSTGRES_SCHEMA_VERSION,
+    DatabaseConfig,
+    DatabaseConnectionError,
+    postgresql_schema_status,
+)
+from ai_actuarial.storage import Storage
 from tests.test_fastapi_auth_endpoints import (
     PDF_BYTES,
     _build_test_client,
@@ -36,6 +46,7 @@ PREVIEW = "/api/rag/files/preview"
 DAY = 1_800_057_600
 BUILD = "b" * 40
 SECRET = b"content-limit-test-key-content-limit"
+LINUX_METER = pytest.mark.skipif(sys.platform != "linux", reason="Linux TCP meter reuse")
 
 
 def _stamp(seconds):
@@ -53,6 +64,23 @@ def _rules(**overrides):
 def _rows(quota, sql, args=None):
     with quota.connection() as storage:
         return [tuple(row) for row in storage._conn.execute(sql, args).fetchall()]
+
+
+def _backend_pid(storage):
+    return storage._conn.execute("SELECT pg_backend_pid()").fetchone()[0]
+
+
+def _active_meter_pids(database, pids):
+    probe = Storage.open_existing(database)
+    try:
+        return {
+            row[0]
+            for row in probe._conn.execute(
+                "SELECT pid FROM pg_stat_activity WHERE pid=ANY(?)", (list(pids),)
+            ).fetchall()
+        }
+    finally:
+        probe.close()
 
 
 @pytest.fixture
@@ -90,6 +118,240 @@ def api(tmp_path, monkeypatch):
             )
     with TestClient(app, client=("198.51.100.10", 52000)) as client:
         yield client, app, seed, quota
+
+
+@LINUX_METER
+def test_meter_connections_are_exclusive_and_idle_capacity_never_blocks(api):
+    *_, quota = api
+    with quota.connection() as first:
+        cached_pid = _backend_pid(first)
+        descriptor = first._conn._connection.fileno()
+        assert not os.get_blocking(descriptor)
+    with quota.connection() as repeat:
+        assert _backend_pid(repeat) == cached_pid
+        assert not os.get_blocking(descriptor)
+
+    barrier = Barrier(3)
+
+    def borrow():
+        with quota.connection() as storage:
+            pid = _backend_pid(storage)
+            barrier.wait(timeout=5)
+            return pid
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        futures = [workers.submit(borrow) for _ in range(3)]
+        pids = {future.result(timeout=7) for future in futures}
+    assert len(pids) == 3 and cached_pid in pids
+    assert len(_active_meter_pids(quota.database, pids)) == 2
+
+
+@LINUX_METER
+def test_stale_meter_connection_replaced_before_http_admission(api):
+    client, _, seed, quota = api
+    quota.mode = "enforce"
+    with quota.connection() as storage:
+        dead_pid = _backend_pid(storage)
+    admin = Storage.open_existing(quota.database)
+    try:
+        assert admin._conn.execute("SELECT pg_terminate_backend(?, 1000)", (dead_pid,)).fetchone()[
+            0
+        ]
+    finally:
+        admin.close()
+
+    response = client.get(_markdown(ALPHA), headers={"X-Auth-Token": seed["admin_token"]})
+    assert response.status_code == 200, response.text
+    assert _rows(
+        quota, "SELECT count(*) FROM ai_actuarial_content_limit_events WHERE delivered"
+    ) == [(1,)]
+    assert _rows(quota, "SELECT count(*) FROM ai_actuarial_content_limit_keys WHERE width=15") == [
+        (1,)
+    ]
+    assert _rows(quota, "SELECT pg_backend_pid()")[0][0] != dead_pid
+    assert quota.faults == 0
+
+
+@LINUX_METER
+@pytest.mark.parametrize(("mode", "status"), [("observe", 200), ("enforce", 503)])
+def test_stale_meter_connection_replacement_failure_keeps_mode_behavior(
+    api, monkeypatch, mode, status
+):
+    client, _, seed, quota = api
+    quota.mode = mode
+    with quota.connection() as storage:
+        assert storage._conn.execute("SHOW statement_timeout").fetchone()[0] == "3s"
+        dead_pid = _backend_pid(storage)
+    admin = Storage.open_existing(quota.database)
+    try:
+        assert admin._conn.execute("SELECT pg_terminate_backend(?, 1000)", (dead_pid,)).fetchone()[
+            0
+        ]
+    finally:
+        admin.close()
+    connect = Storage.open_existing
+
+    def failed_replacement(cls, database, **kwargs):
+        if database is quota.bounded_database:
+            raise DatabaseConnectionError("synthetic reconnect outage")
+        return connect(database, **kwargs)
+
+    headers = {"X-Auth-Token": seed["admin_token"]}
+    with monkeypatch.context() as outage:
+        outage.setattr(Storage, "open_existing", classmethod(failed_replacement))
+        response = client.get(_markdown(ALPHA), headers=headers)
+        assert response.status_code == status, response.text
+    assert quota.faults > 0
+    assert _rows(quota, "SELECT count(*) FROM ai_actuarial_content_limit_events") == [(0,)]
+    assert client.get(_markdown(ALPHA), headers=headers).status_code == 200
+    assert _rows(
+        quota, "SELECT count(*) FROM ai_actuarial_content_limit_events WHERE delivered"
+    ) == [(1,)]
+
+
+@LINUX_METER
+def test_unanswered_meter_probe_reconnects_before_http_admission(api, monkeypatch):
+    client, _, seed, quota = api
+    quota.mode = "enforce"
+    with quota.connection() as storage:
+        old_pid = _backend_pid(storage)
+        old_connection = storage._conn
+    execute = type(old_connection).execute
+    stalled = []
+
+    def execute_with_stalled_probe(connection, sql, parameters=None):
+        if connection is old_connection and sql == "SELECT 1":
+            assert not os.get_blocking(connection._connection.fileno())
+            stalled.append(connection)
+            return execute(connection, "SELECT pg_sleep(10)")
+        return execute(connection, sql, parameters)
+
+    monkeypatch.setattr(type(old_connection), "execute", execute_with_stalled_probe)
+    monkeypatch.setattr(content_limits, "METER_PROBE_TIMEOUT_SECONDS", 0.2)
+    started = time.monotonic()
+    response = client.get(_markdown(ALPHA), headers={"X-Auth-Token": seed["admin_token"]})
+    assert response.status_code == 200, response.text
+    assert time.monotonic() - started < 2.5
+    assert stalled == [old_connection] and old_connection._connection.closed
+    assert _rows(quota, "SELECT pg_backend_pid()")[0][0] != old_pid
+    assert _rows(quota, "SELECT delivered, lease_until FROM ai_actuarial_content_limit_events") == [
+        (True, None)
+    ]
+    assert _rows(quota, "SELECT count(*) FROM ai_actuarial_content_limit_keys WHERE width=15") == [
+        (1,)
+    ]
+    assert quota.faults == 0
+
+
+@LINUX_METER
+def test_meter_probe_joins_firing_watchdog_before_switching_connections(api, monkeypatch):
+    *_, quota = api
+    with quota.connection() as storage:
+        old_pid = _backend_pid(storage)
+        old_connection = storage._conn
+    firing = Event()
+    instances = []
+
+    class RacingTimer(Timer):
+        def __init__(self, _interval, interrupt):
+            self.allow_interrupt = Event()
+
+            def interrupt_after_success():
+                firing.set()
+                assert self.allow_interrupt.wait(2)
+                interrupt()
+
+            super().__init__(0, interrupt_after_success)
+            instances.append(self)
+
+        def start(self):
+            super().start()
+            assert firing.wait(2)
+
+        def cancel(self):
+            self.allow_interrupt.set()
+            super().cancel()
+
+    with monkeypatch.context() as race:
+        race.setattr(content_limits, "Timer", RacingTimer)
+        with quota.connection() as replacement:
+            replacement_pid = _backend_pid(replacement)
+            assert replacement_pid != old_pid
+            assert len(instances) == 1 and not instances[0].is_alive()
+            assert old_connection._connection.closed
+    with quota.connection() as cached:
+        assert _backend_pid(cached) == replacement_pid
+
+
+def test_meter_without_supported_socket_deadline_uses_short_connections(api, monkeypatch):
+    *_, quota = api
+    fresh = ContentLimits(quota.database, quota.site, quota.secret, "observe", "")
+    monkeypatch.setattr(content_limits, "SUPPORTS_METER_SOCKET_DEADLINE", False)
+    with fresh.reuse_connections():
+        with fresh.connection() as first:
+            first_pid = _backend_pid(first)
+        with fresh.connection() as second:
+            second_pid = _backend_pid(second)
+        assert first_pid != second_pid and fresh._meter_cache is None
+        assert not _active_meter_pids(quota.database, {first_pid, second_pid})
+
+
+def test_meter_does_not_retain_connection_with_open_transaction(api):
+    *_, quota = api
+    with quota.connection() as storage:
+        dirty_pid = _backend_pid(storage)
+        storage._conn.execute("BEGIN")
+        storage._conn.execute(
+            "INSERT INTO ai_actuarial_content_limit_keys VALUES ('read','pending',15,0,'pending')"
+        )
+    assert not _active_meter_pids(quota.database, {dirty_pid})
+    assert _rows(quota, "SELECT count(*) FROM ai_actuarial_content_limit_keys") == [(0,)]
+
+
+@LINUX_METER
+def test_meter_lifespan_closes_idle_and_late_returns_and_ignores_other_pid(api, monkeypatch):
+    *_, parent = api
+    app = create_app()
+    quota = app.state.content_limits
+    with quota.connection() as storage:
+        outside_pid = _backend_pid(storage)
+    assert not _active_meter_pids(parent.database, {outside_pid})
+    with ExitStack() as leases:
+        with TestClient(app):
+            borrowed = _backend_pid(leases.enter_context(quota.connection()))
+            with quota.connection() as storage:
+                idle = _backend_pid(storage)
+            with monkeypatch.context() as child:
+                child.setattr(content_limits, "getpid", lambda: os.getpid() + 1)
+                with quota.connection() as storage:
+                    child_pid = _backend_pid(storage)
+                assert child_pid not in {borrowed, idle}
+                assert not _active_meter_pids(parent.database, {child_pid})
+        assert _active_meter_pids(parent.database, {borrowed, idle}) == {borrowed}
+        with TestClient(app):
+            leases.close()
+            assert not _active_meter_pids(parent.database, {borrowed, idle})
+            with quota.connection() as storage:
+                assert _backend_pid(storage) not in {borrowed, idle}
+
+
+def test_meter_lock_timeout_releases_transaction_and_does_not_retry_write(api):
+    client, _, seed, quota = api
+    quota.mode = "enforce"
+    headers = {"X-Auth-Token": seed["admin_token"]}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with quota.connection() as blocker, blocker.transaction():
+            blocker._conn.execute(
+                "LOCK TABLE ai_actuarial_content_limit_keys IN ACCESS EXCLUSIVE MODE"
+            )
+            result = pool.submit(client.get, _markdown(ALPHA), headers=headers).result(timeout=5)
+            assert result.status_code == 503 and result.headers["retry-after"] == "5"
+    assert _rows(quota, "SELECT count(*) FROM ai_actuarial_content_limit_events") == [(0,)]
+    assert quota.faults == 1
+    assert client.get(_markdown(ALPHA), headers=headers).status_code == 200
+    assert _rows(
+        quota, "SELECT count(*) FROM ai_actuarial_content_limit_events WHERE delivered"
+    ) == [(1,)]
 
 
 def test_observe_counts_full_cross_route_content_and_original_bytes(api, monkeypatch):
@@ -734,9 +996,22 @@ def test_observation_requires_two_sites_and_exact_local_coverage_for_enforcement
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
-def test_failed_and_disconnected_asgi_body_releases_reservation(api, disconnect):
+def test_failed_and_disconnected_asgi_body_releases_reservation(api, disconnect, monkeypatch):
     _client, app, seed, quota = api
     quota.mode = "enforce"
+    meter_connection = quota.connection
+    borrowed = set()
+
+    @contextmanager
+    def track_borrowed():
+        with meter_connection() as storage:
+            borrowed.add(storage)
+            try:
+                yield storage
+            finally:
+                borrowed.remove(storage)
+
+    monkeypatch.setattr(quota, "connection", track_borrowed)
     scope = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -761,6 +1036,8 @@ def test_failed_and_disconnected_asgi_body_releases_reservation(api, disconnect)
 
         async def send(message):
             if message.get("body"):
+                # Admission must return its connection before yielding any original bytes.
+                assert not borrowed
                 if disconnect:
                     stop.set()
                     await anyio.sleep(0.05)
