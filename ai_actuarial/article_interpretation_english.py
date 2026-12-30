@@ -9,6 +9,7 @@ import re
 import time
 import uuid
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -310,6 +311,191 @@ _YEAR_RANGES = re.compile(
     rf"(?P<last>{_YEAR_NUMBER}|[0-9]{{2}})\b"
 )
 
+_TITLE_WORD = r"(?:[A-Z][\w’'‐‑-]*|of|the|and|for|on|&)"
+_TITLE_PUNCTUATION = str.maketrans("’‐‑", "'--")
+_CLAUSE_END = r"(?=\s*[,.;:!?)]|$)"
+_EVENT_TYPES = (
+    ("summit", ("峰会",), ("Summit",)),
+    ("conference", ("会议", "大会", "年会"), ("Conference", "Congress", "Convention", "Meeting")),
+    ("forum", ("论坛",), ("Forum",)),
+    ("symposium", ("研讨会",), ("Symposium", "Seminar")),
+    ("workshop", ("研习会", "工作坊"), ("Workshop",)),
+)
+_ZH_EVENT_NAMES = "|".join(name for _, names, _ in _EVENT_TYPES for name in names)
+_EN_EVENT_NAMES = "|".join(name for _, _, names in _EVENT_TYPES for name in names)
+_EVENT_KIND = {name: kind for kind, zh, en in _EVENT_TYPES for name in (*zh, *en)}
+# shortcut: recognize attested year contexts, extend with evidence and role-specific cases.
+_ZH_YEAR_PHRASES = (
+    (
+        "event",
+        re.compile(
+            rf"(?<![\d.+\-−])(?P<year>{_YEAR_NUMBER})年(?:召开的|举行的|举办的)?"
+            r"(?:(?!发布|发表|公布|出版|刊登|刊发|披露|报告|提交|准备|召开|举行|举办|参加|出席|介绍)"
+            rf"[^\d，。；、：]){{0,20}}?(?P<event_kind>{_ZH_EVENT_NAMES})"
+        ),
+    ),
+    ("deliverable", re.compile(rf"(?<![\d.+\-−])(?P<year>{_YEAR_NUMBER})年的?交付(?:文件|成果)")),
+    (
+        "data_period",
+        re.compile(
+            r"(?:数据|资料|记录)(?:(?:包含|包括|收录)[^。，；]{1,60}，)?"
+            rf"(?:年份[^。，；]{{0,12}}?|(?:所)?覆盖[^。，；]{{0,8}}?|涵盖|范围为)"
+            rf"(?P<year>{_YEAR_NUMBER})\s*(?:至|到|[-–—])\s*"
+            rf"(?P<last>{_YEAR_NUMBER})年"
+        ),
+    ),
+)
+_EN_EVENT_START = r"(?:(?i:\b(?:for|at|during)\s+)|(?m:^))(?i:(?:the\s+)?)"
+_EN_EVENT_END = (
+    r"(?=\s*(?:[,.;:!?)]|$)|\s+(?i:was|were|is|are|will|where|held|and|but)\b"
+    r"|\s+(?i:in|at|near)\s+[A-Z])"
+)
+_EN_YEAR_PHRASES = (
+    (
+        "event",
+        re.compile(
+            rf"{_EN_EVENT_START}(?P<phrase>(?P<name_prefix>(?:{_TITLE_WORD}\s+){{0,8}})"
+            rf"(?P<year>{_YEAR_NUMBER})\s+(?P<name>(?:{_TITLE_WORD}\s+){{0,8}}"
+            rf"(?P<event_kind>{_EN_EVENT_NAMES})))"
+            rf"{_EN_EVENT_END}"
+        ),
+    ),
+    (
+        "event",
+        re.compile(
+            rf"{_EN_EVENT_START}(?P<phrase>(?P<name>(?:{_TITLE_WORD}\s+){{0,12}}"
+            rf"(?P<event_kind>{_EN_EVENT_NAMES}))"
+            r"(?i:(?:(?:,\s*|\s+)(?:held|which\s+(?:took\s+place|was\s+held|occurred)))?"
+            r"\s+in\s+(?:the\s+year\s+)?)"
+            rf"(?P<year>{_YEAR_NUMBER})){_EN_EVENT_END}"
+        ),
+    ),
+    (
+        "deliverable",
+        re.compile(
+            rf"\b(?P<phrase>(?P<name>(?:{_TITLE_WORD}\s+){{0,8}})"
+            rf"Deliverable\s+\((?P<year>{_YEAR_NUMBER})\))"
+        ),
+    ),
+    (
+        "deliverable",
+        re.compile(
+            rf"\b(?:a|the)\s+(?P<phrase>(?P<year>{_YEAR_NUMBER})\s+deliverable){_CLAUSE_END}", re.I
+        ),
+    ),
+    (
+        "deliverable",
+        re.compile(
+            rf"\b(?P<phrase>(?P<name>(?:{_TITLE_WORD}\s+){{1,8}})(?i:deliverable)"
+            r"\s+(?i:for\s+the\s+year|in(?:\s+the\s+year)?)"
+            rf"\s+(?P<year>{_YEAR_NUMBER})){_CLAUSE_END}"
+        ),
+    ),
+    (
+        "data_period",
+        re.compile(
+            r"\b(?:data(?:set)?|records?|series|observations?)"
+            r"(?:\s+years?\s+(?:specified\s+in\s+the\s+article\s+)?(?:are|were|is|was)\s+(?:explicitly\s+)?"
+            r"|\s+(?:cover(?:s|ed)?|span(?:s|ned)?)\s+(?:(?:the\s+)?period\s+)?(?:from\s+)?"
+            r"|\s+from\s+"
+            r"|\s+(?:is\s+composed\s+of|contains?|includes?|comprises?)"
+            r"\s+\d+(?:,\d{3})*(?:\s+[a-z][\w'-]*){0,4}?"
+            r"\s+(?:records?|narratives?|observations?|entries|cases)\s+covering"
+            r"(?:\s+[\w'-]+){0,4}?\s+(?:(?:over\s+)?(?:the\s+)?period\s+(?:from\s+)?|from\s+))"
+            rf"(?P<phrase>(?:the\s+year\s+)?(?P<year>{_YEAR_NUMBER})"
+            rf"\s*(?:[-–—]|\bto\b|\bthrough\b)\s*(?:the\s+year\s+)?"
+            rf"(?P<last>{_YEAR_NUMBER}))(?:\s+inclusive)?{_CLAUSE_END}",
+            re.I,
+        ),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class _YearPhrase:
+    role: str
+    event_kind: str | None
+    values: tuple[Decimal, ...]
+    positions: tuple[tuple[int, int], ...]
+    wording: str
+    subject: str
+
+    @property
+    def key(self):
+        return self.role, self.event_kind, self.values
+
+
+def _year_phrases(text, patterns):
+    for role, pattern in patterns:
+        for match in pattern.finditer(text):
+            parts = match.groupdict()
+            groups = [group for group in ("year", "last") if parts.get(group)]
+            subject = (parts.get("name_prefix") or "") + (parts.get("name") or "")
+            yield _YearPhrase(
+                role,
+                _EVENT_KIND.get(parts.get("event_kind")),
+                tuple(Decimal(match[group]) for group in groups),
+                tuple(match.span(group) for group in groups),
+                parts.get("phrase") or match[0],
+                re.sub(
+                    r"^(?:the|a|an) ",
+                    "",
+                    " ".join(subject.translate(_TITLE_PUNCTUATION).split()).casefold(),
+                ),
+            )
+
+
+def _bound_year_phrases(original, evidence, spans):
+    saved_years = {
+        (start, event[1]) for start, _, event in spans if event[0] == "year" and event[2] == 0
+    }
+    if not saved_years or not evidence:
+        return [], []
+    saved = [
+        phrase
+        for phrase in _year_phrases(original, _ZH_YEAR_PHRASES)
+        if all(
+            (start, year) in saved_years
+            for (start, _), year in zip(phrase.positions, phrase.values, strict=True)
+        )
+    ]
+    if not saved:
+        return [], []
+    counts = Counter(phrase.key for phrase in saved)
+    cited = defaultdict(list)
+    headings = defaultdict(list)
+    seen = set()
+    for item in evidence:
+        identity = item.get("id")
+        if not identity or identity in seen:
+            continue
+        seen.add(identity)
+        quote = articles._prose(str(item.get("quote") or ""))
+        for phrase in _year_phrases(quote, _EN_YEAR_PHRASES):
+            candidates = cited[phrase.key]
+            if not phrase.subject or all(
+                previous.subject != phrase.subject for _, previous in candidates
+            ):
+                candidates.append((identity, phrase))
+        for phrase in _year_phrases(str(item.get("section") or ""), _EN_YEAR_PHRASES):
+            if phrase.key in counts and not any(
+                re.search(rf"(?<!\d){year}(?!\d)", quote) for year in phrase.values
+            ):
+                headings[phrase.key].append((identity, phrase))
+    for key, candidates in headings.items():
+        if not cited[key]:
+            cited[key] = candidates
+    bindings, ambiguous = [], []
+    for phrase in saved:
+        candidates = cited[phrase.key]
+        if counts[phrase.key] == len(candidates) == 1:
+            bindings.append((phrase, *candidates[0]))
+        else:
+            names = {candidate.subject for _, candidate in candidates if candidate.subject}
+            if len(names) > 1:
+                ambiguous.append((phrase, names))
+    return bindings, ambiguous
+
 
 def _english_year_spans(text: str) -> dict[tuple[int, int], Decimal]:
     years = {match.span("year"): Decimal(match["year"]) for match in _YEAR_CUES.finditer(text)}
@@ -434,6 +620,19 @@ def _quantity_spans(text: str, *, english=False, original="", year_spans=None, s
                     start += 1
             if year is not None:
                 dimension, value, exponent = "year", year, 0
+        elif dimension == "year" and 1000 <= abs(value) < 3000:
+            spelling = text[start:end]
+            if (
+                english
+                and re.search(r"\b(?:years?|decades?)\s*$", spelling, re.I)
+                or not english
+                and re.fullmatch(r"[-−]?\d{4}年", spelling)
+                and (
+                    re.search(r"(?:历时|耗时|持续|长达|为期)\s*$", text[:start])
+                    or re.match(r"期(?!间)|之久", text[end:])
+                )
+            ):
+                dimension = "year_duration"
         events.append((start, end, (dimension, value, exponent)))
     for start, end, year, month, day in dates:
         events = [event for event in events if not (start <= event[0] and event[1] <= end)]
@@ -446,10 +645,6 @@ def _quantity_spans(text: str, *, english=False, original="", year_spans=None, s
         )
         events.append((start, end, signature))
     return sorted(events, key=lambda item: (item[0], item[1]))
-
-
-def _quantity_events(text: str, **options):
-    return [signature for _, _, signature in _quantity_spans(text, **options)]
 
 
 def _quantity_without_precision(event):
@@ -506,12 +701,31 @@ def _quantity_contract(material: dict) -> dict:
                 == cited_counts[_quantity_without_precision(event)]
                 == 1
             }
+            bindings, ambiguous = _bound_year_phrases(text, evidence, spans)
+            ambiguous_starts = {start for saved, _ in ambiguous for start, _ in saved.positions}
+            contextual = {
+                start: {
+                    "cited": [identity, source.wording],
+                    "context": saved.role,
+                    **({"value": str(year)} if len(source.values) > 1 else {}),
+                }
+                for saved, identity, source in bindings
+                for (start, _), year in zip(saved.positions, saved.values, strict=True)
+                if counts["year", year] == 1
+            }
             contract[field] = [
                 {
                     "saved": text[start:end],
                     "unit": event[0],
                     **({"value": str(event[1])} if span_counts[start, end] > 1 else {}),
-                    **({"cited": matches[event]} if event in matches else {}),
+                    **contextual.get(
+                        start,
+                        (
+                            {"cited": matches[event]}
+                            if start not in ambiguous_starts and event in matches
+                            else {}
+                        ),
+                    ),
                 }
                 for start, end, event in spans
             ]
@@ -533,24 +747,102 @@ A bare number must not gain a unit. Preserve full dates, original quotes and for
 Return only the requested translation JSON.
 """
 
+CONTEXTUAL_YEAR_INSTRUCTIONS = """
+When a candidate has context, keep the same event, deliverable or data period. Preserve the
+full cited name of a dated event, or keep that name and place its year after "in".
+"""
+
 
 def _check_quantities(label: str, original: str, translated: str, evidence=()) -> None:
-    expected = _quantity_events(original)
-    actual = _quantity_events(translated, english=True, original=original)
-    if actual != expected and (years := {event for event in expected if event[0] == "year"}):
+    saved_spans = _quantity_spans(original)
+    bindings, ambiguous = _bound_year_phrases(original, evidence, saved_spans)
+    saved_roles, translated_roles, contextual_years = {}, {}, {}
+    if bindings or ambiguous:
+        phrases = list(_year_phrases(translated, _EN_YEAR_PHRASES))
+
+        def assign(saved, phrase):
+            saved_roles.update((start, saved.role) for start, _ in saved.positions)
+            for position, year in zip(phrase.positions, phrase.values, strict=True):
+                contextual_years[position] = year
+                translated_roles[position[0]] = saved.role
+
+        for saved, identity, source in bindings:
+            matches = [
+                phrase
+                for phrase in phrases
+                if phrase.key == source.key
+                and (
+                    phrase.subject == source.subject
+                    or (source.role == "deliverable" and not phrase.subject)
+                )
+            ]
+            if len(matches) != 1:
+                raise ValueError(
+                    f"{label}_number_mismatch keep the same {saved.role.replace('_', ' ')} "
+                    f"and year(s) from {identity}: {source.wording}"
+                )
+            assign(saved, matches[0])
+        if ambiguous:
+            explicit = {
+                (start, end)
+                for start, end, event in _quantity_spans(
+                    translated, english=True, original=original
+                )
+                if event[0] == "year"
+            }
+            for saved, names in ambiguous:
+                matches = [
+                    phrase
+                    for phrase in phrases
+                    if phrase.key == saved.key
+                    and phrase.subject in names
+                    and set(phrase.positions) <= explicit
+                ]
+                if len(matches) != 1:
+                    raise ValueError(
+                        f"{label}_number_mismatch multiple cited {saved.role} names share the year; "
+                        f"preserve the name supported by the claim and use an explicit year"
+                    )
+                assign(saved, matches[0])
+
+    def events(spans, roles):
+        return [
+            ("year:" + roles[start], *event[1:]) if event[0] == "year" and start in roles else event
+            for start, _, event in spans
+        ]
+
+    def translated_events(year_spans):
+        spans = _quantity_spans(translated, english=True, original=original, year_spans=year_spans)
+        return events(spans, translated_roles)
+
+    expected = events(saved_spans, saved_roles)
+    actual = translated_events(contextual_years)
+    if actual != expected and (
+        years := {event for _, _, event in saved_spans if event[0] == "year"}
+    ):
         natural_years = _english_year_spans(translated)
         if natural_years and set(natural_years.values()) <= {
             event[1] for event in _cited_quantities(evidence, years).keys() & years
         }:
-            actual = _quantity_events(
-                translated,
-                english=True,
-                original=original,
-                year_spans=natural_years,
-            )
+            actual = translated_events({**natural_years, **contextual_years})
     if actual != expected:
+        mistaken_year = next(
+            (
+                event[1]
+                for event in expected
+                if event[0] == "year"
+                and ("number", *event[1:]) in actual
+                and 1000 <= event[1] < 3000
+            ),
+            None,
+        )
+        hint = (
+            f" write 'in the year {mistaken_year}' for the same fact."
+            if mistaken_year is not None
+            else ""
+        )
         raise ValueError(
-            f"{label}_number_mismatch expected={list(map(str, expected))} "
+            f"{label}_number_mismatch{hint} expected={list(map(str, expected))} "
             f"actual={list(map(str, actual))} evidence={[item.get('id') for item in evidence]}"
         )
 
@@ -789,8 +1081,11 @@ class EnglishTranslationService:
                 {"role": "user", "content": _json(source)},
             ]
             if contract is not None:
+                instructions = QUANTITY_INSTRUCTIONS
+                if any("context" in item for entries in contract.values() for item in entries):
+                    instructions += CONTEXTUAL_YEAR_INSTRUCTIONS
                 with_contract = [
-                    {"role": "system", "content": system + QUANTITY_INSTRUCTIONS},
+                    {"role": "system", "content": system + instructions},
                     {
                         "role": "user",
                         "content": _json({**source, "quantity_contract": contract}),
