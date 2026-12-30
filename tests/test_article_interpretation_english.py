@@ -1861,6 +1861,245 @@ def test_calendar_aliases_require_a_matching_cited_year_and_calendar_context():
         english._check_quantities("claim", "观察期为2021年。", natural, [])
 
 
+def test_event_year_uses_a_unique_cited_name_and_keeps_other_quantities():
+    original = "文章为地方精算协会2024年保险风险论坛准备，赔付率为3.0%。"
+    evidence = [
+        {
+            "id": "E5",
+            "quote": "The paper was prepared for the Regional Actuarial Society 2024 Insurance Risk Forum.",
+        },
+        {"id": "E8", "quote": "The loss ratio was 3.0%."},
+    ]
+    event = "Regional Actuarial Society 2024 Insurance Risk Forum"
+    translation = f"The paper was prepared for the {event}; the loss ratio was 3.0%."
+    for worded in (event, event.replace("2024 ", "") + " in the year 2024"):
+        english._check_quantities("claim", original, translation.replace(event, worded), evidence)
+    for worded in (
+        f"The {event} was the intended audience for the paper; the loss ratio was 3.0%.",
+        translation.replace(event, event + " in Canada"),
+        translation.replace(event + ";", event.replace("2024 ", "") + " in 2024 and"),
+        translation.replace(event, event.replace("2024 ", "") + ", which took place in 2024"),
+    ):
+        english._check_quantities("claim", original, worded, evidence)
+
+    material = {
+        "title_zh": "赔付率",
+        "sections": [
+            {
+                "role": "intro",
+                "heading_zh": "背景",
+                "claims": [{"text": original, "kind": "source", "evidence": evidence}],
+            }
+        ],
+    }
+    messages, _, _ = EnglishTranslationService._build_messages(None, material, {})
+    contract = json.loads(messages[1]["content"])["quantity_contract"]
+    assert contract["claim_1_1"] == [
+        {"saved": "2024年", "unit": "year", "cited": ["E5", event], "context": "event"},
+        {"saved": "3.0%", "unit": "percent", "cited": ["E8", "3.0%"]},
+    ]
+    assert english.CONTEXTUAL_YEAR_INSTRUCTIONS in messages[0]["content"]
+
+    for rewritten in (
+        "Regional Actuarial Society 2023 Insurance Risk Forum",
+        "Regional Actuarial Society Other Forum in 2024",
+        "Different Society 2024 Insurance Risk Forum",
+        "2024 years",
+        "2024 attendees",
+        "the sample code 2024",
+        f"{event} participants",
+        f"{event.replace('2024 ', '')}, followed by publication in 2024",
+        f"{event.replace('2024 ', '')}, where the paper was published in 2024",
+    ):
+        with pytest.raises(ValueError, match="claim_number_mismatch") as caught:
+            english._check_quantities(
+                "claim", original, translation.replace(event, rewritten), evidence
+            )
+        feedback = english._correction_feedback(str(caught.value))
+        assert f"from E5: {event}" in (feedback or "")
+
+    for other in (
+        [],
+        [{"id": "E1", "quote": "The number of records was 2024."}],
+        [{"id": "E1", "quote": "The paper was prepared for the 2024 Other Forum."}],
+        [*evidence, {"id": "E9", "quote": "The 2024 Other Forum."}],
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, translation, other)
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities("claim", original, translation.replace("3.0%", "3%"), evidence)
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities(
+            "claim",
+            original,
+            translation.replace(event, f"{event}, with another 2024 attendees"),
+            evidence,
+        )
+    ambiguous = [*evidence, {"id": "E9", "quote": "The Alternative Research Forum in 2024."}]
+    explicit_event = event.replace("2024 ", "") + " in the year 2024"
+    english._check_quantities(
+        "claim", original, translation.replace(event, explicit_event), ambiguous
+    )
+    material["sections"][0]["claims"][0]["evidence"] = ambiguous
+    assert "cited" not in english._quantity_contract(material)["claim_1_1"][0]
+    with pytest.raises(ValueError, match="multiple cited event names"):
+        english._check_quantities(
+            "claim", original, translation.replace(event, "Fraud Forum in 2024"), ambiguous
+        )
+    with pytest.raises(ValueError, match="multiple cited event names"):
+        english._check_quantities("claim", original, translation, ambiguous)
+
+
+def test_calendar_year_keeps_the_event_type_and_does_not_replace_publication_year():
+    summit = "Actuarial Society 2025 Research Summit"
+    evidence = [
+        {"id": "E1", "quote": f"The paper was prepared for the {summit}."},
+        {"id": "E2", "quote": "The 2025 Insurance Pricing Forum."},
+    ]
+    english._check_quantities(
+        "claim",
+        "报告为精算协会2025年研究峰会准备。",
+        "The paper was prepared for the Actuarial Society Research Summit in the year 2025.",
+        evidence,
+    )
+    for wrong_subject in (
+        "本报告为精算师协会2025年定价论坛准备。",
+        "报告2025年发布于研究峰会。",
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities(
+                "claim", wrong_subject, f"The paper was prepared for the {summit}.", evidence
+            )
+    english._check_quantities(
+        "claim",
+        "报告2025年发布于研究峰会。",
+        "The paper was published in the year 2025 at the Research Summit.",
+        evidence,
+    )
+
+
+def test_deliverable_year_is_separate_from_publication_year():
+    original = "材料标注为2023年的交付文件，发表日期不明。"
+    evidence = [{"id": "E4", "quote": "Pricing Standards Task Force Deliverable (2023)"}]
+    for correct in (
+        "This is a 2023 deliverable; publication date is unknown.",
+        "It was the Pricing Standards Task Force Deliverable (2023).",
+        "It was the Pricing Standards Task Force deliverable for the year 2023.",
+    ):
+        english._check_quantities("claim", original, correct, evidence)
+    for wrong in (
+        "The document was published in 2023.",
+        "There were 2023 deliverables.",
+        "It was the Fraud Task Force Deliverable (2023).",
+        "It was the Fraud Task Force deliverable for the year 2023.",
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, wrong, evidence)
+
+
+def test_repeated_citations_to_the_same_event_keep_the_name_bound_to_its_year():
+    original = "该文为精算师协会2025年全体精算师峰会准备。"
+    event = "Actuaries Institute 2025 All-Actuaries Summit"
+    event_only = "Actuaries Institute All-Actuaries Summit"
+    evidence = [
+        {"id": "E27", "quote": f"This paper has been prepared for the {event}."},
+        {"id": "E28", "quote": f"The project was presented at the {event.replace('-', '‑')}."},
+    ]
+    for correct in (
+        event,
+        f"{event_only}, held in 2025",
+        f"{event_only} held in 2025",
+        f"{event_only}, which was held in 2025",
+    ):
+        english._check_quantities(
+            "claim", original, f"The paper was prepared for the {correct}.", evidence
+        )
+    with pytest.raises(ValueError, match="number_mismatch.*E27"):
+        english._check_quantities(
+            "claim",
+            original,
+            "The paper was prepared for the Unrelated Finance Summit in 2025.",
+            evidence,
+        )
+    material = {
+        "title_zh": "背景",
+        "sections": [{"heading_zh": "介绍", "claims": [{"text": original, "evidence": evidence}]}],
+    }
+    assert english._quantity_contract(material)["claim_1_1"][0]["cited"] == ["E27", event]
+
+
+def test_year_in_the_cited_section_heading_is_a_fallback():
+    original = "报告为精算协会2024年产险论坛准备。"
+    title = "Regional Actuarial Society 2024 Property Insurance Forum"
+    translated = f"The paper was prepared for the {title}."
+    evidence = {
+        "id": "E5",
+        "quote": "The report discussed property insurance pricing.",
+        "section": title,
+    }
+    english._check_quantities("claim", original, translated, [evidence])
+    english._check_quantities("claim", original, translated, [evidence, evidence])
+    english._check_quantities(
+        "claim", original, translated, [evidence, {"id": "E2", "quote": translated}]
+    )
+    for additional in (
+        [{"id": "E6", "quote": "The number of claims was 2024.", "section": title}],
+        [evidence, {**evidence, "id": "E6"}],
+        [evidence, {"id": "E6", "quote": "2024 Alternate Forum."}],
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, translated, additional)
+
+
+@pytest.mark.parametrize("period_suffix", ["", "期间"])
+def test_data_year_period_preserves_endpoints_and_protects_against_counts(period_suffix):
+    original = f"研究数据覆盖1999至2004年{period_suffix}；样本数为2004。"
+    evidence = [{"id": "E2", "quote": "Our dataset covers the period 1999–2004."}]
+    for dates in (
+        "1999 to 2004",
+        "the year 1999 through the year 2004",
+        "the year 1999 through the year 2004 inclusive",
+        "1999-2004",
+    ):
+        english._check_quantities(
+            "claim", original, f"The data cover {dates}; the sample count was 2004.", evidence
+        )
+    for wrong in (
+        "The data cover 2004 to 1999; the sample count was 2004.",
+        "There were 1999 to 2004 claims; the sample count was 2004.",
+        "The study was published in 1999 and revised in 2004; the sample count was 2004.",
+        "The data cover 1999 to 2004; then the survey was published in 2004.",
+        "The dataset costs from 1999 to 2004; the sample count was 2004.",
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, wrong, evidence)
+
+
+def test_data_period_cannot_move_to_an_unrelated_predicate():
+    original = "寿险死亡率数据覆盖1999至2004年。"
+    evidence = [{"id": "E4", "quote": "Mortality data cover the period 1999–2004."}]
+    english._check_quantities("claim", original, "The mortality data cover 1999 to 2004.", evidence)
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities(
+            "claim",
+            original,
+            "The mortality data show that insurers cover claims from 1999 to 2004.",
+            evidence,
+        )
+
+
+def test_calendar_year_and_elapsed_years_are_distinct_even_with_the_same_number():
+    english._check_quantities("claim", "事故发生于1999年。", "The accident occurred in 1999.")
+    english._check_quantities("claim", "项目为期1999年。", "The project lasts 1999 years.")
+    for original, wrong in (
+        ("事故发生于1999年。", "The accident lasted 1999 years."),
+        ("事故发生于1999年。", "The accident lasted 1.999 thousand years."),
+        ("项目为期1999年。", "The project was held in 1999."),
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, wrong)
+
+
 def test_year_ranges_keep_both_endpoints_but_omit_ambiguous_repeated_anchors():
     saved = "案例依据2014—2015年报告，数据覆盖2009至2015年。"
     natural = "The 2014–2015 Experience Report. The data cover 2009 to 2015."
