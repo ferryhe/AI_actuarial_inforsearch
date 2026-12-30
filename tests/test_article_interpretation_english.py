@@ -1915,7 +1915,8 @@ def test_event_year_uses_a_unique_cited_name_and_keeps_other_quantities():
             english._check_quantities(
                 "claim", original, translation.replace(event, rewritten), evidence
             )
-        assert f"from E5: {event}" in english._correction_feedback(str(caught.value))
+        feedback = english._correction_feedback(str(caught.value))
+        assert f"from E5: {event}" in (feedback or "")
 
     for other in (
         [],
