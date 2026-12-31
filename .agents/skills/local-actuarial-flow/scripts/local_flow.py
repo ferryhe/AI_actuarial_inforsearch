@@ -447,6 +447,7 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
         "telemetry",
         "catalog_runs",
         "legacy_monitor",
+        "collection_quality",
     }
     extra = set(raw) - allowed
     if extra:
@@ -733,6 +734,28 @@ def normalize_receipt(raw: Any, source: Path) -> dict[str, Any]:
         receipt["legacy_monitor"] = retained
     if "telemetry" in raw:
         receipt["telemetry"] = _normalize_telemetry(raw["telemetry"], source)
+    if "collection_quality" in raw:
+        quality = raw["collection_quality"]
+        relationships = quality.get("relationships") if isinstance(quality, dict) else None
+        if (
+            not isinstance(relationships, dict)
+            or relationships.get("status") not in {"checked", "partial", "unavailable"}
+            or not isinstance(relationships.get("cases", []), list)
+            or any(
+                not (
+                    isinstance(row, dict)
+                    and type(row.get("page_version_id")) is int
+                    and type(row.get("target_version_id")) is int
+                    and all(
+                        isinstance(row.get(key), str)
+                        for key in ("page_url", "target_url", "reason", "action", "status")
+                    )
+                )
+                for row in relationships.get("cases", [])
+            )
+        ):
+            raise FlowError(f"{source}: invalid collection quality receipt")
+        receipt["collection_quality"] = quality
     return receipt
 
 
@@ -1694,6 +1717,7 @@ def _normalize_runtime_output(raw: Any, day: date, source: Path) -> dict[str, An
             or quality.get("schema_version") != 1
             or not isinstance(quality.get("sites"), dict)
             or not quality["sites"].keys() <= seen
+            or any(not isinstance(row, dict) for row in quality["sites"].values())
         ):
             raise FlowError(f"{source}: invalid collection quality evidence")
         result["collection_quality"] = quality
@@ -2955,7 +2979,12 @@ def make_report(
         "writes_hub_or_servers": False,
         "writes_case_ledger": False,
         "performs_research": False,
-        "collection_quality": _report_collection_quality(runtime_output),
+        "collection_quality": {
+            **_report_collection_quality(runtime_output),
+            "relationships": _report_relationship_quality(
+                runtime_output, actual, matched_runtime_sites
+            ),
+        },
         **(
             {
                 "runtime_evidence": {
@@ -3020,6 +3049,53 @@ def _report_collection_quality(runtime_output):
         "awaiting_confirmation_count": sum(bool(row.get("awaiting_confirmation")) for row in rows),
         "pending_retries": quality.get("pending_retries"),
         "cases": rows,
+    }
+
+
+def _report_relationship_quality(runtime_output, receipts, matched_sites):
+    if not runtime_output or runtime_output["preview"]:
+        return {"status": "not_run" if (runtime_output or {}).get("preview") else "unknown"}
+    expected = (runtime_output.get("collection_quality") or {}).get("sites", {})
+    cases = {}
+    unknown_sites = []
+    counts = []
+    pending = None
+    for run in runtime_output["runs"]:
+        site = run["site_id"]
+        if run["preview"]:
+            continue
+        row = receipts.get(site, {}).get("collection_quality", {}).get("relationships")
+        if (
+            site not in matched_sites
+            or row is None
+            or row != expected.get(site, {}).get("relationships")
+        ):
+            unknown_sites.append(site)
+            continue
+        if row["status"] != "checked":
+            unknown_sites.append(site)
+        if type(row.get("checked_count")) is int:
+            counts.append(row["checked_count"])
+        if type(row.get("pending_retries")) is int:
+            pending = row["pending_retries"]
+        for case in row.get("cases", ()):
+            key = case["page_version_id"], case["target_version_id"], case["reason"]
+            cases[key] = case
+    return {
+        "status": ("partial" if unknown_sites else "checked") if counts else "unknown",
+        "checked_count": sum(counts) if counts else None,
+        "open_count": sum(row["status"] == "open" for row in cases.values()),
+        "recovered_count": sum(row["status"] == "recovered" for row in cases.values()),
+        "unknown_count": len(
+            {
+                (row["page_version_id"], row["target_version_id"])
+                for row in cases.values()
+                if row.get("awaiting_confirmation")
+            }
+        ),
+        "unknown_sites": unknown_sites,
+        "pending_retries": pending,
+        "cases": list(cases.values()),
     }
 
 
@@ -4060,6 +4136,72 @@ def _render_collection_quality(quality, language):
     return lines
 
 
+def _render_relationship_quality(quality, language):
+    lines = ["", _text(language, "### 报告关联", "### Report relationships"), ""]
+    if quality.get("status") == "not_run":
+        return [*lines, _text(language, "本次未执行关联质检。", "Relationship checks did not run.")]
+    if quality.get("status") in {"unknown", None}:
+        lines.append(
+            _text(
+                language,
+                "没有与本次运行对应的关联质检回执，结果未知。",
+                "Current report relationship results are unknown. No matching quality receipt.",
+            )
+        )
+    else:
+        checked, opened, recovered = (
+            quality[key] for key in ("checked_count", "open_count", "recovered_count")
+        )
+        lines.append(
+            _text(
+                language,
+                f"完成 {checked} 次核查。发现 {opened} 项异常，确认恢复 {recovered} 项。",
+                f"{checked} checks completed. {opened} issues found and {recovered} recoveries confirmed.",
+            )
+        )
+    if quality.get("unknown_sites"):
+        sites = ", ".join(_site_label(site, language) for site in quality["unknown_sites"])
+        lines.append(
+            _text(language, f"质检覆盖待确认：{sites}。", f"Quality coverage pending for {sites}.")
+        )
+    reasons = {
+        "missing_current": ("当前页缺少已核验关联", "Current relationship missing"),
+        "broken_reverse": ("反向链接不可用", "Reverse link unavailable"),
+        "wrong_translation_role": ("译件角色或语种异常", "Translation role or language differs"),
+        "two_site_drift": ("双站回读不一致", "Serving sites disagree"),
+        "readback_unknown": ("目标回读待确认", "Target readback unknown"),
+    }
+    actions = {
+        "revalidate_current_archive_and_pair": (
+            "重验当前原件及配对",
+            "Revalidate the current archive and pair",
+        ),
+        "verify_current_intro_binding_and_projection": (
+            "核对介绍页绑定及同步",
+            "Check the introduction binding and projection",
+        ),
+        "review_language_and_cover_evidence": (
+            "核对语种及封面证据",
+            "Check language and cover evidence",
+        ),
+        "compare_target_binding_and_retry_projection": (
+            "对照两站绑定并重试同步",
+            "Compare site bindings and retry projection",
+        ),
+        "retry_target_readback": ("重试目标回读", "Retry target readback"),
+    }
+    for row in quality.get("cases", [])[:8]:
+        reason = _text(language, *reasons.get(row["reason"], (row["reason"],) * 2))
+        action = _text(language, *actions.get(row["action"], (row["action"],) * 2))
+        if row["status"] == "recovered":
+            action = _text(language, "已确认恢复", "Recovery confirmed")
+        elif row["status"] == "superseded":
+            action = _text(language, "源页已有新版本", "The source has a newer version")
+        identifier = f"Hub {row['page_version_id']} → {row['target_version_id']}"
+        lines.append(f"- {identifier} · {reason} · {action}")
+    return lines
+
+
 def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
     """Render a localized summary and per-site progress table."""
     if language not in {"zh", "en"}:
@@ -5040,6 +5182,11 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
             ]
         )
     lines.extend(_render_collection_quality(report.get("collection_quality", {}), language))
+    lines.extend(
+        _render_relationship_quality(
+            report.get("collection_quality", {}).get("relationships", {}), language
+        )
+    )
     lines.extend(
         [
             "",

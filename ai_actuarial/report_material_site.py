@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .content_hub import _sha256_file
-from .report_materials import _url
+from .report_materials import _report_attachment_url, _url
 
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 MEMBER_BINDINGS = """
@@ -541,6 +541,10 @@ def apply_material_projection(payload, *, storage_factory=None):
                 )
                 cursor = revision
             diagnostics = _reconcile_site_versions(storage)
+            if "quality_pairs" in payload:
+                diagnostics["quality_readback"] = _relationship_readback(
+                    storage, payload["quality_pairs"]
+                )
         return {
             "schema_version": 1,
             "target": payload["target"],
@@ -551,80 +555,232 @@ def apply_material_projection(payload, *, storage_factory=None):
         storage.close()
 
 
+def _site_link_versions(storage, identities, allow_material_markdown):
+    if not identities:
+        return {}
+    versions, urls, hashes = zip(*identities, strict=True)
+    rows = storage._conn.execute(
+        f"""
+        WITH peer AS (
+            SELECT * FROM unnest(?::bigint[], ?::text[], ?::text[]) AS p(version, url, sha)
+        )
+        SELECT peer.version, peer.url, peer.sha, f.sha256, f.local_path,
+               {CURRENT_VERSION}, {INTRODUCTION_MARKDOWN}, proof.status
+        FROM peer
+        LEFT JOIN files f ON f.url = peer.url AND f.deleted_at IS NULL
+        LEFT JOIN catalog_items c ON c.file_url = f.url
+        {MEMBER_BINDINGS}
+        LEFT JOIN report_material_binding_evidence proof ON proof.version_id = peer.version
+        """,
+        (list(versions), list(urls), list(hashes), allow_material_markdown),
+    ).fetchall()
+    return {
+        (expected, url, sha): {
+            "status": (
+                "confirmed"
+                if (
+                    expected == version
+                    and actual == sha
+                    and path
+                    and site_report_member_readable(
+                        storage, path, actual, markdown, reuse_raw_checksum=True
+                    )
+                )
+                else "pending" if binding == "conflict" else "unavailable"
+            ),
+            "replaced": bool(actual and actual != sha),
+        }
+        for expected, url, sha, actual, path, version, markdown, binding in rows
+    }
+
+
+def _reader_role_sql(alias):
+    return f"""
+        ({alias}.payload->>'role' <> 'translation'
+         OR (NULLIF({alias}.payload->>'language', '') <> NULLIF({alias}.payload->>'page_language', '')
+             AND NOT EXISTS (
+                 SELECT 1 FROM report_attachment_evidence body
+                 WHERE body.page_version_id = {alias}.page_version_id
+                   AND body.target_version_id = {alias}.target_version_id
+                   AND body.payload->>'status' = 'confirmed' AND body.payload->>'role' = 'primary'
+             )))
+    """
+
+
+def _relationship_readback(storage, pairs):
+    if (
+        not isinstance(pairs, list)
+        or len(pairs) > 100
+        or any(
+            not (
+                isinstance(row, dict)
+                and _positive(row.get("page_version_id"))
+                and _positive(row.get("target_version_id"))
+                and _url(row.get("page_url"))
+                and _url(row.get("target_url"))
+                and _digest(row.get("page_sha256"))
+                and _digest(row.get("target_sha256"))
+                and row.get("role") in {"primary", "translation"}
+            )
+            for row in pairs
+        )
+    ):
+        raise ValueError("quality readback requires up to 100 exact report relationships")
+    if not pairs:
+        return []
+    roles = storage._conn.execute(
+        f"""
+        SELECT wanted.page_version_id, wanted.target_version_id,
+               array_agg(DISTINCT e.payload->>'role' ORDER BY e.payload->>'role'),
+               array_agg(DISTINCT e.payload->>'role') FILTER (WHERE {_reader_role_sql("e")})
+        FROM jsonb_to_recordset(CAST(? AS jsonb)) AS wanted(
+            page_version_id bigint, page_url text, page_sha256 text,
+            target_version_id bigint, target_url text, target_sha256 text
+        )
+        JOIN report_attachment_evidence e USING (page_version_id, target_version_id)
+        WHERE e.payload->>'status' = 'confirmed'
+          AND e.payload->>'page_url' = wanted.page_url AND e.payload->>'page_sha256' = wanted.page_sha256
+          AND e.payload->>'resolved_url' = wanted.target_url
+          AND e.payload->>'target_sha256' = wanted.target_sha256
+        GROUP BY wanted.page_version_id, wanted.target_version_id
+        """,
+        (_json(pairs),),
+    ).fetchall()
+    roles_by_pair = {
+        (page, target): (observed, available or []) for page, target, observed, available in roles
+    }
+    identities = {
+        (row[f"{side}_version_id"], row[f"{side}_url"], row[f"{side}_sha256"])
+        for row in pairs
+        for side in ("page", "target")
+    }
+    checks = _site_link_versions(storage, identities, True)
+    readback = []
+    for row in pairs:
+        page, target = (
+            checks[(row[f"{side}_version_id"], row[f"{side}_url"], row[f"{side}_sha256"])]["status"]
+            for side in ("page", "target")
+        )
+        observed, available = roles_by_pair.get(
+            (row["page_version_id"], row["target_version_id"]), ([], [])
+        )
+        wrong_translation = row["role"] == "translation" and (
+            "primary" in observed or ("translation" in observed and "translation" not in available)
+        )
+        directions = (
+            ("confirmed" if row["role"] in available else "missing")
+            if page == target == "confirmed"
+            else "unavailable"
+        )
+        readback.append(
+            {
+                "page_version_id": row["page_version_id"],
+                "target_version_id": row["target_version_id"],
+                "role": row["role"],
+                "roles": observed,
+                "source": page,
+                "target": target,
+                "forward": directions,
+                "reverse": directions,
+                **({"role_issue": "wrong_translation_role"} if wrong_translation else {}),
+            }
+        )
+    return readback
+
+
 def site_material_links(storage, local, *, allow_material_markdown=True):
     # Apply the same visibility and exact identity checks used by material lists.
     if not local.get("local_path") or local.get("deleted_at"):
         return []
-    row = storage._conn.execute(
-        f"SELECT {CURRENT_VERSION} FROM files f LEFT JOIN catalog_items c ON c.file_url = f.url "
-        f"{MEMBER_BINDINGS} WHERE f.url = ? AND f.sha256 = ?",
-        (local["url"], local["sha256"]),
-    ).fetchone()
-    version = row[0] if row else None
-    if version is None:
-        return []
     rows = storage._conn.execute(
-        """
-        SELECT page_version_id, target_version_id, payload FROM report_attachment_evidence
-        WHERE page_version_id = ? OR target_version_id = ?
-            OR (payload->>'role' = 'supplement' AND page_version_id IN (
-                SELECT page.version_id
-                FROM report_material_members body
-                JOIN report_material_members page
-                    ON page.material_id = body.material_id AND page.role = 'introduction'
-                JOIN files source ON source.url = page.url AND source.sha256 = page.sha256
-                    AND source.deleted_at IS NULL AND NULLIF(source.local_path, '') IS NOT NULL
-                JOIN report_material_binding_evidence proof ON proof.version_id = page.version_id
-                    AND proof.url = page.url AND proof.sha256 = page.sha256 AND proof.status = 'bound'
-                WHERE body.version_id = ? AND body.role = 'body'
-            ))
-        ORDER BY evidence_key
+        f"""
+        WITH owner_version AS (
+            SELECT {CURRENT_VERSION} AS version_id
+            FROM files f {MEMBER_BINDINGS}
+            WHERE f.url = ? AND f.sha256 = ?
+        ), direct AS (
+            SELECT evidence_key, page_version_id, target_version_id, payload, FALSE AS sibling
+            FROM report_attachment_evidence
+            WHERE page_version_id = (SELECT version_id FROM owner_version)
+                OR target_version_id = (SELECT version_id FROM owner_version)
+                OR (payload->>'role' = 'supplement' AND page_version_id IN (
+                    SELECT page.version_id
+                    FROM report_material_members body
+                    JOIN report_material_members page
+                        ON page.material_id = body.material_id AND page.role = 'introduction'
+                    JOIN files source ON source.url = page.url AND source.sha256 = page.sha256
+                        AND source.deleted_at IS NULL AND NULLIF(source.local_path, '') IS NOT NULL
+                    JOIN report_material_binding_evidence proof ON proof.version_id = page.version_id
+                        AND proof.url = page.url AND proof.sha256 = page.sha256 AND proof.status = 'bound'
+                    WHERE body.version_id = (SELECT version_id FROM owner_version) AND body.role = 'body'
+                ))
+        ), siblings AS (
+            SELECT DISTINCT peer.evidence_key, peer.page_version_id, peer.target_version_id,
+                            peer.payload, TRUE AS sibling
+            FROM report_attachment_evidence incoming
+            JOIN report_attachment_evidence peer ON peer.page_version_id = incoming.page_version_id
+                AND peer.target_version_id <> incoming.target_version_id
+                AND peer.payload->>'page_sha256' = incoming.payload->>'page_sha256'
+                AND peer.payload->>'page_url' = incoming.payload->>'page_url'
+                AND peer.payload->>'status' = 'confirmed'
+                AND peer.payload->>'role' IN ('primary', 'translation')
+            JOIN files source ON source.url = incoming.payload->>'page_url'
+                AND source.sha256 = incoming.payload->>'page_sha256' AND source.deleted_at IS NULL
+            WHERE incoming.target_version_id = (SELECT version_id FROM owner_version)
+                AND incoming.payload->>'status' = 'confirmed'
+                AND incoming.payload->>'role' IN ('primary', 'translation')
+                AND {_reader_role_sql("incoming")}
+                AND incoming.payload->>'resolved_url' = ? AND incoming.payload->>'target_sha256' = ?
+                AND (incoming.payload->>'role' = 'translation' OR peer.payload->>'role' = 'translation')
+        )
+        SELECT association.*, owner_version.version_id
+        FROM (SELECT * FROM direct UNION ALL SELECT * FROM siblings) association
+        CROSS JOIN owner_version
+        WHERE association.payload->>'status' <> 'confirmed' OR {_reader_role_sql("association")}
+        ORDER BY sibling, evidence_key
         """,
-        (version, version, version),
+        (local["url"], local["sha256"], local["url"], local["sha256"]),
     ).fetchall()
+    identities = set()
+    relations = []
+    for _, page_id, target_id, evidence, sibling, version in rows:
+        to_intro = version == target_id and not sibling
+        source = (page_id, evidence["page_url"], evidence["page_sha256"])
+        target = (target_id, evidence.get("resolved_url"), evidence.get("target_sha256"))
+        peer = source if to_intro else target
+        if peer[0] is not None and evidence["status"] == "confirmed":
+            identities.add(peer)
+            if sibling:
+                identities.add(source)
+        relations.append((evidence, peer, to_intro, source if sibling else None))
+    checks = _site_link_versions(storage, identities, allow_material_markdown)
     links = {}
-    for page_id, target_id, evidence in rows:
-        to_intro = version == target_id
+    for evidence, peer, to_intro, sibling_source in relations:
+        if sibling_source and checks[sibling_source]["status"] != "confirmed":
+            continue
         role = evidence["role"]
-        if to_intro and role in {"primary", "supplement"}:
+        if to_intro and role in {"primary", "translation", "supplement"}:
             role = "introduction"
         elif role == "supplement":
             role = "attachment"
-        peer = page_id if to_intro else target_id
         status = evidence["status"]
         url = None
         external = False
-        if peer is not None and status == "confirmed":
-            expected_url = evidence["page_url"] if to_intro else evidence["resolved_url"]
-            expected_hash = evidence["page_sha256"] if to_intro else evidence["target_sha256"]
-            match = storage._conn.execute(
-                f"SELECT f.url, f.local_path, f.sha256, {INTRODUCTION_MARKDOWN} FROM files f "
-                f"LEFT JOIN catalog_items c ON c.file_url = f.url {MEMBER_BINDINGS} "
-                f"WHERE {VISIBLE} AND {CURRENT_VERSION} = ? AND f.url = ? AND f.sha256 = ?",
-                (allow_material_markdown and to_intro, peer, expected_url, expected_hash),
-            ).fetchone()
-            if match and site_report_member_readable(storage, *match[1:]):
-                url = match[0]
+        if peer[0] is not None and status == "confirmed":
+            check = checks[peer]
+            if check["status"] == "confirmed":
+                url = peer[1]
+            elif (
+                check["status"] == "unavailable"
+                and not check["replaced"]
+                and not to_intro
+                and not sibling_source
+                and evidence.get("reason") == "operator_verified_source_and_pdf_cover"
+            ):
+                url = peer[1]
+                external = True
             else:
-                conflict = storage._conn.execute(
-                    "SELECT 1 FROM report_material_binding_evidence "
-                    "WHERE version_id = ? AND status = 'conflict'",
-                    (peer,),
-                ).fetchone()
-                changed_url = storage._conn.execute(
-                    "SELECT 1 FROM files WHERE url = ? AND sha256 <> ? AND deleted_at IS NULL",
-                    (expected_url, expected_hash),
-                ).fetchone()
-                if (
-                    not conflict
-                    and not changed_url
-                    and not to_intro
-                    and evidence.get("reason") == "operator_verified_source_and_pdf_cover"
-                ):
-                    url = expected_url
-                    external = True
-                else:
-                    status = "pending" if conflict else "unavailable"
+                status = check["status"]
         relation = {
             "role": role,
             "status": status,
@@ -636,8 +792,8 @@ def site_material_links(storage, local, *, allow_material_markdown=True):
         # Keep distinct reader actions while collapsing older observations of the same action.
         key = (
             to_intro,
-            evidence["page_url"] if to_intro else evidence["target_url"],
-            evidence["anchor"],
+            evidence["page_url"] if to_intro else _report_attachment_url(evidence["target_url"]),
+            None if to_intro else evidence["anchor"],
             relation["language"],
         )
         roles = links.setdefault(key, {})

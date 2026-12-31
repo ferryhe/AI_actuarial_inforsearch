@@ -84,12 +84,14 @@ it.each([
     { role: "primary", status: "confirmed", url: "https://example.test/report.pdf", label: "Report PDF" },
     { role: "introduction", status: "confirmed", url: "https://example.test/report", label: "Report page" },
     { role: "attachment", status: "confirmed", url: "https://example.test/appendix.pdf", label: "Appendix" },
+    { role: "translation", status: "confirmed", url: "https://example.test/report-zh.pdf", label: "Translation", language: "zh" },
   ];
   const otherLinks = [
     { role: "related", status: "missing", url: null, label: "External citation" },
     { role: "related", status: "confirmed", url: "https://example.test/citation.pdf", label: "Catalogued citation" },
     { role: "attachment", status: "pending", url: null, label: "Unverified appendix" },
     { role: "primary", status: "unavailable", url: null, label: "Unavailable report PDF" },
+    { role: "translation", status: "pending", url: null, label: "Unverified translation", language: "fr" },
   ];
   const getFixture = apiGet.getMockImplementation()!;
   apiGet.mockImplementation(async (url) => {
@@ -110,13 +112,13 @@ it.each([
   }
   const links = within(screen.getByTestId("report-material-links")).getAllByRole("link");
   expect(links.map((link) => link.textContent)).toEqual([
-    "Read the report", "View official introduction", "Appendix",
+    "Read the report", "View official introduction", "Appendix", "Read the translation (Chinese)",
   ]);
   expect(links.map((link) => link.getAttribute("href"))).toEqual(
     reportFiles.map(({ url }) => `/file-detail?url=${encodeURIComponent(url)}&from=${encodeURIComponent(from)}`),
   );
   expect(screen.getByTestId("report-material-links")).not.toHaveTextContent(
-    /External citation|Catalogued citation|Unverified appendix|unavailable on this site/,
+    /External citation|Catalogued citation|Unverified appendix|Unverified translation|unavailable on this site/,
   );
 });
 

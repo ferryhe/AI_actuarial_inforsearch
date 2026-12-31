@@ -55,7 +55,12 @@ from ai_actuarial.collection_catalog import (
     scope_key,
     stage_catalog_candidates,
 )
-from ai_actuarial.collection_quality import collection_quality_candidates, finish_collection_quality
+from ai_actuarial.collection_quality import (
+    collection_quality_candidates,
+    finish_collection_quality,
+    finish_relationship_quality,
+    relationship_quality_candidates,
+)
 from ai_actuarial.collection_site_skills import (
     CAS_GRANTS,
     IABA_FILES,
@@ -91,8 +96,10 @@ from ai_actuarial.report_materials import (
     backfill_materials,
     catalog_material_members,
     catalog_standalone_html_body,
+    cia_report_request_url,
     is_full_report_download,
     material_projection_page,
+    material_relationship_inventory,
     observe_report_page,
     parse_report_links,
     read_report_artifact,
@@ -3359,6 +3366,9 @@ def _capture(
             cursor += 1
             continue
         request_url = url
+        exact_report_request = cia_report_request_url(item.get("report_request_url"))
+        if exact_report_request and _canonical_url(exact_report_request) == url:
+            request_url = exact_report_request
         if site.site_id == "iai" and url.startswith("https://www.actuariesindia.org/"):
             # The apex serves HTTPS while the published URL remains the queue identity.
             request_url = url.replace("https://www.", "https://", 1)
@@ -3467,6 +3477,11 @@ def _capture(
                         "url": _canonical_url(final_url),
                         "response_url": final_url,
                         "observed_sha256": digest,
+                        **(
+                            {"request_url": request_url}
+                            if not cached and cia_report_request_url(request_url)
+                            else {}
+                        ),
                     }
                 conac_mirror = _is_conac_pdf_redirect(site.site_id, url, final_url, kind)
                 article_url = url if conac_mirror else final_url
@@ -3833,6 +3848,7 @@ def _capture(
                 pdf_titles = {}
                 file_titles = {}
                 primary_titles = {}
+                report_request_urls = {}
                 page_downloads = set()
                 preferred_downloads = set()
                 hints = item.get("report_pdf_hints") or {}
@@ -3852,6 +3868,10 @@ def _capture(
                     or (
                         site.site_id == "australia"
                         and b"content.actuaries.asn.au/resources/resource-" in body
+                    )
+                    or (
+                        site.site_id in {"cia-ica", "cia-research-publications"}
+                        and b"/app/themes/wicket/custom/dl_file.php" in body
                     )
                     or re.search(
                         rb"\bpdf\b|\bdownload\s*=|data-download-url|<(?:object|iframe|embed)\b",
@@ -3879,6 +3899,9 @@ def _capture(
                             target = _canonical_http_link(link_base, link["target_url"])
                             if target is None:
                                 continue
+                            exact_report_request = cia_report_request_url(link["target_url"])
+                            if link.get("publisher_primary") and exact_report_request:
+                                report_request_urls.setdefault(target, exact_report_request)
                             if target in hinted:
                                 pdf_titles.setdefault(target, link["anchor"])
                                 page_downloads.add(target)
@@ -4019,6 +4042,13 @@ def _capture(
                                         )
                                     if expected_pdf:
                                         pending["expected_pdf"] = True
+                                if (
+                                    candidate in report_request_urls
+                                    and pending["kind"] == "document"
+                                ):
+                                    pending.setdefault(
+                                        "report_request_url", report_request_urls[candidate]
+                                    )
                                 if intake_day and pending.get("kind") == "document":
                                     queued_attachments.add(candidate)
                                     attach_source(
@@ -4047,6 +4077,11 @@ def _capture(
                                 "referrer": final_url,
                                 "title": label,
                                 **({"expected_pdf": True} if expected_pdf else {}),
+                                **(
+                                    {"report_request_url": report_request_urls[candidate]}
+                                    if candidate in report_request_urls
+                                    else {}
+                                ),
                                 **(
                                     {"discovery_metadata": dict(period_metadata)}
                                     if period_hint
@@ -6037,6 +6072,16 @@ def _persist_report_observations(state, config, hub, site_id):
                         in {"source_recheck_required", "retrieval_failed"}
                     }
                 )
+                for link in links:
+                    url = _canonical_url(link["target_url"])
+                    if (
+                        url in waiting
+                        and link["reason"] == "source_recheck_required"
+                        and fetches.get(url, {}).get("status") == "fetched"
+                    ):
+                        pending["candidates"][url] = _unpaired_report_fetch(
+                            fetches[url], "changed_report_attachment"
+                        )
             observation["pages"].pop(page_key)
         if (observation["finished"] or frontier) and not observation["pages"]:
             observation["fetches"].clear()
@@ -6109,6 +6154,14 @@ def _sync_versioned_evidence(
         quality_versions = payload.pop("quality_versions", None)
         quality_params = {"quality_versions": quality_versions} if quality_versions else {}
         quality_ids = {item["version_id"] for item in quality_versions or ()}
+        quality_pairs = payload.pop("quality_pairs", None)
+        if quality_pairs:
+            quality_params["quality_pairs"] = quality_pairs
+        quality_materials = {
+            pair[field]
+            for pair in quality_pairs or ()
+            for field in ("page_version_id", "target_version_id")
+        }
         revision = None
         try:
             reply = _invoke_target_worker(
@@ -6126,6 +6179,17 @@ def _sync_versioned_evidence(
                 changed_quality = quality_ids and any(
                     event["source_version"]["version_id"] in quality_ids for event in events
                 )
+                if quality_materials and not changed_quality:
+                    changed_quality = any(
+                        edge["page_version_id"] in quality_materials
+                        or edge["target_version_id"] in quality_materials
+                        for event in events
+                        for edge in event["links"]
+                    ) or any(
+                        member["version_id"] in quality_materials
+                        for event in events
+                        for member in event["members"]
+                    )
                 reply = _invoke_target_worker(
                     config,
                     target,
@@ -6156,7 +6220,7 @@ def _sync_versioned_evidence(
     return results
 
 
-def _sync_report_materials(config, hub):
+def _sync_report_materials(config, hub, *, quality_pairs=None):
     return _sync_versioned_evidence(
         config,
         hub,
@@ -6164,6 +6228,7 @@ def _sync_report_materials(config, hub):
         "sync_report_materials",
         "material_revision",
         ("conflicts", "pending_bindings"),
+        worker_options={"quality_pairs": quality_pairs} if quality_pairs else None,
     )
 
 
@@ -7635,6 +7700,7 @@ def _write_receipt(
     catalog_run: dict[str, Any] | None = None,
     *,
     recovered_catalog: bool = False,
+    quality: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     flow = _load_flow_module()
     destination = receipts_dir / date_text / f"{site_id}.json"
@@ -7746,6 +7812,8 @@ def _write_receipt(
     }
     if merged_telemetry:
         record["telemetry"] = merged_telemetry
+    if quality is not None:
+        record["collection_quality"] = quality
     if legacy_monitor:
         record["legacy_monitor"] = legacy_monitor
     if catalog_run is not None:
@@ -9011,7 +9079,7 @@ def _queue_source_catalog_runs(state, directory, runs):
 
 
 def _publish_catalog_receipt(
-    receipts_dir, state, inventory, run, stages, evidence, reason, telemetry
+    receipts_dir, state, inventory, run, stages, evidence, reason, telemetry, *, quality=None
 ):
     outbox = inventory.setdefault("receipt_outbox", {})
     delivery = {
@@ -9020,6 +9088,7 @@ def _publish_catalog_receipt(
         "evidence": evidence,
         "reason": reason,
         "telemetry": telemetry,
+        **({"quality": quality} if quality is not None else {}),
     }
     outbox[run["run_id"]] = delivery
     if _ACTIVE_STATE_PATH is not None:
@@ -9051,6 +9120,7 @@ def _flush_catalog_receipts(receipts_dir, state, inventory):
                 delivery.get("telemetry"),
                 catalog_run=run,
                 recovered_catalog=True,
+                **({"quality": delivery["quality"]} if "quality" in delivery else {}),
             )
         )
         outbox.pop(run_id)
@@ -10383,6 +10453,10 @@ def _run_site(
     quality = None
     quality_candidates = []
     quality_truncated = False
+    relationship_candidates = []
+    relationship_quality = None
+    relationship_truncated = False
+    material_sync = {}
     if not preview and config.get("_daily_quality"):
         try:
             quality_candidates, quality_truncated = collection_quality_candidates(
@@ -10405,7 +10479,32 @@ def _run_site(
                 evidence.append(
                     f"Report attachments queued for source re-verification: {rechecks}."
                 )
-            material_sync = _sync_report_materials(config, hub)
+            if config.get("_daily_quality"):
+                original_versions = {
+                    int(version)
+                    for values in (processed.get("database") or {}).values()
+                    for version in values
+                }
+                original_versions.update(
+                    candidate["identity"]["version_id"]
+                    for candidate in quality_candidates
+                    if candidate["identity"]["version_id"]
+                )
+                try:
+                    relationship_candidates, relationship_truncated = (
+                        relationship_quality_candidates(state, site_id, original_versions, hub)
+                    )
+                except Exception as exc:
+                    relationship_quality = {"status": "unavailable", "error": type(exc).__name__}
+            material_sync = _sync_report_materials(
+                config,
+                hub,
+                **(
+                    {"quality_pairs": [row["pair"] for row in relationship_candidates]}
+                    if relationship_candidates
+                    else {}
+                ),
+            )
             for target, result in material_sync.items():
                 if result.get("error"):
                     evidence.append(f"Report relationships pending in {target}: {result['error']}")
@@ -10418,6 +10517,8 @@ def _run_site(
                     )
         except Exception as exc:
             evidence.append(f"Report relationships queued for retry: {type(exc).__name__}: {exc}")
+            if not relationship_candidates:
+                relationship_quality = {"status": "unavailable", "error": type(exc).__name__}
         date_targets = {}
         try:
             quality_versions = [
@@ -10439,14 +10540,23 @@ def _run_site(
                     )
         except Exception as exc:
             evidence.append(f"Original dates queued for retry: {type(exc).__name__}: {exc}")
-        if config.get("_daily_quality") and quality is None:
-            quality = finish_collection_quality(
+        if config.get("_daily_quality"):
+            if quality is None:
+                quality = finish_collection_quality(
+                    state,
+                    site_id,
+                    date_text,
+                    quality_candidates,
+                    date_targets,
+                    truncated=quality_truncated,
+                )
+            quality["relationships"] = relationship_quality or finish_relationship_quality(
                 state,
                 site_id,
                 date_text,
-                quality_candidates,
-                date_targets,
-                truncated=quality_truncated,
+                relationship_candidates,
+                material_sync,
+                truncated=relationship_truncated,
             )
     scan_error = None
     if not preview:
@@ -10697,6 +10807,7 @@ def _run_site(
             evidence,
             source_error or catalog_error,
             telemetry,
+            **({"quality": quality} if quality is not None else {}),
         )
     else:
         receipt = _write_receipt(
@@ -10707,8 +10818,9 @@ def _run_site(
             evidence,
             source_error,
             telemetry,
+            **({"quality": quality} if quality is not None else {}),
         )
-    return {**receipt, "collection_quality": quality} if quality is not None else receipt
+    return receipt
 
 
 def _restore_hub_blob(version: dict[str, Any], raw: bytes, hub: DatabaseConfig) -> None:
@@ -11466,11 +11578,21 @@ def build_parser() -> argparse.ArgumentParser:
     materials.add_argument("--config", type=Path, required=True)
     materials.add_argument("--after-version", type=int, default=0)
     materials.add_argument("--limit", type=int, default=100)
+    materials.add_argument("--version-id", action="append", type=int, default=[])
     materials.add_argument(
         "--evidence", type=Path, help="versioned JSON containing exact archived fetch evidence"
     )
     materials.add_argument("--apply", action="store_true")
+    materials.add_argument("--expect-preview", type=Path)
     materials.add_argument("--json", action="store_true")
+    inventory = sub.add_parser(
+        "inventory-materials", help="compare current Hub relationships with confirmed history"
+    )
+    inventory.add_argument("--config", type=Path, required=True)
+    inventory.add_argument("--after-version", type=int, default=0)
+    inventory.add_argument("--through-version", type=int)
+    inventory.add_argument("--limit", type=int, default=100)
+    inventory.add_argument("--json", action="store_true")
     sync = sub.add_parser(
         "sync-materials", help="resume independent report projection on both serving sites"
     )
@@ -11715,6 +11837,7 @@ def main(argv: list[str] | None = None) -> int:
             "backfill-dates",
             "sync-dates",
             "backfill-materials",
+            "inventory-materials",
             "sync-materials",
             "read-material-original",
         }:
@@ -11758,6 +11881,19 @@ def main(argv: list[str] | None = None) -> int:
                     limit=args.limit,
                     evidence=proof,
                     apply=args.apply,
+                    version_ids=args.version_id,
+                    expected_preview=(
+                        json.loads(args.expect_preview.read_text(encoding="utf-8-sig"))
+                        if args.expect_preview
+                        else None
+                    ),
+                )
+            elif args.command == "inventory-materials":
+                output = material_relationship_inventory(
+                    database_url=hub,
+                    after=args.after_version,
+                    through=args.through_version,
+                    limit=args.limit,
                 )
             elif args.command == "sync-materials":
                 output = {"schema_version": 1, "targets": _sync_report_materials(config, hub)}

@@ -7,6 +7,7 @@ A material is a reader view over original files. A confirmed report can use the 
 - Use GET /api/files?view=materials for material totals and pagination. The response adds material_key, material_first_seen and publication_date to each selected original. The material date uses verified evidence for the report and language version. A keyword that only matches the introduction returns the introduction URL with the material's date.
 - GET /api/files continues to enumerate original file URLs. Snapshot, intake-window and deleted-file queries use the original view. The database page offers a switch to original files for selection and management.
 - GET /api/files/detail continues to resolve an original URL to its current local version. Material links appear only for a matched current version. The original Markdown endpoint and all actions continue to use that URL.
+- The current introduction and its confirmed primary report and translations link to one another. Each navigation link uses the receiving site's exact visible original. Translations keep their own list entries, dates, Markdown and citations.
 - When the PDF and the introduction archive are both unavailable, the material can open the introduction if its current bound version has verified Markdown and the reader has Markdown access.
 - A readable PDF can link back to the same verified introduction when its HTML archive is unavailable and the reader can open its Markdown. Material verification uses the same configured original paths and permitted directory as preview or download, with an additional checksum check.
 
@@ -40,6 +41,8 @@ When one page has competing primary candidates, collection keeps the decision pe
 
 An updated introduction can temporarily have its own key during a failed fetch. When it verifies the same exact body as an earlier introduction at the same URL, the original material key is reused and the temporary key is recorded as an alias. When the earlier official introduction was already grouped and its body was still missing, a verified contact-only edit can continue that group if both archived pages have the same title, language, report content, and single possible body URL. The introduction versions keep their separate observations. The PDF joins only after a new paired byte check. A different PDF discovered after the group has already verified a body stays pending.
 
+On the daily collector, a new version can reuse a verified pair from the same introduction URL after its substantive main text, title, language and attachment roles and addresses agree. The collector checks the current Hub version and SHA of the archived PDF, then runs its PDF and role validation again. Translation reuse also requires a matching report title on the cover or a reviewed exact pair. The new evidence references the previous evidence key. An observed failure, another payload at the same address, or a replacement address for the same reader action requires a new review. CIA publication-download labels are matched to their English and French page scopes. The collector requests the published address and recognizes equivalent query orders only for the independently verified English and French pairs.
+
 Each target stores its own contiguous projection revision and verifies replayed revisions. Each sync also retries the target's undelivered local bindings using its current original and checksum. A conflicting local claim stays pending and appears in the target result while other revisions advance. The target's pending_bindings list identifies existing originals by URL, SHA, expected version and local first-seen date. A pending check or an original that cannot be verified is stated separately. When an existing original has a different SHA at the same URL and its version is unrecognized, the entry uses `local_version_unrecognized`. The observed_sha256 and first_seen fields describe the current site original. The sha256 and version_id fields identify the Hub version awaited by that site. Originals that have yet to arrive do not appear in that list, and successful verification clears the entry on the next sync. The material date uses known version intake evidence. An unknown date does not reuse the URL's old timestamp. On an interrupted or deferred sync, run python -m ai_actuarial.local_collection_runtime sync-materials --config PATH --json again. An absent target leaves the other target able to advance. Relationship operations update only their own tables.
 
 An original being replaced at the same URL can retain exact earlier-version evidence for an association that arrives later. A reported conflict includes the expected identity and the observed URL and SHA when another local original claimed the expected version ID.
@@ -51,6 +54,20 @@ A blob first seen after its URL does not inherit the earlier URL date. A same-UR
 ## Historical evidence
 
 Preview with python -m ai_actuarial.local_collection_runtime backfill-materials --config PATH --json. Results contain matched, missing, pending and unavailable_pages. Use --after-version with next_after_version until has_more is false. Add --apply to persist the bounded result, then run sync-materials. Re-applying the same evidence is idempotent.
+
+Run the read-only inventory and carry forward its `through_version` and `next_after_version` until `has_more` is false. The output identifies exact current and historical Hub source and target versions, missing current edges and superseded targets. Compare the reported current Hub identities against each serving site's own visible versions.
+
+~~~text
+python -m ai_actuarial.local_collection_runtime inventory-materials --config PATH --json
+python -m ai_actuarial.local_collection_runtime inventory-materials --config PATH --after-version CURSOR --through-version HIGH_WATER --json
+python -m ai_actuarial.local_collection_runtime backfill-materials --config PATH --version-id ID --evidence EVIDENCE --json
+python -m ai_actuarial.local_collection_runtime backfill-materials --config PATH --version-id ID --evidence EVIDENCE --expect-preview REVIEWED_PREVIEW --apply --json
+python -m ai_actuarial.local_collection_runtime sync-materials --config PATH --json
+~~~
+
+Repeat `--version-id` for a reviewed batch of up to 100 exact source versions. Store the preview JSON and review each proposed source, download, hash, cover and role before applying. Selected apply requires the reviewed source and target versions to remain current in the Hub through the write. Older exact originals remain available for a historical preview. A missing or unproven candidate stays pending. Each site advances its own projection cursor and can resume independently after an interruption.
+
+To roll back the code deployment, restore the prior collector and site releases through the existing release procedure. This freezes new revalidation and quality collection while preserving original files, immutable evidence and any verified projections already delivered. Keep the per-site sync cursors and receipt history. If an individual association later proves wrong, confirm the exact source and target identities on both sites before approving an evidence correction.
 
 For a known historical target, supply --evidence PATH with this shape. Use a trusted receipt or independently verified source record for provenance.
 

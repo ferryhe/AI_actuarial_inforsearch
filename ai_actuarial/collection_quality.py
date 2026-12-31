@@ -6,6 +6,7 @@ from contextlib import closing
 
 from . import content_hub
 from .publication_dates import _publisher_page_kind, date_decision
+from .report_materials import _report_attachment_url, material_relationship_inventory
 
 TARGETS = ("china", "overseas")
 RETRY_LIMIT = 8
@@ -278,4 +279,171 @@ def finish_collection_quality(state, site, day, candidates, target_results, *, t
         "unknown_count": unknown,
         "cases": checked,
         "truncated": truncated,
+    }
+
+
+def relationship_quality_candidates(state, site, versions, database):
+    pending = state.get("relationship_quality_pending", {})
+    prior = sorted(
+        (row for row in pending.values() if row["site_id"] == site),
+        key=lambda row: (row["last_checked"], row["page_version_id"]),
+    )
+    retry_versions = list(dict.fromkeys(row["page_version_id"] for row in prior))[:RETRY_LIMIT]
+    versions = sorted(set(versions) | set(retry_versions))
+    if not versions:
+        return [], False
+    inventory = material_relationship_inventory(
+        database_url=database, versions=versions, limit=CHECK_LIMIT
+    )
+    candidates = []
+    for source in inventory["sources"]:
+        current, history = source["current"], source["historical"]
+        # Inventory orders historical evidence by source version.
+        prior_edges = {
+            (edge["target_version_id"], edge["role"]): edge
+            for edge in history
+            if edge["role"] in {"primary", "translation"}
+        }
+        active_edges = {
+            (edge["target_version_id"], edge["role"]): edge
+            for edge in current
+            if edge["status"] == "confirmed" and edge["role"] in {"primary", "translation"}
+        }
+        for key, edge in {**prior_edges, **active_edges}.items():
+            if not (
+                edge.get("target_version_id")
+                and edge.get("resolved_url")
+                and edge.get("target_sha256")
+            ):
+                continue
+            reasons = []
+            if (
+                key not in active_edges
+                or edge["target_version_id"] != edge["current_target_version_id"]
+            ):
+                reasons.append("missing_current")
+            if (
+                key in prior_edges
+                and edge["role"] == "translation"
+                and any(
+                    _report_attachment_url(other["target_url"])
+                    == _report_attachment_url(edge["target_url"])
+                    and (
+                        other["status"] == "confirmed"
+                        and other["role"] == "primary"
+                        or other["reason"]
+                        in {
+                            "language_conflict",
+                            "pdf_language_mismatch",
+                            "translation_matches_primary",
+                        }
+                    )
+                    for other in current
+                )
+            ):
+                reasons.append("wrong_translation_role")
+            candidates.append(
+                {
+                    "pair": {
+                        "page_version_id": source["version_id"],
+                        "page_url": source["url"],
+                        "page_sha256": source["sha256"],
+                        "target_version_id": edge["target_version_id"],
+                        "target_url": edge["resolved_url"],
+                        "target_sha256": edge["target_sha256"],
+                        "role": edge["role"],
+                    },
+                    "reasons": reasons,
+                    "previous_page_version_id": prior_edges.get(key, {}).get("page_version_id"),
+                }
+            )
+    return candidates[:CHECK_LIMIT], inventory["has_more"] or len(candidates) > CHECK_LIMIT
+
+
+_RELATIONSHIP_ACTIONS = {
+    "missing_current": "revalidate_current_archive_and_pair",
+    "broken_reverse": "verify_current_intro_binding_and_projection",
+    "wrong_translation_role": "review_language_and_cover_evidence",
+    "two_site_drift": "compare_target_binding_and_retry_projection",
+    "readback_unknown": "retry_target_readback",
+}
+
+
+def finish_relationship_quality(state, site, day, candidates, target_results, *, truncated=False):
+    pending = state.setdefault("relationship_quality_pending", {})
+    readbacks = {
+        target: {
+            (row["page_version_id"], row["target_version_id"], row["role"]): row
+            for row in reply.get("quality_readback", ())
+        }
+        for target, reply in target_results.items()
+        if not reply.get("error")
+    }
+    seen = {}
+    unknown = 0
+    cases = {}
+    for item in candidates:
+        pair = item["pair"]
+        identity = pair["page_version_id"], pair["target_version_id"], pair["role"]
+        seen[pair["page_url"]] = pair["page_version_id"]
+        targets = {target: readbacks.get(target, {}).get(identity) for target in TARGETS}
+        observed = [row for row in targets.values() if row is not None]
+        waiting = len(observed) != len(TARGETS)
+        unknown += int(waiting)
+        reasons = set(item["reasons"])
+        prefix = f"{identity[0]}:{identity[1]}:"
+        if waiting:
+            reasons.add("readback_unknown")
+            reasons.update(
+                row["reason"]
+                for key, row in pending.items()
+                if key.startswith(prefix) and row["reason"] != "missing_current"
+            )
+        if any(
+            row["reverse"] != "confirmed"
+            and (row["target"] == "confirmed" or prefix + "broken_reverse" in pending)
+            for row in observed
+        ):
+            reasons.add("broken_reverse")
+        if pair["role"] == "translation" and (
+            any(
+                row.get("role_issue") == "wrong_translation_role" or "primary" in row["roles"]
+                for row in observed
+            )
+            or (
+                prefix + "wrong_translation_role" in pending
+                and (waiting or any(row["reverse"] != "confirmed" for row in observed))
+            )
+        ):
+            reasons.add("wrong_translation_role")
+        if len(observed) == len(TARGETS) and observed[0] != observed[1]:
+            reasons.add("two_site_drift")
+        for reason in sorted(reasons):
+            key = prefix + reason
+            row = {
+                **pair,
+                "site_id": site,
+                "reason": reason,
+                "status": "unknown" if reason == "readback_unknown" else "open",
+                "awaiting_confirmation": waiting,
+                "action": _RELATIONSHIP_ACTIONS[reason],
+                "targets": targets,
+                "last_checked": day,
+                "previous_page_version_id": item["previous_page_version_id"],
+            }
+            pending[key] = cases[key] = row
+        for key in list(pending):
+            if key.startswith(prefix) and key not in cases:
+                cases[key] = {**pending.pop(key), "status": "recovered", "targets": targets}
+    for key, row in list(pending.items()):
+        newest = seen.get(row["page_url"])
+        if newest is not None and newest != row["page_version_id"]:
+            cases[key] = {**pending.pop(key), "status": "superseded", "new_page_version_id": newest}
+    return {
+        "status": "partial" if unknown or truncated else "checked",
+        "checked_count": len(candidates) - unknown,
+        "unknown_count": unknown,
+        "pending_retries": len(pending),
+        "truncated": truncated,
+        "cases": list(cases.values()),
     }
