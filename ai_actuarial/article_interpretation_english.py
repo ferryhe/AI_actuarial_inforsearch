@@ -47,7 +47,7 @@ MAX_CORRECTION_FEEDBACK_CHARS = len(CORRECTION_FEEDBACK_PREFIX) + MAX_CORRECTION
 MAX_CORRECTION_FEEDBACK_BYTES = (
     len(CORRECTION_FEEDBACK_PREFIX.encode("utf-8")) + MAX_CORRECTION_DIAGNOSTIC_CHARS * 4 + 16
 )
-PROMPT_VERSION = "article-interpretation-english-v1"
+PROMPT_VERSION = "article-interpretation-english-v2"
 ROLES = articles.SECTION_ROLES
 
 PROMPT = """Translate this saved, evidence-validated Chinese article interpretation into clear English.
@@ -55,6 +55,9 @@ Use only the supplied saved Chinese title, ordered section headings and ordered 
 same cited source evidence. Preserve every claim, its order, facts, figures, units, precision,
 dates, model names, formulas, quoted source wording, caveats and uncertainty. Translate the text;
 do not add explanations or remove claims. Do not make new claims from background knowledge.
+Translate distributives such as 每一项 as "each", and pronouns such as 彼此 and 二者 as
+"each other" and "they". Preserve measured counts and quantities, including "only one".
+Introduce source material with "the material" or "the document" unless the claim counts parts.
 Return only compact JSON with exactly this shape:
 {"title_en":"...","sections":[{"role":"intro","heading_en":"...","paragraphs":["..."]}]}
 Include each supplied section exactly once in order, with the same role and paragraph count.
@@ -238,17 +241,46 @@ def _date_events(text: str):
 # shortcut: cover recognizable indefinite phrases; other ambiguous counts require a faithful rewrite.
 _INDEFINITE_STUDY = r"(?:^|(?<=[。；]))一项(?=[\u4e00-\u9fff]{0,12}研究(?:使用|采用|分析))"
 _INDEFINITE_THRESHOLD = r"(?<=的)一项(?=门槛)"
+_ILLUSTRATIVE_PERSON = r"(?<=例子：对)一名(?=[\u4e00-\u9fff]{1,24}时)"
+_ZH_INTEGER_START = r"(?<![\d.零一二两三四五六七八九十百千万])"
+_PAIRED_OPTION = rf"{_ZH_INTEGER_START}一[条种](?=(?:路径|方法|方案)[^。！？]{{0,96}}另一[条种](?:路径|方法|方案))"
+_REFERENCED_PASSAGE = r"(?<=其)一处(?=说明[^。！？]{0,96}另(?:一处|有))"
+_TOPIC_INTRODUCTION = (
+    rf"{_ZH_INTEGER_START}一[条种项](?=(?:关键|重要|主要|核心)?(?:机制|做法|方法|工作|任务|例子)是)"
+)
+_ONE_TIME = rf"{_ZH_INTEGER_START}一次性(?=[\u4e00-\u9fff])"
 _CHINESE_NON_COUNTS = re.compile(
     r"进一步|的一部分|另一层(?=难题|问题|困难)|(?<=而不是)一项"
-    rf"|{_INDEFINITE_THRESHOLD}|{_INDEFINITE_STUDY}"
+    rf"|(?<=每)一(?=[个名件笔项条张份位只次种])|{_ONE_TIME}"
+    rf"|{_INDEFINITE_THRESHOLD}|{_INDEFINITE_STUDY}|{_ILLUSTRATIVE_PERSON}"
+    rf"|{_PAIRED_OPTION}|{_REFERENCED_PASSAGE}|{_TOPIC_INTRODUCTION}"
 )
-_EXACT_CHINESE_COUNT = re.compile(
-    r"(?:[只仅](?:须|需|要|能|可)?(?:有|为|剩|限|用|采用|满足|达到|选择)?"
-    r"|唯一|恰好|正好|总共|一共|共(?:有)?)\s*的?\s*$"
+_ZH_EXACT_COUNT_PREFIX = (
+    r"(?:[只仅](?:须|需|要|能|可)?(?:有|为|剩|限|用|使用|采用|满足|达到|选择)?"
+    r"|唯一|恰好|正好|总共|一共|共(?:有)?|至少|至多)"
+    r"(?:保留|使用|包含|涵盖|选择|需要|持有)?\s*的?\s*"
+)
+_EXACT_CHINESE_COUNT = re.compile(_ZH_EXACT_COUNT_PREFIX + "$")
+_ZH_CLASSIFIER_COUNT = re.compile(
+    rf"{_ZH_EXACT_COUNT_PREFIX}(?P<count>(?P<number>[\d零一二两三四五六七八九十百千万亿]+)[份张条])"
 )
 _SENTENCE_END = re.compile(r"[。！？!?\n]|(?<!\d)\.|\.(?!\d)")
 _COUNT_CLAUSE_BREAK = re.compile(
     r"[,，;；、]|(?:而|但(?:是)?|另(?:有)?|或|与|和|及)\s*(?=[\d零一二两三四五六七八九十])"
+)
+_ENGLISH_LEXICAL_NON_COUNTS = re.compile(
+    r"\bone(?=\s+another\b)"
+    r"|\b(?:each|every)\s+(?:single\s+)?one(?=\s+of\b)"
+    r"|\bone(?=[-‐‑‒–—]hot\s+(?:encodings?|encoded|vectors?)\b)",
+    re.I,
+)
+_GENERIC_ONE = (
+    r"(?:^|(?<=[.!?])\s+|\b(?:whether|if)\s+"
+    r"|(?:^|(?<=[.!?])\s+)(?:from\s+(?:this|that|here)|"
+    r"(?:in|under|by|for)\s+(?!(?:these|those|[0-9]+|two|three)\b)[^,.!?]{1,65}),\s*)"
+    r"(?P<token>one)(?=\s+(?:can|could|may|might|should|must|would)\s+(?:not\s+)?"
+    r"(?!(?:a|an|and|for|from|in|is|may|of|on|or|per|should|the|to|was|will|would)\b)"
+    r"(?:[a-z]+(?<!s)|address|assess|class|pass|process)\b)"
 )
 _ENGLISH_NON_COUNTS = (
     (r"一一对应", r"\bone[-‐‑‒–—]to[-‐‑‒–—]one\b"),
@@ -283,10 +315,50 @@ _ENGLISH_NON_COUNTS = (
         r"另一层(?:难题|问题|困难)",
         r"\bone(?=\s+(?:further|additional)\s+(?:challenge|difficulty|problem)\b)",
     ),
-    (r"两者|二者", r"\b(?:between|conflat(?:e|ing))\s+the\s+two\b(?!\s+\w)"),
+    (
+        r"两者|二者",
+        r"\b(?:(?:between|conflat(?:e|ing))\s+the\s+two\b(?!\s+\w)"
+        r"|the\s+two(?=\s+(?:match|agree|differ|align|interact|coincide)\b))",
+    ),
+    (r"能否|能不能|(?:可|能够)(?=[\u4e00-\u9fff])", _GENERIC_ONE),
+    (
+        _PAIRED_OPTION,
+        r"\bone(?=\s+(?:path|route|approach|option|method)\b[^.!?]{0,180}"
+        r"\b(?:another|the\s+other)\b)",
+    ),
+    (
+        _REFERENCED_PASSAGE,
+        r"\b(?:one(?=\s+(?:part|passage|paragraph|section)\s+(?:says|explains|notes|states)\b)"
+        r"|in\s+one(?=\s+place,?\s+(?:it|the\s+(?:document|report|material))"
+        r"\s+(?:says|explains|notes|states)\b))",
+    ),
+    (
+        rf"{_TOPIC_INTRODUCTION}|(?:关键|重要|主要|核心)(?:工作|任务|机制|方法)之一",
+        r"\bone(?=\s+(?:(?:key|important|main|central)\s+)?"
+        r"(?:mechanism|approach|method|task|example)(?:\s+in\s+[^.,;!?]{1,40})?\s+is\b)",
+    ),
+    (
+        r"(?:展示|说明|呈现)[^。；，]{0,32}的(?:路径|途径)",
+        r"\b(?:show(?:s|ed)?|illustrat(?:es|ed)|present(?:s|ed))\s+one"
+        r"(?=\s+(?:path|route|approach)\s+(?:from|to)\b)",
+    ),
+    (r"其中一[个项种]", r"\bone(?=\s+(?:product|example|method)\s+that\b)"),
+    (r"之一", r"\bone(?=\s+of\s+(?:its|their|the)\s+)"),
+    (r"某一(?:环节|步骤|阶段)", r"\bone(?=\s+(?:stage|step|phase)\b)"),
+    (
+        r"(?:采用|选择|使用)哪种",
+        r"\b(?:choosing|selecting|using)\s+one(?=\s+(?:(?:often|usually|typically)\s+)?"
+        r"(?:involves|requires|depends)\b)",
+    ),
+    (
+        _ILLUSTRATIVE_PERSON,
+        r"\bone(?=\s+(?:[a-z]+\s+){0,2}(?:driver|applicant|policyholder|insured|person|customer)\b)",
+    ),
+    (_ONE_TIME, r"\bone(?=[-‐‑‒–—](?:time|off)\b)"),
 )
-_BALANCED_HANDS = re.compile(
-    r"\bon the one hand\b(?=(?:[^.!?]|(?<=\d)\.(?=\d))*\bon the other\b)", re.I
+_BALANCED_CONTRAST = re.compile(
+    r"\bon (?:the one hand|one side)\b" r"(?=(?:[^.!?]|(?<=\d)\.(?=\d))*\bon the other\b)",
+    re.I,
 )
 _EXACT_ENGLISH_COUNT = re.compile(
     r"\b(?:only|just|exactly|precisely|at (?:least|most)|no (?:more|fewer) than|a total of)\s*$",
@@ -307,9 +379,216 @@ _YEAR_CUES = re.compile(
     re.I,
 )
 _YEAR_RANGES = re.compile(
-    rf"\b(?P<first>{_YEAR_NUMBER})(?:\s*(?:[-–—]|\bto\b)\s*(?:the year\s+)?)"
+    rf"\b(?P<first>{_YEAR_NUMBER})(?:\s*(?:[-–—]|\bto\b|\bthrough\b)\s*(?:the year\s+)?)"
     rf"(?P<last>{_YEAR_NUMBER}|[0-9]{{2}})\b"
 )
+_EN_YEAR_INTERVAL = (
+    rf"(?P<phrase>(?:the\s+years?\s+)?(?P<year>{_YEAR_NUMBER})"
+    rf"\s*(?:[-–—]|\bto\b|\bthrough\b)\s*(?:the\s+years?\s+)?"
+    rf"(?P<last>{_YEAR_NUMBER}))"
+)
+
+_CARDINAL_WORDS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+_FRACTION_ORDINALS = "third fourth fifth sixth seventh eighth ninth tenth".split()
+_FRACTION_DENOMINATORS = {word: i for i, word in enumerate(_FRACTION_ORDINALS, 3)}
+_FRACTION_DENOMINATORS.update(half=2, halve=2)
+_ZH_SMALL_INTEGER = r"(?:[0-9]{1,2}|[零一二两三四五六七八九十]{1,3})"
+_EN_SMALL_INTEGER = rf"(?:[0-9]{{1,2}}|{'|'.join(_CARDINAL_WORDS)})"
+_COUNTED_OBJECTS = (
+    ("business_line", r"业务线", r"(?:lines? of business|business lines?)"),
+    ("employee", r"员工", r"(?:employees?|staff(?: members?)?|workforce)"),
+    ("policy", r"保单", r"polic(?:y|ies)"),
+    ("claim", r"赔案", r"claims?"),
+    ("model", r"模型", r"models?"),
+    ("rule", r"(?:规则|检验|法则)", r"(?:rules?|tests?)"),
+    ("mile", r"英里", r"miles?"),
+    ("kilometer", r"(?:千米|公里)", r"(?:kilomet(?:er|re)s?|km)"),
+)
+_ZH_OBJECT = "|".join(f"(?P<zh_{name}>{zh})" for name, zh, _ in _COUNTED_OBJECTS)
+_ZH_PREFIX_OBJECT = "|".join(f"(?P<pre_{name}>{zh})" for name, zh, _ in _COUNTED_OBJECTS)
+_EN_OBJECT = "|".join(f"(?P<en_{name}>{en})" for name, _, en in _COUNTED_OBJECTS)
+_GROUP_NAME_WORD = r"[A-Z][\w’'-]*"
+_GROUP_NAME = rf"(?-i:{_GROUP_NAME_WORD}(?:\s+{_GROUP_NAME_WORD}){{0,3}})"
+_SCOPE_SENTENCE_BOUNDARY = re.compile(r"[:;!?]|(?<!\b[a-z])\.", re.I)
+_SCOPE_TIME = re.compile(
+    r"(?:within|after|before|during|in)\s+(?:[\w'-]+\s+){0,3}"
+    r"(?:minutes?|hours?|days?|weeks?|months?|quarters?|years?)"
+    r"(?:\s+(?:of|after|before)\s+(?:(?:the|its)\s+)?[\w'-]+)?\b",
+    re.I,
+)
+_SCOPE_APPROXIMATION = re.compile(r"(?:about|around|roughly|approximately|nearly)?", re.I)
+_SCOPE_PREPOSITION = re.compile(r"(at|for|from|in|of|within)\s+([^,]{1,64})", re.I)
+_SCOPE_FRAMING = re.compile(
+    r"(?:example|instance|comparison|clarity|reference|"
+    r"this (?:case|context|analysis|study|purpose)|"
+    r"the (?:analysis|study|data|dataset|report|company|firm|organisation|organization|insurer))",
+    re.I,
+)
+_SCOPE_NAME_TOKEN = r"(?:(?:[A-Z]\.){2,}|[A-Z][\w’'-]*)"
+_SCOPE_NAMES = re.compile(rf"\b{_SCOPE_NAME_TOKEN}(?:\s+{_SCOPE_NAME_TOKEN})*")
+_SCOPE_PREDICATE = re.compile(
+    r"\b(?:am|is|are|was|were|have|has|had|do|does|did|will|would|can|could|"
+    r"must|may|should|use[ds]?|participate[ds]?|respond[sed]*)\b",
+    re.I,
+)
+_EMPLOYEE_ATTACHMENT = re.compile(
+    r"\s+(?:(?:who|that)\s+(?:(?:are|were|have been|had been)\s+)?"
+    r"|(?:[a-z]+(?:ing|ed)\s+){1,2}(?=(?:at|by|for|from|in|of|within)\b))",
+    re.I,
+)
+_EMPLOYEE_SUBJECT = re.compile(
+    rf"\s*(?P<group>{_GROUP_NAME})\s+(?:had|saw|observed|recorded|counted)\s+"
+    r"(?:(?:about|around|roughly|approximately|nearly)\s+)?$",
+    re.I,
+)
+_GROUP_WORD = (
+    r"(?!(?:am|is|are|was|were|be|has|have|had|will|would|could|do|did|"
+    r"use[ds]?|work[sed]*|participate[ds]?|respond[sed]*)\b)[\w’'-]+"
+)
+_GROUP_DETAIL = re.compile(
+    r"\s+(?:at|from|in|within|of|for)\s+(?!(?:least|most|once|total|general|all|"
+    r"the\s+year|[0-9]+)\b)"
+    rf"(?P<group>{_GROUP_NAME}|{_SCOPE_FRAMING.pattern}\b"
+    r"(?!\s+(?:at|by|from|of|for|in|within|named|called)\b)"
+    rf"|{_GROUP_WORD}(?:\s+{_GROUP_WORD}){{0,5}})",
+    re.I,
+)
+_GROUP_DETERMINER = (
+    r"(?:the\s+(?:company|firm|organisation|organization|insurer)['’]s|a|an|the|its|their)"
+)
+
+
+def _context_words(text):
+    return " ".join(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def _adjacent_scopes(text, end):
+    # Only comma-delimited phrases directly before this quantity or its noun qualify it.
+    clause = _SCOPE_SENTENCE_BOUNDARY.split(text[:end])[-1]
+    parts = clause.split(",")
+    if len(parts) < 2 or not _SCOPE_APPROXIMATION.fullmatch(parts[-1].strip()):
+        return
+    for part in reversed(parts[:-1]):
+        part = part.strip()
+        if time_span := _SCOPE_TIME.match(part):
+            part = part[time_span.end() :].strip()
+            if not part:
+                continue
+        scope = _SCOPE_PREPOSITION.fullmatch(part)
+        if not scope:
+            break
+        if not _SCOPE_FRAMING.fullmatch(scope[2]):
+            yield scope[2]
+
+
+def _attached_names(fragment):
+    local = _SCOPE_SENTENCE_BOUNDARY.split(fragment, maxsplit=1)[0].split(",", 1)[0]
+    local = _SCOPE_PREDICATE.split(local, maxsplit=1)[0]
+    for match in _SCOPE_NAMES.finditer(local):
+        name = re.sub(r"['’]s\b", "", match[0], flags=re.I)
+        normalized = re.sub(r"^(?:a|an|the|its|their)(?:\s+|$)", "", _context_words(name))
+        if normalized:
+            yield normalized
+
+
+_PART_WHOLE_PATTERNS = {
+    False: (
+        (
+            "fraction",
+            re.compile(
+                rf"(?P<prefix>(?:{_ZH_PREFIX_OBJECT})(?:当|之)?中(?:的|有)?)?"
+                rf"{_ZH_INTEGER_START}(?P<total>{_ZH_SMALL_INTEGER})分之(?P<part>{_ZH_SMALL_INTEGER})"
+                rf"(?(prefix)(?![\d零一二两三四五六七八九十百千万])"
+                rf"|(?:的?(?:{_ZH_OBJECT})|(?=\s*[,，。.;；:：!?！？)]|$)))"
+            ),
+        ),
+        (
+            "subset",
+            re.compile(
+                rf"{_ZH_INTEGER_START}(?P<total>{_ZH_SMALL_INTEGER})"
+                rf"[个条份名]?(?:{_ZH_OBJECT})(?:当|之)?中[，,]?(?:的|有)?"
+                rf"(?P<part>{_ZH_SMALL_INTEGER})(?![\d.零一二两三四五六七八九十百千万])[个条份名]?"
+            ),
+        ),
+    ),
+    True: (
+        (
+            "fraction",
+            re.compile(
+                rf"(?<![\d.])\b(?P<part>{_EN_SMALL_INTEGER}|a)(?:(?P<hyphen>[-‐‑‒–—])|\s+)"
+                rf"(?P<total>{'|'.join(_FRACTION_DENOMINATORS)})s?\b(?![-‐‑‒–—])"
+                rf"(?:(?:\s+of\s+(?:{_GROUP_DETERMINER}\s+)?"
+                rf"(?:(?P<owner>{_GROUP_NAME}|[\w’'-]+)['’]s\s+|(?P<named_group>{_GROUP_NAME})\s+)?"
+                rf"|(?(hyphen)\s+|(?!)))(?:{_EN_OBJECT})\b|(?=\s*[,.;:!?)]|$))",
+                re.I,
+            ),
+        ),
+        (
+            "subset",
+            re.compile(
+                rf"(?<![\d.])\b(?P<part>{_EN_SMALL_INTEGER})\s+(?:out\s+)?of\s+(?:the\s+)?"
+                rf"(?P<total>{_EN_SMALL_INTEGER})\s+(?:{_EN_OBJECT})\b",
+                re.I,
+            ),
+        ),
+    ),
+}
+
+
+def _part_whole_spans(text, english):
+    def cardinal(word):
+        if word.isascii() and word.isdecimal():
+            return int(word)
+        if english:
+            return _CARDINAL_WORDS.index(word)
+        return int(articles._chinese_number(word))
+
+    for dimension, pattern in _PART_WHOLE_PATTERNS[english]:
+        for match in pattern.finditer(text):
+            part, total = match["part"].casefold(), match["total"].casefold()
+            try:
+                part = 1 if part == "a" else cardinal(part)
+                total = (
+                    _FRACTION_DENOMINATORS[total]
+                    if english and dimension == "fraction"
+                    else cardinal(total)
+                )
+            except ValueError:
+                continue
+            if total == 0 or (dimension == "subset" and part > total):
+                continue
+            object_type = next(
+                (
+                    name.split("_", 1)[1]
+                    for name, value in match.groupdict().items()
+                    if name.startswith(("en_", "zh_", "pre_")) and value
+                ),
+                "",
+            )
+            unit = f"{dimension}:{object_type}" if object_type else dimension
+            qualifiers = set()
+            if english and object_type:
+                parts = match.groupdict()
+                if owner := parts.get("owner") or parts.get("named_group"):
+                    qualifiers.add(_context_words(owner))
+                qualifiers.update(
+                    _context_words(scope)
+                    for scope in _adjacent_scopes(text, match.start())
+                    if re.fullmatch(_GROUP_NAME, scope)
+                    or re.search(r"\b(?:department|division|branch|office|team)\b$", scope, re.I)
+                )
+                if detail := _GROUP_DETAIL.match(text, match.end()):
+                    group = _context_words(detail["group"])
+                    if not _SCOPE_FRAMING.fullmatch(group):
+                        qualifiers.add(re.sub(r"^(?:the|a|an)\s+", "", group))
+                if object_type == "employee":
+                    if attachment := _EMPLOYEE_ATTACHMENT.match(text, match.end()):
+                        qualifiers.update(_attached_names(text[attachment.end() :]))
+                    prefix = _SCOPE_SENTENCE_BOUNDARY.split(text[: match.start()])[-1]
+                    if subject := _EMPLOYEE_SUBJECT.fullmatch(prefix.rsplit(",", 1)[-1]):
+                        qualifiers.add(_context_words(subject["group"]))
+            yield match.start(), match.end(), (unit, (part, total)), frozenset(qualifiers)
+
 
 _TITLE_WORD = r"(?:[A-Z][\w’'‐‑-]*|of|the|and|for|on|&)"
 _TITLE_PUNCTUATION = str.maketrans("’‐‑", "'--")
@@ -336,6 +615,13 @@ _ZH_YEAR_PHRASES = (
     ),
     ("deliverable", re.compile(rf"(?<![\d.+\-−])(?P<year>{_YEAR_NUMBER})年的?交付(?:文件|成果)")),
     (
+        "accident_period",
+        re.compile(
+            rf"覆盖\s*(?P<year>{_YEAR_NUMBER})\s*(?:至|到|[-–—])"
+            rf"\s*(?P<last>{_YEAR_NUMBER})年的事故年度(?:经验|数据)"
+        ),
+    ),
+    (
         "data_period",
         re.compile(
             r"(?:数据|资料|记录)(?:(?:包含|包括|收录)[^。，；]{1,60}，)?"
@@ -349,6 +635,26 @@ _EN_EVENT_START = r"(?:(?i:\b(?:for|at|during)\s+)|(?m:^))(?i:(?:the\s+)?)"
 _EN_EVENT_END = (
     r"(?=\s*(?:[,.;:!?)]|$)|\s+(?i:was|were|is|are|will|where|held|and|but)\b"
     r"|\s+(?i:in|at|near)\s+[A-Z])"
+)
+_ACCIDENT_SCOPE_BOUNDARY = re.compile(
+    r"(?:[,:;!?]|(?<!\b[a-z])\.|\b(?:that|shows?|showed|reports?|reported|"
+    r"describes?|described|explains?|explained|presents?|uses?|used|includes?|covers?|covered)\b"
+    r"|\b(?:we|they|it|(?:the|this)\s+(?:study|analysis|authors|researchers|report|paper|model|team))"
+    r"\s+(?:also\s+)?simulated\b)\s*",
+    re.I,
+)
+_ACCIDENT_SCOPE_SUFFIX = re.compile(r"^\s*\)?\s*(?:(?:was|were)\s+simulated\b)?", re.I)
+_ACCIDENT_DATA_SOURCE = re.compile(
+    r"\s*(?:,\s*(?=(?:using|based on|drawn from)\b))?"
+    r"(?:with|using|based on|drawn from|from|on the basis of)\s+",
+    re.I,
+)
+_ACCIDENT_SOURCE_NOUN = (
+    r"(?:data(?:sets?)?|experience|observations?|records?|samples?|claims?|loss(?:es)?)"
+)
+_ACCIDENT_GENERIC_DATA = re.compile(
+    rf"(?:(?:same|available|original|source|study|simulation|simulated|synthetic|illustrative)\s+)*"
+    rf"{_ACCIDENT_SOURCE_NOUN}"
 )
 _EN_YEAR_PHRASES = (
     (
@@ -386,6 +692,16 @@ _EN_YEAR_PHRASES = (
     (
         "deliverable",
         re.compile(
+            r"\bthe\s+(?:source\s+)?(?:document|file|report|material)\s+(?:is|was)\s+"
+            r"(?:labeled|labelled|identified|described|designated|marked)\s+(?:as\s+)?"
+            rf"a\s+(?P<phrase>deliverable\s+(?:for\s+the\s+year|(?:in|from)(?:\s+the\s+year)?)"
+            rf"\s+(?P<year>{_YEAR_NUMBER})){_CLAUSE_END}",
+            re.I,
+        ),
+    ),
+    (
+        "deliverable",
+        re.compile(
             rf"\b(?P<phrase>(?P<name>(?:{_TITLE_WORD}\s+){{1,8}})(?i:deliverable)"
             r"\s+(?i:for\s+the\s+year|in(?:\s+the\s+year)?)"
             rf"\s+(?P<year>{_YEAR_NUMBER})){_CLAUSE_END}"
@@ -402,9 +718,17 @@ _EN_YEAR_PHRASES = (
             r"\s+\d+(?:,\d{3})*(?:\s+[a-z][\w'-]*){0,4}?"
             r"\s+(?:records?|narratives?|observations?|entries|cases)\s+covering"
             r"(?:\s+[\w'-]+){0,4}?\s+(?:(?:over\s+)?(?:the\s+)?period\s+(?:from\s+)?|from\s+))"
-            rf"(?P<phrase>(?:the\s+year\s+)?(?P<year>{_YEAR_NUMBER})"
-            rf"\s*(?:[-–—]|\bto\b|\bthrough\b)\s*(?:the\s+year\s+)?"
-            rf"(?P<last>{_YEAR_NUMBER}))(?:\s+inclusive)?{_CLAUSE_END}",
+            rf"{_EN_YEAR_INTERVAL}(?:\s+inclusive)?{_CLAUSE_END}",
+            re.I,
+        ),
+    ),
+    (
+        "accident_period",
+        re.compile(
+            r"\baccident[-\s]+year(?:\s+(?:experience|data)\s+(?:covering|spanning|from)\s+"
+            r"|s\s*\()"
+            rf"{_EN_YEAR_INTERVAL}(?:\s+inclusive)?"
+            r"(?=\s*(?:[),.;:!?]|$)|\s+(?:was|were)\s+simulated\b)",
             re.I,
         ),
     ),
@@ -419,6 +743,7 @@ class _YearPhrase:
     positions: tuple[tuple[int, int], ...]
     wording: str
     subject: str
+    qualifiers: tuple[str, ...]
 
     @property
     def key(self):
@@ -431,6 +756,41 @@ def _year_phrases(text, patterns):
             parts = match.groupdict()
             groups = [group for group in ("year", "last") if parts.get(group)]
             subject = (parts.get("name_prefix") or "") + (parts.get("name") or "")
+            qualifiers = ()
+            if role == "accident_period" and patterns is _EN_YEAR_PHRASES:
+                prefix = _context_words(_ACCIDENT_SCOPE_BOUNDARY.split(text[: match.start()])[-1])
+                prefix = re.sub(r"^(?:the|a|an)\s+", "", prefix)
+                qualifiers = (prefix,) if prefix else ()
+                if prefix.startswith("simulated "):
+                    qualifiers = ("simulated", prefix.removeprefix("simulated "))
+                elif prefix.endswith(" simulated"):
+                    qualifiers = (prefix.removesuffix(" simulated"), "simulated")
+                qualifiers += tuple(
+                    _context_words(scope) for scope in _adjacent_scopes(text, match.start())
+                )
+                suffix = _ACCIDENT_SCOPE_SUFFIX.sub(" ", text[match.end() :], count=1)
+                suffix = re.sub(r"^\s+to reflect\s+", " for ", suffix, flags=re.I)
+                if detail := _GROUP_DETAIL.match(suffix):
+                    description = _context_words(detail["group"])
+                    if not _SCOPE_FRAMING.fullmatch(description):
+                        qualifiers += (description,)
+                qualifiers += tuple(_attached_names(suffix))
+                if data_source := _ACCIDENT_DATA_SOURCE.match(suffix):
+                    detail = _SCOPE_SENTENCE_BOUNDARY.split(suffix[data_source.end() :], 1)[0]
+                    detail = _context_words(detail.split(",", 1)[0])
+                    if re.search(rf"\b{_ACCIDENT_SOURCE_NOUN}\b", detail):
+                        detail = re.sub(
+                            r"^(?:a|an|the|this|that|these|those|its|their|our)\s+", "", detail
+                        )
+                        if not _ACCIDENT_GENERIC_DATA.fullmatch(detail):
+                            detail = re.sub(
+                                rf"^{_ACCIDENT_SOURCE_NOUN}\s+(?:from|of|for|on)\s+"
+                                rf"|\s+{_ACCIDENT_SOURCE_NOUN}$",
+                                "",
+                                detail,
+                            )
+                            if not _SCOPE_FRAMING.fullmatch(detail):
+                                qualifiers += (detail,)
             yield _YearPhrase(
                 role,
                 _EVENT_KIND.get(parts.get("event_kind")),
@@ -442,6 +802,7 @@ def _year_phrases(text, patterns):
                     "",
                     " ".join(subject.translate(_TITLE_PUNCTUATION).split()).casefold(),
                 ),
+                qualifiers,
             )
 
 
@@ -545,7 +906,14 @@ def _is_chinese_non_count(text, match):
 
 def _english_non_count_matches(text, original):
     claimed = []
-    yield from _BALANCED_HANDS.finditer(text)
+    yield from _ENGLISH_LEXICAL_NON_COUNTS.finditer(text)
+    yield from _BALANCED_CONTRAST.finditer(text)
+    for match in re.finditer(r"\bone(?=\s+hot\s+(?:encodings?|encoded|vectors?)\b)", text, re.I):
+        if not (
+            _EXACT_ENGLISH_COUNT.search(text[: match.start()])
+            or _EXACT_ENGLISH_COUNT_SUFFIX.match(text, match.end())
+        ):
+            yield match
     for chinese, phrase in _ENGLISH_NON_COUNTS:
         source = (
             match
@@ -575,7 +943,8 @@ def _quantity_spans(text: str, *, english=False, original="", year_spans=None, s
     )
     masked = list(text)
     for match in non_counts:
-        masked[match.start() : match.end()] = " " * len(match[0])
+        start, end = match.span("token") if "token" in match.re.groupindex else match.span()
+        masked[start:end] = " " * (end - start)
     years = year_spans or {}
     if not english:
         for match in _CHINESE_YEAR_RANGE.finditer(text):
@@ -583,14 +952,6 @@ def _quantity_spans(text: str, *, english=False, original="", year_spans=None, s
             years[match.span("first")] = Decimal(match["first"])
     articles._quantities("".join(masked), strict=strict, occurrences=occurrences)
     dates = _date_events(text)
-    one_hot_spans = {
-        (match.start(), match.start() + len(match.group("one")))
-        for match in re.finditer(
-            r"(?P<one>one)(?:[-‐‑‒–—]|\s+)hot\s+(?:encodings?|encoded|vectors?)\b",
-            text,
-            flags=re.IGNORECASE,
-        )
-    }
     ordinal_occurrences = [
         (start, end, value, exponent)
         for start, end, dimension, value, exponent in occurrences
@@ -598,8 +959,6 @@ def _quantity_spans(text: str, *, english=False, original="", year_spans=None, s
     ]
     events = []
     for start, end, dimension, value, exponent in occurrences:
-        if dimension == "number" and (start, end) in one_hot_spans:
-            continue
         if (
             english
             and dimension == "number"
@@ -634,6 +993,22 @@ def _quantity_spans(text: str, *, english=False, original="", year_spans=None, s
             ):
                 dimension = "year_duration"
         events.append((start, end, (dimension, value, exponent)))
+    if not english:
+        for match in _ZH_CLASSIFIER_COUNT.finditer(text):
+            start, end = match.span("count")
+            if any(start <= event_start < end for event_start, _, _ in events):
+                continue
+            number = match["number"]
+            try:
+                value = Decimal(number if number.isdecimal() else articles._chinese_number(number))
+            except ValueError:
+                if strict:
+                    raise articles._UnsupportedNumberFormat(number) from None
+                continue
+            events.append((start, end, ("number", value, 0)))
+    for start, end, signature, _ in _part_whole_spans(text, english):
+        events = [event for event in events if not (start <= event[0] and event[1] <= end)]
+        events.append((start, end, signature))
     for start, end, year, month, day in dates:
         events = [event for event in events if not (start <= event[0] and event[1] <= end)]
         year_value, month_value = Decimal(year), Decimal(month)
@@ -739,6 +1114,7 @@ with the same value, unit and precision. A cited [ID, original wording] is a can
 with a matching quantity in that paragraph's evidence. Use it only after checking that
 the wording around the number supports the same fact as the saved claim.
 Several entries can share the wording of a range, with each endpoint labeled by value.
+Keep both parts and the group of a fraction or subset, such as "three out of four business lines".
 If no cited wording matches the fact, keep the saved quantity without adding a new one.
 An unlisted field expects no quantities. Use ordinary articles for indefinite expressions.
 Do not add inferred counts like "the two". For calendar years use "the year YYYY" when
@@ -749,7 +1125,8 @@ Return only the requested translation JSON.
 
 CONTEXTUAL_YEAR_INSTRUCTIONS = """
 When a candidate has context, keep the same event, deliverable or data period. Preserve the
-full cited name of a dated event, or keep that name and place its year after "in".
+full cited name of an event or deliverable with its year. For a data period, keep the dataset
+and both endpoints together. An accident-year range is not a count or publication date.
 """
 
 
@@ -767,6 +1144,13 @@ def _check_quantities(label: str, original: str, translated: str, evidence=()) -
                 translated_roles[position[0]] = saved.role
 
         for saved, identity, source in bindings:
+            if saved.role == "accident_period":
+                cited = next(item for item in evidence if item.get("id") == identity)
+                scope = [
+                    f" {_context_words(str(cited.get(key) or ''))} " for key in ("quote", "section")
+                ]
+            else:
+                scope = []
             matches = [
                 phrase
                 for phrase in phrases
@@ -775,11 +1159,15 @@ def _check_quantities(label: str, original: str, translated: str, evidence=()) -
                     phrase.subject == source.subject
                     or (source.role == "deliverable" and not phrase.subject)
                 )
+                and all(any(f" {term} " in text for text in scope) for term in phrase.qualifiers)
             ]
             if len(matches) != 1:
+                wording = " ".join(source.wording.split())
+                if saved.role == "accident_period":
+                    wording = f"accident years ({source.values[0]}–{source.values[1]})"
                 raise ValueError(
                     f"{label}_number_mismatch keep the same {saved.role.replace('_', ' ')} "
-                    f"and year(s) from {identity}: {source.wording}"
+                    f"and year(s) from {identity}: {wording}"
                 )
             assign(saved, matches[0])
         if ambiguous:
@@ -836,15 +1224,32 @@ def _check_quantities(label: str, original: str, translated: str, evidence=()) -
             ),
             None,
         )
-        hint = (
-            f" write 'in the year {mistaken_year}' for the same fact."
-            if mistaken_year is not None
-            else ""
-        )
+        hint = ""
+        if mistaken_year is not None:
+            hint = f" write 'in the year {mistaken_year}' for the same fact."
+        elif actual.count(("number", Decimal(1), 0)) > expected.count(
+            ("number", Decimal(1), 0)
+        ) and re.search(r"\bone\b", translated, re.I):
+            hint = (
+                " If 'one' is a pronoun or indefinite, use a/the/each. Keep explicit source counts."
+            )
         raise ValueError(
             f"{label}_number_mismatch{hint} expected={list(map(str, expected))} "
             f"actual={list(map(str, actual))} evidence={[item.get('id') for item in evidence]}"
         )
+    if named := {
+        (event, owner)
+        for _, _, event, owner in _part_whole_spans(translated, english=True)
+        if owner
+    }:
+        owners = defaultdict(set)
+        for item in evidence:
+            quote = articles._prose(str(item.get("quote") or ""))
+            for _, _, event, owner in _part_whole_spans(quote, english=True):
+                if owner:
+                    owners[event].add(owner)
+        if any(owners[event] != {owner} for event, owner in named):
+            raise ValueError(f"{label}_number_mismatch keep the cited group for the fraction")
 
 
 def _reject_model_evidence_marker(label: str, text: str) -> None:
