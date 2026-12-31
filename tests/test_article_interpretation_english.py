@@ -2100,6 +2100,350 @@ def test_calendar_year_and_elapsed_years_are_distinct_even_with_the_same_number(
             english._check_quantities("claim", original, wrong)
 
 
+@pytest.mark.parametrize(
+    ("original", "translation", "wrong"),
+    [
+        (
+            "每一项叙述都能回链到数据。",
+            "Every one of the narratives can be traced back to data.",
+            "Only one of the narratives can be traced back to data.",
+        ),
+        (
+            "每一项的增幅为4.5%。",
+            "Each item grew by 4.5%.",
+            "Each item grew by 4.6%.",
+        ),
+        (
+            "类别彼此正交，使用独热编码。",
+            "Categories are orthogonal to one another, using one hot encoding.",
+            "One category alone is orthogonal, using one hot encoding.",
+        ),
+        (
+            "关键是能否追溯转换。",
+            "The issue is whether one can trace transformations.",
+            "The issue is whether one can of paint is enough.",
+        ),
+        (
+            "这两个程序可用于分析输入。",
+            "In this example, one can examine the inputs using two programs.",
+            "Of the two programs, one can examine the inputs.",
+        ),
+        (
+            "可先审视来源。",
+            "In actuarial applications, one can first examine data sources.",
+            "One can contains the data.",
+        ),
+        (
+            "2025年可以复核参数。",
+            "In the year 2025, one can verify the parameters.",
+            "In the year 2026, one can verify the parameters.",
+        ),
+        (
+            "一条路径直接预测，另一条路径使用更新后的表示。",
+            "One path predicts directly, while another uses the updated representation.",
+            "Exactly one path predicts directly, while another uses the updated representation.",
+        ),
+        (
+            "说明性例子：对一名驾驶人估算风险时，可以结合车辆信息。",
+            "As an example, when estimating risk for a driver, the vehicle can be considered.",
+            "As an example, risk is estimated for exactly one driver.",
+        ),
+        (
+            "一条关键机制是将数据与输出关联。",
+            "One key mechanism is linking input data and output.",
+            "The program offers exactly one key mechanism.",
+        ),
+        (
+            "一处用于演示。",
+            "A passage is used for the demonstration.",
+            "Only one passage is used for the demonstration.",
+        ),
+    ],
+)
+def test_semantic_number_classification(original, translation, wrong):
+    english._check_quantities("claim", original, translation)
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities("claim", original, wrong)
+
+
+def test_correction_retains_semantic_instructions_and_a_short_diagnostic():
+    material = {
+        "title_zh": "机制",
+        "sections": [
+            {
+                "role": "intro",
+                "heading_zh": "结论",
+                "claims": [{"text": "需要确定合理标准。", "kind": "source", "evidence": []}],
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match="number_mismatch") as caught:
+        english._check_quantities(
+            "english_claim_1_1", "需要确定合理标准。", "One reasonable standard needs to be set."
+        )
+    messages, _, feedback = EnglishTranslationService._build_messages(
+        None, material, {}, str(caught.value), 1
+    )
+    assert "Preserve measured counts" in messages[0]["content"]
+    assert (
+        "If 'one' is a pronoun or indefinite, use a/the/each. Keep explicit source counts."
+        in feedback
+    )
+    for original, translated in (
+        ("仅一名驾驶人获赔。", "A driver received a payment."),
+        ("恰好一项关键机制可用。", "A key mechanism is available."),
+        ("有二十一项重要机制是公开的。", "20 important mechanisms are public."),
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, translated)
+
+
+@pytest.mark.parametrize("classifier", ["份", "张", "条"])
+def test_distributives_do_not_hide_an_explicit_classifier_count(classifier):
+    original = f"每一项至少保留一{classifier}保单。"
+    english._check_quantities("claim", original, "Each individual item keeps at least one policy.")
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities(
+            "claim", original, "Each individual item keeps at least two policies."
+        )
+
+
+@pytest.mark.parametrize(
+    ("original", "translation", "quote", "wrong"),
+    [
+        (
+            "约三分之一员工使用该工具。",
+            "About one-third of employees use the tool.",
+            "About one-third of Stripe's workforce had used the tool.",
+            (
+                "About one-third of customers use the tool.",
+                "About two-thirds of employees use the tool.",
+                "About one-fourth of employees use the tool.",
+            ),
+        ),
+        (
+            "四个业务线中的三个有所改善。",
+            "Three of the four lines of business improved.",
+            "There was improvement in three out of the four lines of business tested.",
+            (
+                "Three of the four models improved.",
+                "Four of three business lines improved.",
+                "Three of five business lines improved.",
+                "Three business lines improved.",
+            ),
+        ),
+    ],
+)
+def test_fraction_and_subset_preserve_the_pair_and_group(original, translation, quote, wrong):
+    evidence = [{"id": "E5", "quote": quote}]
+    english._check_quantities("claim", original, translation, evidence)
+    material = {
+        "title_zh": "数据",
+        "sections": [{"heading_zh": "结论", "claims": [{"text": original, "evidence": evidence}]}],
+    }
+    (anchor,) = english._quantity_contract(material)["claim_1_1"]
+    assert anchor["cited"][0] == "E5"
+    assert anchor["cited"][1] in quote
+    for altered in wrong:
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, altered, evidence)
+
+
+def test_subset_can_refer_generically_to_the_same_study():
+    english._check_quantities(
+        "claim",
+        "四个业务线中的三个有所改善。",
+        "Three of the four lines of business in the study improved.",
+        [
+            {
+                "id": "E22",
+                "quote": "There was improvement in three out of the four lines of business tested.",
+            }
+        ],
+    )
+
+
+def test_fractions_distinguish_ordinary_ordinals_and_the_reversed_rule():
+    english._check_quantities("claim", "材料讨论第三方责任险。", "It describes a third party.")
+    assert english._quantity_spans("There is a third option.", english=True) == []
+    english._check_quantities("claim", "适用五分之四规则。", "The four-fifths rule applies.")
+    with pytest.raises(ValueError, match="number_mismatch"):
+        english._check_quantities("claim", "适用四分之五规则。", "The four-fifths rule applies.")
+
+
+@pytest.mark.parametrize("original", ["员工中的三分之一参加培训。", "三分之一的员工参加培训。"])
+def test_fraction_requires_the_same_named_group_when_a_possessor_is_translated(original):
+    evidence = [{"id": "E15", "quote": "A third of Stripe’s workforce participated in training."}]
+    english._check_quantities(
+        "claim", original, "A third of Stripe's employees participated in training.", evidence
+    )
+    english._check_quantities(
+        "claim", original, "A third of employees participated in training.", evidence
+    )
+    english._check_quantities(
+        "claim", original, "A third of the company’s employees participated in training.", evidence
+    )
+    english._check_quantities(
+        "claim", original, "A third of employees at Stripe participated in training.", evidence
+    )
+    english._check_quantities(
+        "claim", original, "A third of Stripe employees participated in training.", evidence
+    )
+    english._check_quantities(
+        "claim", original, "At Stripe, a third of employees participated in training.", evidence
+    )
+    english._check_quantities(
+        "claim",
+        original,
+        "At Stripe, within days of deployment, about one-third of employees participated in training.",
+        evidence,
+    )
+    english._check_quantities(
+        "claim",
+        original,
+        "Within days of deployment at Stripe, about one-third of employees participated in training.",
+        evidence,
+    )
+    english._check_quantities(
+        "claim",
+        original,
+        "According to the source, at Stripe, about one-third of employees participated in training.",
+        evidence,
+    )
+    english._check_quantities(
+        "claim",
+        original,
+        "At Stripe, training was held. A third of employees participated.",
+        evidence,
+    )
+    for correct in (
+        "A third of employees working at Stripe participated in training.",
+        "A third of employees employed by Stripe participated in training.",
+        "A third of employees who were employed by Stripe participated in training.",
+        "Stripe saw a third of employees participate in training.",
+        "Adobe released a separate report. A third of employees participated in training.",
+    ):
+        english._check_quantities("claim", original, correct, evidence)
+    for wrong in (
+        "A third of Adobe’s employees participated in training.",
+        "A third of employees at Adobe participated in training.",
+        "A third of employees in the underwriting department participated in training.",
+        "A third of Adobe employees participated in training.",
+        "At Adobe, a third of employees participated in training.",
+        "At Adobe, about a third of employees participated in training.",
+        "At Adobe, within days of deployment, about one-third of employees participated in training.",
+        "Within days of deployment at Adobe, about one-third of employees participated in training.",
+        "According to the source, at Adobe, about one-third of employees participated in training.",
+        "A third of employees working at Adobe participated in training.",
+        "A third of employees employed by Adobe participated in training.",
+        "A third of employees who were employed by Adobe participated in training.",
+        "Adobe saw a third of employees participate in training.",
+    ):
+        with pytest.raises(ValueError, match="number_mismatch.*cited group"):
+            english._check_quantities("claim", original, wrong, evidence)
+
+
+def test_fraction_preserves_units_and_does_not_infer_unknown_objects():
+    english._check_quantities("claim", "五分之四英里。", "Four-fifths of a mile.")
+    english._check_quantities("claim", "四分之三千米。", "Three-fourths of a kilometer.")
+    for original, translated in (
+        ("五分之四英里。", "Four-fifths of a kilometer."),
+        ("五分之四公斤。", "Four-fifths of a tonne."),
+        ("三分之一员工参与。", "One-third of job applicants participate."),
+        ("三分之一员工参与。", "One-third participate."),
+    ):
+        with pytest.raises(ValueError, match="number_mismatch"):
+            english._check_quantities("claim", original, translated)
+
+
+def test_deliverable_description_accepts_the_same_document_but_rejects_other_year_roles():
+    original = "文件标注为2024年交付成果，发表日期不明。"
+    evidence = [
+        {
+            "id": "E5",
+            "quote": "International\nActuarial Association\nTask Force\nDeliverable (2024)",
+        }
+    ]
+    for preposition in ("in", "from"):
+        english._check_quantities(
+            "claim",
+            original,
+            f"The document is labeled as a deliverable {preposition} the year 2024; its publication date is unknown.",
+            evidence,
+        )
+    for wrong in (
+        "The new task force produced a deliverable in the year 2024.",
+        "The document is labeled as a deliverable in the year 2025.",
+        "The document was published in the year 2024.",
+        "The report is labeled as a Fraud Task Force Deliverable (2024).",
+    ):
+        with pytest.raises(ValueError, match="number_mismatch.*E5"):
+            english._check_quantities("claim", original, wrong, evidence)
+
+
+def test_accident_period_uses_its_cited_range_and_preserves_both_years():
+    original = "其一处说明模拟了覆盖2005至2024年的事故年度经验；另有大额赔案的设定。"
+    evidence = [
+        {
+            "id": "E8",
+            "quote": "20 accident years (2005–2024) simulated to reflect French MTPL experience",
+        },
+        {"id": "E17", "quote": "The large-claim data were classified separately."},
+        {"id": "E22", "quote": "Brauer (2024) used another model."},
+    ]
+    material = {
+        "title_zh": "数据",
+        "sections": [{"heading_zh": "模拟", "claims": [{"text": original, "evidence": evidence}]}],
+    }
+    contract = english._quantity_contract(material)
+    assert [(item["cited"], item["value"]) for item in contract["claim_1_1"]] == [
+        (["E8", "2005–2024"], "2005"),
+        (["E8", "2005–2024"], "2024"),
+    ]
+    for correct in (
+        "Accident-year experience covering the year 2005 through the year 2024 was simulated.",
+        "The material describes simulated accident-year experience from 2005 through 2024.",
+        "In one place it says that accident-year experience covering the years 2005 to 2024 was simulated.",
+        "One part explains that accident-year experience covering 2005–2024 was simulated.",
+        "One part explains that French MTPL accident-year experience covering 2005–2024 was simulated.",
+        "It describes simulated French MTPL accident-year experience covering 2005–2024.",
+        "The study simulated accident-year experience covering 2005–2024.",
+        "We simulated accident-year experience covering 2005–2024.",
+        "The study covers accident-year experience spanning 2005–2024.",
+        "One passage says that, for French MTPL, accident-year experience covering 2005–2024 was simulated.",
+        "Accident-year experience covering 2005–2024 was simulated using French MTPL data.",
+        "Accident-year experience covering 2005–2024 was simulated with French MTPL data.",
+        "Accident-year experience covering 2005–2024 was simulated, using French MTPL data.",
+        "Accident-year experience covering 2005–2024 was simulated, and the report separately discusses large simulated claims.",
+        "Accident-year experience covering 2005–2024 was simulated using these synthetic data.",
+    ):
+        english._check_quantities("claim", original, correct, evidence)
+    for wrong in (
+        "The paper was published in 2005 and revised in 2024.",
+        "There were 2005 through 2024 claims.",
+        "Accident-year experience from 2024 through 2005 was simulated.",
+        "Accident-year experience from 2005 through 2025 was simulated.",
+        "One part says that U.S. workers' compensation accident-year experience covering 2005–2024 was simulated.",
+        "The study simulated U.S. workers' compensation accident-year experience covering 2005–2024.",
+        "The study describes simulated U.S. workers' compensation accident-year experience covering 2005–2024.",
+        "It describes U.S. workers' compensation simulated accident-year experience covering 2005–2024.",
+        "One part says that U.S. accident-year experience covering 2005–2024 was simulated.",
+        "One passage says that, for U.S. workers' compensation, accident-year experience covering 2005–2024 was simulated.",
+        "Accident-year experience covering 2005–2024 was simulated for a different market.",
+        "Accident-year experience covering 2005–2024 was simulated using U.S. workers’ compensation data.",
+        "Accident-year experience covering 2005–2024 was simulated using workers’ compensation data.",
+        "Accident-year experience covering 2005–2024 was simulated using the large-claim data.",
+        "Accident-year experience covering 2005–2024 was simulated with the large-claim data.",
+        "Accident-year experience covering 2005–2024 was simulated, using the large-claim data.",
+        "Accident-year experience covering 2005–2024 was simulated using the large simulated claims.",
+        "Accident-year experience covering 2005–2024 was simulated from large losses.",
+        "Accident-year experience covering 2005–2024 was simulated on the basis of large-claim records.",
+        "Accident-year experience covering 2005–2024 was simulated using data from the large-claim setup.",
+    ):
+        with pytest.raises(ValueError, match="number_mismatch.*E8"):
+            english._check_quantities("claim", original, wrong, evidence)
+
+
 def test_year_ranges_keep_both_endpoints_but_omit_ambiguous_repeated_anchors():
     saved = "案例依据2014—2015年报告，数据覆盖2009至2015年。"
     natural = "The 2014–2015 Experience Report. The data cover 2009 to 2015."
