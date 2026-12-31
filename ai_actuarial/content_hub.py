@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import tempfile
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -2771,6 +2772,30 @@ def _preflight_legacy_name_correction_copy(
         connection.close()
 
 
+def _locked_derivative_binding(cursor, content_version_id):
+    cursor.execute(
+        "SELECT source_text_variant_id, source_markdown_sha256, result_sha256 "
+        "FROM article_enrichment_annotations WHERE content_version_id = %s FOR UPDATE",
+        (content_version_id,),
+    )
+    binding = cursor.fetchone()
+    cursor.execute(
+        "SELECT language_code, title, summary, category, keywords_json "
+        "FROM bilingual_metadata WHERE content_version_id = %s FOR UPDATE",
+        (content_version_id,),
+    )
+    packages = {
+        language: {"title": title, "summary": summary, "category": category, "keywords": keywords}
+        for language, title, summary, category, keywords in cursor.fetchall()
+    }
+    return {
+        "markdown_text_variant_id": binding[0] if binding else None,
+        "hub_markdown_sha256": str(binding[1]).strip() if binding else None,
+        "result_sha256": str(binding[2]).strip() if binding else None,
+        "bilingual_metadata": packages,
+    }
+
+
 def save_live_enrichment(
     *,
     content_version_id: int,
@@ -2788,6 +2813,7 @@ def save_live_enrichment(
     database_url: DatabaseConfig | str | None = None,
     schema: str = HUB_SCHEMA,
     _legacy_copy_proof: dict[str, Any] | None = None,
+    _derivative_before: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Store complete version/hash-bound bilingual metadata and article annotations."""
     schema = _validate_schema(schema)
@@ -2869,6 +2895,21 @@ def save_live_enrichment(
             )
             if cursor.fetchone() is None:
                 raise ContentHubError("Enrichment references an unknown content version")
+            if _derivative_before is not None:
+                current = _locked_derivative_binding(cursor, content_version_id)
+                desired = {
+                    "markdown_text_variant_id": markdown_text_variant_id,
+                    "hub_markdown_sha256": markdown_sha256,
+                    "result_sha256": result_sha256,
+                    "bilingual_metadata": normalized_bilingual,
+                }
+                if current == desired:
+                    connection.commit()
+                    return {"success": True, "already_current": True}
+                if current != _derivative_before:
+                    raise ContentHubError(
+                        "Exact derivative preview no longer matches the Hub binding"
+                    )
             if _legacy_copy_proof is not None:
                 _verify_legacy_name_copy_proof(
                     cursor,
@@ -2892,7 +2933,11 @@ def save_live_enrichment(
                         "author": (
                             "Deterministic AICT name-only correction copy"
                             if _legacy_copy_proof is not None
-                            else "Codex CLI gpt-6-luna/high"
+                            else (
+                                "Verified original derivative repair"
+                                if _derivative_before is not None
+                                else "Codex CLI gpt-6-luna/high"
+                            )
                         ),
                         "fields": ["title", "summary", "category", "keywords"],
                     }
@@ -4332,6 +4377,63 @@ def content_hub_show_url(
         connection.close()
 
 
+def stage_original_derivative(
+    url, raw_sha256, version_id, before, markdown, recipe, database_url, *, schema=HUB_SCHEMA
+):
+    """Stage Markdown against the preceding capture without writing a new original observation."""
+    digest = hashlib.sha256(_json_text(markdown).encode("utf-8")).hexdigest()
+    with closing(_connect(database_url)) as connection, connection.cursor() as cursor:
+        _require_current_schema(cursor, _validate_schema(schema))
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (f"content_hub:live_enrichment:{schema}:{version_id}",),
+        )
+        if _locked_derivative_binding(cursor, version_id) != before:
+            raise ContentHubError("Exact derivative preview no longer matches the Hub binding")
+        prior_variant = before["markdown_text_variant_id"]
+        cursor.execute(
+            "SELECT t.source_snapshot_id,t.source_table,t.source_pk_json "
+            "FROM content_versions v JOIN text_variants t USING (content_version_id) "
+            "WHERE v.content_version_id = %s AND v.url_value_json = %s AND v.raw_sha256 = %s "
+            "AND t.text_variant_id = %s AND t.field_name = 'markdown_content' AND NOT t.payload_is_null",
+            (version_id, _json_text(url), raw_sha256, prior_variant),
+        )
+        origin = cursor.fetchone()
+        if not origin:
+            raise ContentHubError(
+                "Exact derivative does not match the prior original and Markdown variant"
+            )
+        snapshot, table, pk = origin
+        _insert_variant(
+            cursor,
+            snapshot_id=snapshot,
+            version_id=version_id,
+            source_table=table,
+            source_pk_json=pk,
+            field_name="markdown_content",
+            payload=markdown,
+            recipe_identity=recipe,
+            provenance={
+                "original_derivative": True,
+                "prior_variant_id": prior_variant,
+                "raw_sha256": raw_sha256,
+            },
+        )
+        cursor.execute(
+            "SELECT text_variant_id,provenance_json FROM text_variants "
+            "WHERE content_version_id=%s AND source_snapshot_id=%s AND source_table=%s AND source_pk_json=%s "
+            "AND field_name='markdown_content' AND payload_sha256=%s",
+            (version_id, snapshot, table, pk, digest),
+        )
+        variant_id, provenance = cursor.fetchone()
+        if not isinstance((origin_proof := _load_json(provenance)), dict) or not origin_proof.get(
+            "original_derivative"
+        ):
+            raise ContentHubError("Candidate is already stored under different Markdown provenance")
+        connection.commit()
+        return int(variant_id)
+
+
 def content_hub_read_version(
     url: str,
     raw_sha256: str,
@@ -4461,6 +4563,7 @@ def content_hub_read_version(
             _source_metadata, source_key, override = _version_source_projection(
                 connection, int(version_id), url, raw_sha256
             )
+            selected_proof = _load_json(selected[3]) if selected else None
             return {
                 **source_fields(connection, source_key),
                 "source_override_key": override,
@@ -4478,6 +4581,12 @@ def content_hub_read_version(
                 "hub_markdown_sha256": hub_markdown_sha,
                 "hub_markdown_sha256_kind": hub_markdown_sha_kind,
                 "markdown": markdown,
+                **(
+                    {"requires_derivative_repair": True}
+                    if isinstance(selected_proof, dict)
+                    and selected_proof.get("original_derivative")
+                    else {}
+                ),
                 "markdown_extraction_status": extraction_status,
                 "bilingual_metadata": bilingual,
                 "annotation": (

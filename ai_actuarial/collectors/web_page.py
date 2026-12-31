@@ -13,9 +13,17 @@ import hashlib
 import logging
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from ..crawler import Crawler
+from ..publication_dates import _publisher_date_node, _publisher_page_kind
+from ..report_materials import (
+    _report_document,
+    _report_html_page_allowed,
+    _report_regions,
+    _text,
+    _url,
+)
 from ..storage import Storage
 from ..utils import extract_metadata
 from .base import BaseCollector, CollectionConfig, CollectionResult
@@ -195,6 +203,93 @@ class WebPageCollector(BaseCollector):
         Returns:
             Extracted Markdown/plain text, or ``None`` if extraction failed.
         """
+        kind = _publisher_page_kind(url)
+        if kind:
+            from lxml import html as lxml_html
+
+            doc = _report_document(html.encode("utf-8"))
+            heading = (
+                next(
+                    (
+                        node
+                        for region in _report_regions(doc) or [doc]
+                        for node in region.xpath("(.//h1)[1]")
+                    ),
+                    None,
+                )
+                if doc is not None
+                else None
+            )
+            date_node = _publisher_date_node(heading, kind)
+            if date_node is not None:
+                title = _text(heading.text_content())
+                if _report_html_page_allowed(doc, url, title):
+                    date_text = _text(date_node.text_content())
+                    heading_line = f"# {title}"
+                    if kind == "cas":
+                        text = self._readable_text(html, url)
+                        if text:
+                            body = text.removeprefix(heading_line).lstrip()
+                            if body.splitlines()[:1] == [date_text]:
+                                return f"{heading_line}\n\n{body}"
+                            return f"{heading_line}\n\n{date_text}\n\n{body}".rstrip()
+                    else:
+                        meta = next(
+                            node
+                            for node in heading.iterancestors("div")
+                            if "meta-details" in node.get("class", "").split()
+                        )
+                        intro = next(
+                            (
+                                node
+                                for node in meta.itersiblings("div")
+                                if {"row", "mb-3"} <= set(node.get("class", "").split())
+                            ),
+                            None,
+                        )
+                        if intro is not None:
+                            sections = [heading_line, date_text]
+                            for node in date_node.itersiblings("p", "a"):
+                                label = _text(node.text_content())
+                                if node.tag == "a" and node.get("data-type") == "file":
+                                    link = _url(node.get("href"), base=url)
+                                    if link and urlsplit(link).hostname == urlsplit(url).hostname:
+                                        sections.append(
+                                            f"[{label}](<{link}>)"
+                                            if ")" in link
+                                            else f"[{label}]({link})"
+                                        )
+                                if node.tag == "p" and label.startswith(
+                                    ("Version:", "Language available:", "Langue disponible:")
+                                ):
+                                    sections.append(label)
+                            body = self._readable_text(html, url)
+                            if not body:
+                                body = self._readable_text(
+                                    lxml_html.tostring(intro, encoding="unicode"), url
+                                ) or "\n\n".join(
+                                    _text(node.text_content())
+                                    for node in intro
+                                    if isinstance(node.tag, str)
+                                )
+                            if body:
+                                intro_text = {
+                                    _text(node.text_content()) for node in intro.iter("p")
+                                }
+                                seen = set(sections)
+                                for part in body.split("\n\n"):
+                                    part = part.strip()
+                                    key = _text(part)
+                                    if not part or part in seen or key in seen:
+                                        continue
+                                    sections.append(part)
+                                    if key in intro_text:
+                                        seen.add(key)
+                                return "\n\n".join(sections)
+        return self._readable_text(html, url)
+
+    @staticmethod
+    def _readable_text(html: str, url: str) -> str | None:
         try:
             import trafilatura  # type: ignore
 
@@ -279,7 +374,7 @@ class WebPageCollector(BaseCollector):
             return None
 
         # Prepend title as a top-level heading for better RAG quality
-        if title:
+        if title and not text_content.startswith(f"# {title}\n"):
             text_content = f"# {title}\n\n{text_content}"
 
         sha256 = hashlib.sha256(text_content.encode("utf-8")).hexdigest()

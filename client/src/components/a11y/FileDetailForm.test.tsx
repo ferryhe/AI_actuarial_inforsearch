@@ -17,6 +17,30 @@ vi.mock("@/hooks/use-theme", () => ({ useTheme: () => ({ theme: "light", toggleT
 beforeEach(() => { window.scrollTo = vi.fn(); window.history.pushState({}, "", "/file-detail?url=file-smoke"); apiGet.mockImplementation((url) => Promise.resolve(url.includes("/detail") ? { file: { url: "file-smoke", title: "Smoke file", original_filename: "smoke.pdf", source_site: "smoke", content_type: "text/plain", bytes: 12, local_path: "/tmp/smoke.txt", category: "General", summary: "Summary", keywords: ["actuarial"] } } : url.includes("/markdown") ? { markdown: { markdown_content: "text", markdown_source: "manual" } } : url.includes("chunk-sets") ? { chunk_sets: [] } : url.includes("categories") ? { categories: { General: [] } } : url.includes("chunk/profiles") ? { profiles: [{ profile_id: "p", name: "Default" }] } : { tasks: [] })); });
 afterEach(() => { cleanup(); localStorage.removeItem("lang"); });
 
+it("shows verified cover and version dates independently of the original publication date", async () => {
+  localStorage.setItem("lang", "en");
+  const fallback = apiGet.getMockImplementation()!;
+  apiGet.mockImplementation(async (url) => url.includes("/files/detail?")
+    ? {
+      file: {
+        url: "file-smoke",
+        title: "Course materials",
+        publication_date: null,
+        date_evidence: {
+          cover: { status: "verified", value: "2026-05-13" },
+          document_version: { status: "verified", value: "2025-12-16" },
+          revision: { status: "pending" },
+        },
+      },
+    }
+    : fallback(url));
+  render(<Layout><FileDetail /></Layout>);
+  expect(await screen.findByTestId("text-original-publication-date")).toHaveTextContent("Publication date pending");
+  expect(within(screen.getByTestId("text-cover-date")).getByText("May 13, 2026")).toHaveAttribute("datetime", "2026-05-13");
+  expect(within(screen.getByTestId("text-document_version-date")).getByText("Dec 16, 2025")).toHaveAttribute("datetime", "2025-12-16");
+  expect(screen.queryByTestId("text-revision-date")).not.toBeInTheDocument();
+});
+
 it.each(["en", "zh"])("shows reading and interpretation limits without retrying in %s", async (lang) => {
   localStorage.setItem("lang", lang);
   apiGet.mockClear();

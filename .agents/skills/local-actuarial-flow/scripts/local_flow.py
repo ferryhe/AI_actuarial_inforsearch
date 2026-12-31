@@ -1687,6 +1687,16 @@ def _normalize_runtime_output(raw: Any, day: date, source: Path) -> dict[str, An
     if not isinstance(preview, bool):
         raise FlowError(f"{source}: runtime output preview must be a boolean")
     result = {"elapsed_seconds": elapsed, "preview": preview, "runs": normalized}
+    if not preview and "collection_quality" in raw:
+        quality = raw["collection_quality"]
+        if (
+            not isinstance(quality, dict)
+            or quality.get("schema_version") != 1
+            or not isinstance(quality.get("sites"), dict)
+            or not quality["sites"].keys() <= seen
+        ):
+            raise FlowError(f"{source}: invalid collection quality evidence")
+        result["collection_quality"] = quality
     backlog = raw.get("backlog")
     if not preview and isinstance(backlog, dict) and backlog.get("phase") == "daily_backlog":
         execution_id = backlog.get("execution_id")
@@ -2945,6 +2955,7 @@ def make_report(
         "writes_hub_or_servers": False,
         "writes_case_ledger": False,
         "performs_research": False,
+        "collection_quality": _report_collection_quality(runtime_output),
         **(
             {
                 "runtime_evidence": {
@@ -2957,6 +2968,58 @@ def make_report(
             if runtime_output is not None
             else {}
         ),
+    }
+
+
+def _report_collection_quality(runtime_output):
+    quality = (runtime_output or {}).get("collection_quality")
+    if quality is None:
+        return {"status": "not_run" if (runtime_output or {}).get("preview") else "unknown"}
+    sites = quality["sites"]
+    cases = {}
+    for run in runtime_output.get("runs", []):
+        for record in sites.get(run["site_id"], {}).get("cases", []):
+            identity = record["url"], record["raw_sha256"]
+            prior = cases.get(identity, {})
+            reasons = {**prior.get("reasons", {}), **record["reasons"]}
+            for reason in record["recovered"]:
+                reasons.pop(reason, None)
+            recovered = set(prior.get("recovered", ())) | set(record["recovered"])
+            cases[identity] = {
+                **record,
+                "targets": {
+                    **prior.get("targets", {}),
+                    **{
+                        key: value
+                        for key, value in record["targets"].items()
+                        if value != "unknown" or key not in prior.get("targets", {})
+                    },
+                },
+                "reasons": reasons,
+                "recovered": sorted(recovered - reasons.keys()),
+                "retry": prior.get("retry", False) or record["retry"],
+            }
+    rows = list(cases.values())
+    counts = [entry.get("checked_count") for entry in sites.values()]
+    return {
+        "status": (
+            "checked"
+            if sites and all(entry.get("status") == "checked" for entry in sites.values())
+            else "partial"
+        ),
+        "checked_count": (
+            sum(count for count in counts if type(count) is int)
+            if any(type(count) is int for count in counts)
+            else None
+        ),
+        "unknown_sites": [
+            site for site, entry in sites.items() if entry.get("status") != "checked"
+        ],
+        "open_count": sum(len(row["reasons"]) for row in rows),
+        "recovered_count": sum(len(row["recovered"]) for row in rows),
+        "awaiting_confirmation_count": sum(bool(row.get("awaiting_confirmation")) for row in rows),
+        "pending_retries": quality.get("pending_retries"),
+        "cases": rows,
     }
 
 
@@ -3887,6 +3950,114 @@ def _executive_summary(report: dict[str, Any], language: str = "zh") -> list[str
         ),
     ]
     return summary
+
+
+def _render_collection_quality(quality, language):
+    lines = ["", _text(language, "## 采集质量复核", "## Collection quality checks"), ""]
+    status = quality.get("status")
+    if status in {"unknown", "not_run", None}:
+        lines.append(
+            _text(language, "本次质检未执行。", "Quality checks did not run.")
+            if status == "not_run"
+            else _text(
+                language,
+                "未见本次质检回执，执行结果未知。",
+                "No current quality receipt. Results are unknown.",
+            )
+        )
+        return lines
+    if quality.get("checked_count") is None:
+        lines.append(
+            _text(
+                language,
+                "本次质检未取得可核实结果。",
+                "No verified quality check results were received.",
+            )
+        )
+    else:
+        count, opened, restored = (
+            quality[key] for key in ("checked_count", "open_count", "recovered_count")
+        )
+        lines.append(
+            _text(
+                language,
+                f"已核查 {count} 次。发现 {opened} 项异常，确认恢复 {restored} 项。",
+                f"{count} checks completed. {opened} issues found and {restored} recoveries confirmed.",
+            )
+        )
+    if quality.get("unknown_sites"):
+        names = ", ".join(_site_label(site, language) for site in quality["unknown_sites"])
+        lines.append(
+            _text(language, f"质检覆盖待确认：{names}。", f"Quality coverage pending for {names}.")
+        )
+    if quality.get("pending_retries"):
+        pending = quality["pending_retries"]
+        lines.append(
+            _text(
+                language,
+                f"仍有 {pending} 个原件版本待复核。",
+                f"{pending} original versions await another check.",
+            )
+        )
+    if quality.get("awaiting_confirmation_count"):
+        count = quality["awaiting_confirmation_count"]
+        lines.append(
+            _text(
+                language,
+                f"本次有 {count} 个原件版本待确认。",
+                f"{count} original versions still need confirmation in this run.",
+            )
+        )
+    reasons = {
+        "missing_markdown": ("正文缺失", "Missing body"),
+        "garbled_markdown": ("正文疑似乱码", "Likely garbled body"),
+        "classification_date_not_public": (
+            "分类日期未公开",
+            "Classification date absent from public detail",
+        ),
+        "html_header_missing": ("网页页头缺日期", "Missing web header date"),
+        "cover_date_unconfirmed": ("封面日期待核", "Unconfirmed cover date"),
+    }
+    statuses = {
+        "confirmed": ("已回读", "Read back"),
+        "original_pending": ("原件待确认", "Original pending"),
+        "identity_conflict": ("版本冲突", "Version conflict"),
+        "markdown_differs": ("正文版本不同", "Body differs"),
+        "publication_date_missing": ("公开日期为空", "Public date absent"),
+        "not_applicable": ("不适用", "Not applicable"),
+        "unknown": ("未知", "Unknown"),
+    }
+    if quality["cases"]:
+        lines.extend(
+            [
+                "",
+                _text(
+                    language,
+                    "| 原件及版本 | 异常或恢复 | 国内 | 海外 |",
+                    "| Original and version | Issue or recovery | China | Overseas |",
+                ),
+                "| --- | --- | --- | --- |",
+            ]
+        )
+    for row in quality["cases"][:8]:
+        index = 0 if language == "zh" else 1
+        original = _escape_cell(f"{row['title']} (Hub {row['version_id'] or '—'})")
+        state = [reasons.get(key, (key, key))[index] for key in row["reasons"]]
+        state.extend(
+            _text(language, f"已恢复：{labels[0]}", f"Recovered: {labels[1]}")
+            for key in row["recovered"]
+            for labels in (reasons.get(key, (key, key)),)
+        )
+        if row["retry"]:
+            state.append(_text(language, "已复核", "Retried"))
+        if row.get("awaiting_confirmation"):
+            state.append(_text(language, "待确认", "Awaiting confirmation"))
+        china, overseas = (
+            statuses.get(row["targets"].get(target), statuses["unknown"])[index]
+            for target in ("china", "overseas")
+        )
+        lines.append(f"| {original} | {_escape_cell(', '.join(state))} | {china} | {overseas} |")
+    return lines
 
 
 def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
@@ -4868,6 +5039,7 @@ def render_markdown(report: dict[str, Any], language: str = "zh") -> str:
                 ),
             ]
         )
+    lines.extend(_render_collection_quality(report.get("collection_quality", {}), language))
     lines.extend(
         [
             "",

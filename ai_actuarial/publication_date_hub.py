@@ -1,5 +1,6 @@
 """Append-only Hub feed for evidence bound to archived originals."""
 
+import hashlib
 import json
 from contextlib import closing
 
@@ -186,12 +187,22 @@ def backfill_original_dates(
     limit=100,
     version_ids=(),
     apply=False,
+    expected_preview=None,
 ):
     """Review one ordered page or explicit version selection, then optionally append its findings."""
     if after < 0 or not 1 <= limit <= 100 or len(version_ids) > limit:
         raise ValueError(
             "date backfill requires a nonnegative cursor and a limit of 1–100 versions"
         )
+    guards = None
+    if expected_preview is not None:
+        if not apply or expected_preview.get("mode") != "preview":
+            raise ValueError("applying dates with a preview requires the original preview output")
+        guards = {
+            entry["source_version"]["version_id"]: entry for entry in expected_preview["versions"]
+        }
+        if not guards or set(guards) != set(version_ids):
+            raise ValueError("date preview must match the explicitly selected version IDs")
     output = {
         "schema_version": 1,
         "mode": "apply" if apply else "preview",
@@ -237,12 +248,34 @@ def backfill_original_dates(
                 finding = prior
             if prior and "operator_publication_date" in prior:
                 finding["operator_publication_date"] = prior["operator_publication_date"]
+            before = _date_fingerprint(prior)
+            candidate = _date_fingerprint(finding)
+            disposition = "kept" if prior == finding else "changed"
+            if raw is None:
+                disposition = "pending"
+            if guards is not None:
+                expected = guards[version_id]
+                if (
+                    expected["source_version"] != finding["source_version"]
+                    or expected["candidate_sha256"] != candidate
+                    or before not in {candidate, expected["previous_sha256"]}
+                ):
+                    disposition = "conflict"
             extraction = finding["extraction"]
             own = [fact for fact in extraction["evidence"] if fact["scope"] == "original"]
             dates = date_decision(own, extraction["reason"])
             if registered := operator_publication_decision(finding):
                 dates["publication"] = registered
-            output["versions"].append({**finding, "archive_status": status, "dates": dates})
+            output["versions"].append(
+                {
+                    **finding,
+                    "archive_status": status,
+                    "dates": dates,
+                    "previous_sha256": before,
+                    "candidate_sha256": candidate,
+                    "disposition": disposition,
+                }
+            )
             output["pending"].extend(
                 pending_report_date_subjects(finding, _report_bindings(cursor, finding))
             )
@@ -260,8 +293,19 @@ def backfill_original_dates(
                             **({"evidence": decision["evidence"]} if decision["evidence"] else {}),
                         }
                     )
-            if apply:
+            if disposition == "conflict":
+                output["pending"].append(
+                    {
+                        **finding["source_version"],
+                        "reason": "date_preview_state_changed",
+                    }
+                )
+            if apply and disposition != "conflict" and (guards is None or raw is not None):
                 output["changed"] += int(_append(cursor, finding))
         if apply:
             connection.commit()
     return output
+
+
+def _date_fingerprint(finding):
+    return hashlib.sha256(hub._canonical_json(finding).encode("utf-8")).hexdigest()

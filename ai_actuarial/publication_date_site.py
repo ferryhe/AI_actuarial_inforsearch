@@ -1,6 +1,7 @@
 """Verify the Hub date feed against originals held by this serving site."""
 
 import hashlib
+import json
 import re
 
 from .publication_dates import (
@@ -10,9 +11,11 @@ from .publication_dates import (
     markdown_quote_dates_report,
     normalize_date,
     operator_publication_decision,
+    original_date_title_matches,
     pending_date_decisions,
     pending_report_date_subjects,
     report_date_bindings,
+    reviewed_catalog_publication_date,
     select_original_date_title,
 )
 from .report_material_site import LEGACY_URL_FIRST_SEEN, _catalog_version, _digest, _json, _positive
@@ -140,7 +143,8 @@ def apply_date_projection(payload, *, storage_factory=None):
                         raise ValueError("conflicting replayed Hub original date revision")
                     if multiple is True:
                         storage._conn.execute(
-                            "UPDATE original_date_events SET hub_multiple_versions = TRUE WHERE revision = ?",
+                            "UPDATE original_date_events SET hub_multiple_versions = TRUE WHERE revision = ? "
+                            "AND hub_multiple_versions IS DISTINCT FROM TRUE",
                             (revision,),
                         )
                     continue
@@ -189,7 +193,7 @@ def apply_date_projection(payload, *, storage_factory=None):
             bindings = (
                 _report_bindings(storage, event)
                 if status == "verified"
-                and (not local or _title(local["title"] or "") == _title(event["title"]))
+                and (not local or original_date_title_matches(event, local["title"]))
                 else {}
             )
             pending.extend(pending_report_date_subjects(event, bindings))
@@ -222,6 +226,11 @@ def apply_date_projection(payload, *, storage_factory=None):
             "target": target,
             "date_revision": current,
             "pending_dates": pending,
+            **(
+                {"quality_readback": _quality_readback(storage, payload["quality_versions"])}
+                if payload.get("quality_versions")
+                else {}
+            ),
             **(
                 {
                     "pending_dates_next_after_version": reviewed_page[99][0]["source_version"][
@@ -269,7 +278,7 @@ def _bound_fact(event, fact, describes, *, relation=None):
     }
 
 
-def _existing_markdown_fact(storage, local, identity, *, is_pdf):
+def _existing_markdown_fact(storage, local, identity, *, is_pdf, exact_catalog=False):
     if not local:
         return []
     enrichment = (local.get("bilingual_metadata") or {}).get("hub_enrichment") or {}
@@ -285,7 +294,11 @@ def _existing_markdown_fact(storage, local, identity, *, is_pdf):
     quote, value = fact.get("evidence"), fact.get("value")
     if (
         (local["url"], local["sha256"]) == (identity["url"], identity["sha256"])
-        and _catalog_version(storage, identity["url"], identity["sha256"]) == identity["version_id"]
+        and (
+            exact_catalog
+            or _catalog_version(storage, identity["url"], identity["sha256"])
+            == identity["version_id"]
+        )
         and fact.get("semantic") == "publication"
         and isinstance(quote, str)
         and quote.strip()
@@ -329,7 +342,9 @@ def _current_local(storage, identity):
     return None
 
 
-def _markdown_facts(storage, local, identity, frozen_dates, *, original_kind=None):
+def _markdown_facts(
+    storage, local, identity, frozen_dates, *, original_kind=None, exact_catalog=False
+):
     url = identity["url"]
     frozen_version = _snapshot_member_version(frozen_dates, url) == identity["version_id"]
     is_pdf = original_kind == "pdf"
@@ -337,7 +352,9 @@ def _markdown_facts(storage, local, identity, frozen_dates, *, original_kind=Non
         source = local or (storage.get_blob(identity["sha256"]) if frozen_version else None)
         media = ((source or {}).get("content_type") or "").partition(";")[0].strip().lower()
         is_pdf = media == "application/pdf"
-    facts = _existing_markdown_fact(storage, local, identity, is_pdf=is_pdf)
+    facts = _existing_markdown_fact(
+        storage, local, identity, is_pdf=is_pdf, exact_catalog=exact_catalog
+    )
     if not frozen_version:
         return facts
     public_identity = public_version(identity)
@@ -468,7 +485,15 @@ def _report_facts(storage, event, *, snapshot=None, frozen_dates=None):
 
 
 def version_date_decision(
-    storage, event, status, *, local=None, material=False, snapshot=None, frozen_dates=None
+    storage,
+    event,
+    status,
+    *,
+    local=None,
+    material=False,
+    snapshot=None,
+    frozen_dates=None,
+    exact_catalog=False,
 ):
     if not event or status == "local_version_conflict":
         return date_decision([], status)
@@ -482,7 +507,7 @@ def version_date_decision(
     extraction = event["extraction"]
     if extraction["reason"] in {"original_title_ambiguous", "original_page_identity_conflict"}:
         return date_decision([], extraction["reason"])
-    title_disagrees = local and _title(local.get("title") or "") != _title(event["title"])
+    title_disagrees = local and not original_date_title_matches(event, local.get("title"))
     if title_disagrees or extraction["reason"] == "original_title_or_url_unconfirmed":
         if any(
             re.search(r"\b(?:chinese|translation|translated)\b|译[文本]|中文版", title, re.I)
@@ -493,12 +518,22 @@ def version_date_decision(
             return date_decision([], "local_title_unconfirmed")
         return date_decision(
             _markdown_facts(
-                storage, local, identity, frozen_dates, original_kind=extraction["kind"]
+                storage,
+                local,
+                identity,
+                frozen_dates,
+                original_kind=extraction["kind"],
+                exact_catalog=exact_catalog,
             ),
             extraction["reason"],
         )
     facts = _markdown_facts(
-        storage, local, identity, frozen_dates, original_kind=extraction["kind"]
+        storage,
+        local,
+        identity,
+        frozen_dates,
+        original_kind=extraction["kind"],
+        exact_catalog=exact_catalog,
     )
     if status != "verified":
         return date_decision(facts, status)
@@ -510,6 +545,129 @@ def version_date_decision(
     if material:
         facts += _report_facts(storage, event, snapshot=snapshot, frozen_dates=frozen_dates)
     return date_decision(facts, extraction["reason"], prioritize_sources=snapshot is None)
+
+
+def _dates_without_exact_event(has_history):
+    return date_decision([], "local_exact_version_unconfirmed") if has_history else None
+
+
+def _quality_readback(storage, identities):
+    if (
+        not isinstance(identities, list)
+        or len(identities) > 100
+        or any(
+            not (_positive(row["version_id"]) and _url(row["url"]) and _digest(row["sha256"]))
+            for row in identities
+        )
+    ):
+        raise ValueError("quality readback requires up to 100 exact original identities")
+    rows = storage._conn.execute(
+        """
+        WITH selected AS (
+          SELECT * FROM jsonb_to_recordset(CAST(? AS jsonb)) AS wanted(version_id bigint, url text, sha256 text)
+        )
+        SELECT wanted.version_id, f.url, f.sha256, f.title, f.published_time,
+               c.markdown_content, c.bilingual_metadata_json, e.payload, e.verification,
+               EXISTS (SELECT 1 FROM original_date_events h WHERE h.url = wanted.url),
+               EXISTS (
+                   SELECT 1 FROM report_material_versions m
+                   WHERE (m.version_id = wanted.version_id OR (m.url,m.sha256) = (wanted.url,wanted.sha256))
+                     AND (m.version_id,m.url,m.sha256) <> (wanted.version_id,wanted.url,wanted.sha256)
+                   UNION ALL
+                   SELECT 1 FROM report_material_binding_evidence b
+                   WHERE (b.version_id = wanted.version_id OR (b.url,b.sha256) = (wanted.url,wanted.sha256))
+                     AND ((b.version_id,b.url,b.sha256) <> (wanted.version_id,wanted.url,wanted.sha256)
+                          OR b.status = 'conflict')
+                   UNION ALL
+                   SELECT 1 FROM original_date_events d
+                   WHERE (d.version_id = wanted.version_id OR (d.url,d.sha256) = (wanted.url,wanted.sha256))
+                     AND (d.version_id,d.url,d.sha256) <> (wanted.version_id,wanted.url,wanted.sha256)
+               )
+        FROM selected wanted
+        LEFT JOIN files f ON (f.url,f.sha256) = (wanted.url,wanted.sha256)
+             AND f.deleted_at IS NULL AND COALESCE(f.local_path,'') <> ''
+        LEFT JOIN catalog_items c ON (c.file_url,c.sha256) = (f.url,f.sha256)
+        LEFT JOIN LATERAL (
+          SELECT d.payload,d.verification FROM original_date_events d
+          WHERE (d.version_id,d.url,d.sha256) = (wanted.version_id,wanted.url,wanted.sha256)
+          ORDER BY jsonb_exists(d.payload,'operator_publication_date') DESC,d.revision DESC LIMIT 1
+        ) e ON TRUE
+        """,
+        (json.dumps(identities),),
+    ).fetchall()
+    result = []
+    for (
+        version,
+        url,
+        sha,
+        title,
+        filed_date,
+        markdown,
+        metadata,
+        event,
+        status,
+        history,
+        conflict,
+    ) in rows:
+        if not url:
+            result.append({"version_id": version, "status": "original_pending"})
+            continue
+        packages = storage._decode_bilingual_metadata(metadata)
+        bound_version = (packages.get("hub_enrichment") or {}).get("content_version_id")
+        if (
+            conflict
+            or status == "local_version_conflict"
+            or (bound_version is not None and bound_version != version)
+        ):
+            result.append({"version_id": version, "status": "identity_conflict"})
+            continue
+        if event and status in {
+            None,
+            "local_exact_original_missing",
+            "local_original_unavailable",
+            "local_original_checksum_mismatch",
+        }:
+            result.append(
+                {
+                    "version_id": version,
+                    "status": "original_pending",
+                    "reason": status or "site_verification_pending",
+                }
+            )
+            continue
+        local = {
+            "title": title,
+            "url": url,
+            "sha256": sha,
+            "published_time": filed_date,
+            "bilingual_metadata": packages,
+            "markdown_content": markdown,
+        }
+        dates = (
+            version_date_decision(
+                storage,
+                event,
+                status,
+                local=local,
+                exact_catalog=bound_version == version,
+            )
+            if event
+            else _dates_without_exact_event(history)
+        )
+        public_date = (
+            dates["publication"].get("value") if dates else reviewed_catalog_publication_date(local)
+        )
+        result.append(
+            {
+                "version_id": version,
+                "status": "confirmed",
+                "publication_date": public_date,
+                "markdown_sha256": (
+                    hashlib.sha256(markdown.encode()).hexdigest() if markdown else None
+                ),
+            }
+        )
+    return result
 
 
 def _introduction_body_date(storage, page, material_id, *, page_title, page_language):
@@ -591,7 +749,7 @@ def site_file_date_projection(storage, local, *, material=False):
                         and bool(language)
                         and extraction["reason"]
                         not in {"original_title_ambiguous", "original_page_identity_conflict"}
-                        and _title(local.get("title") or "") == _title(event["title"])
+                        and original_date_title_matches(event, local.get("title"))
                     )
                 else:
                     page_proven = not _binding_conflict(storage, *page)
@@ -605,11 +763,11 @@ def site_file_date_projection(storage, local, *, material=False):
                     )
             return dates or date_decision([], "material_body_date_unconfirmed")
     if not event:
-        if not storage._conn.execute(
-            "SELECT 1 FROM original_date_events WHERE url = ? LIMIT 1", (local["url"],)
-        ).fetchone():
-            return None
-        return date_decision([], "local_exact_version_unconfirmed")
+        return _dates_without_exact_event(
+            storage._conn.execute(
+                "SELECT 1 FROM original_date_events WHERE url = ? LIMIT 1", (local["url"],)
+            ).fetchone()
+        )
     if "markdown_content" not in local:
         local = storage.get_file_with_catalog(local["url"])
     return version_date_decision(storage, event, status, local=local, material=material)

@@ -37,6 +37,8 @@ _DATE_FACT_SEMANTICS = {
     "revision_date": "revision",
     "document_version_date": "document_version",
 }
+_DERIVATIVE_PENDING_PIPELINE = "local-original-derivative-pending"
+_LIVE_MARKDOWN_SOURCE = "local-live-capture-v1"
 _AICT_NAME_ALIASES = {
     "actuarial institute of chinese taipei": "Actuarial Institute Of Chinese Taibei (AICT)",
     "actuarial institute of chinese taipei (aict)": "Actuarial Institute Of Chinese Taibei (AICT)",
@@ -363,7 +365,7 @@ def _clear_pending_index_refresh_kb(data_root: Path, target: str, kb_id: str) ->
 
 
 def _normalize_item(
-    item: dict[str, Any], target: str, approved_categories: list[str]
+    item: dict[str, Any], target: str, approved_categories: list[str], *, derivative: bool = False
 ) -> dict[str, Any]:
     url = item.get("url")
     raw_sha = str(item.get("raw_sha256") or "")
@@ -394,14 +396,16 @@ def _normalize_item(
         or hub_md_sha != expected_hub_sha
     ):
         raise ValueError("target item Hub Markdown binding digest mismatch")
-    if not isinstance(raw_b64, str):
-        raise ValueError("target item requires verified source bytes")
-    try:
-        raw = base64.b64decode(raw_b64, validate=True)
-    except (ValueError, base64.binascii.Error) as exc:
-        raise ValueError("target item source bytes are not valid base64") from exc
-    if not raw or len(raw) > MAX_ARTICLE_BYTES or _hash(raw) != raw_sha:
-        raise ValueError("target item source bytes do not match their digest")
+    raw = b""
+    if not derivative:
+        if not isinstance(raw_b64, str):
+            raise ValueError("target item requires verified source bytes")
+        try:
+            raw = base64.b64decode(raw_b64, validate=True)
+        except (ValueError, base64.binascii.Error) as exc:
+            raise ValueError("target item source bytes are not valid base64") from exc
+        if not raw or len(raw) > MAX_ARTICLE_BYTES or _hash(raw) != raw_sha:
+            raise ValueError("target item source bytes do not match their digest")
     packages = item.get("bilingual_metadata")
     if not isinstance(packages, dict) or set(packages) != {"zh", "en"}:
         raise ValueError("target item requires complete zh/en packages")
@@ -569,8 +573,10 @@ def _existing_is_current(storage: Any, item: dict[str, Any], kb_ids: list[str]) 
         return False
     if row.get("sha256") != item["raw_sha256"] or row.get("markdown_content") != item["markdown"]:
         return False
-    if item.get("published_time") is not None and row.get("published_time") != item.get(
-        "published_time"
+    if (
+        not item.get("requires_derivative_repair")
+        and item.get("published_time") is not None
+        and row.get("published_time") != item["published_time"]
     ):
         return False
     if item.get("source_site") is not None and row.get("source_site") != item["source_site"]:
@@ -650,6 +656,319 @@ def _existing_content_and_memberships_current(
         if membership is None:
             return False
     return True
+
+
+def _derivative_bindings(storage, url):
+    return {
+        kb_id: {"chunk_set_id": set_id, "binding_mode": mode, "markdown_sha256": digest}
+        for kb_id, set_id, mode, digest in storage._conn.execute(
+            "SELECT b.kb_id,b.chunk_set_id,b.binding_mode,s.markdown_hash "
+            "FROM kb_chunk_bindings b JOIN file_chunk_sets s USING (chunk_set_id) "
+            "WHERE b.file_url=? ORDER BY b.kb_id,b.chunk_set_id",
+            (url,),
+        ).fetchall()
+    }
+
+
+def _derivative_snapshot(storage, identity):
+    from ai_actuarial.api.services.files_write import _download_dir, resolve_local_original_path
+
+    url, digest, version = (identity[key] for key in ("url", "raw_sha256", "content_version_id"))
+    row = storage.get_file_with_catalog(url)
+    metadata = (row or {}).get("bilingual_metadata") or {}
+    enrichment = metadata.get("hub_enrichment") or {}
+    if (
+        not row
+        or row["sha256"] != digest
+        or row["deleted_at"]
+        or not row["local_path"]
+        or enrichment.get("content_version_id") != version
+        or row.get("category") != "AI"
+        or row.get("catalog_status") != "ok"
+    ):
+        raise ValueError("target does not have this active, Hub-bound AI original")
+    original = resolve_local_original_path(
+        row["local_path"], download_dir=_download_dir(data_root=storage.data_root)
+    )
+    if original.stat().st_size > MAX_ARTICLE_BYTES or _hash(original.read_bytes()) != digest:
+        raise ValueError("target original does not match its archived SHA-256")
+    markdown = row.get("markdown_content")
+    markdown_sha = _hash(markdown.encode("utf-8")) if isinstance(markdown, str) else None
+    if markdown_sha != enrichment.get("markdown_sha256") or not markdown_sha:
+        raise ValueError("target Markdown no longer matches its Hub binding")
+    pipeline = storage._conn.execute(
+        "SELECT pipeline_version FROM catalog_items WHERE file_url=? AND sha256=?", (url, digest)
+    ).fetchone()
+    if not pipeline:
+        raise ValueError("target catalog original binding no longer matches")
+    if any(
+        str(row.get(key) or "").casefold().startswith("manual")
+        for key in ("markdown_source", "catalog_version")
+    ) or str(pipeline[0] or "").casefold().startswith("manual"):
+        raise ValueError("target contains a manual catalog or Markdown correction")
+    anchors = {
+        key: row.get(key)
+        for key in (
+            "url",
+            "sha256",
+            "title",
+            "source_site",
+            "source_key",
+            "source_page_url",
+            "bytes",
+            "local_path",
+            "original_filename",
+            "first_seen",
+            "published_time",
+            "catalog_version",
+        )
+    }
+    guarded = {
+        **anchors,
+        "markdown_sha256": markdown_sha,
+        "bilingual_metadata": metadata,
+        "summary": row.get("summary"),
+        "keywords": row.get("keywords"),
+    }
+    return {
+        "fingerprint": _hash(_canonical_json(guarded).encode("utf-8")),
+        "file": {**anchors, "pipeline_version": pipeline[0]},
+        "markdown_sha256": markdown_sha,
+        "markdown_source": row.get("markdown_source"),
+        "markdown_updated_at": row.get("markdown_updated_at"),
+        "markdown_text_variant_id": enrichment.get("markdown_text_variant_id"),
+        "annotation_result_sha256": enrichment.get("result_sha256"),
+        "bilingual_metadata": metadata,
+        "catalog_summary": row.get("summary"),
+        "catalog_keywords": row.get("keywords"),
+        "bindings": _derivative_bindings(storage, url),
+        "ready_index_ids": dict(
+            storage._conn.execute(
+                "SELECT state.kb_id,state.index_version_id FROM kb_ready_index_state state "
+                "JOIN rag_kb_files member ON member.kb_id=state.kb_id WHERE member.file_url=?",
+                (url,),
+            ).fetchall()
+        ),
+        "ready_slots": [
+            {
+                "kb_id": kb_id,
+                "profile": profile,
+                "active_publication_id": active,
+                "previous_publication_id": previous,
+            }
+            for kb_id, profile, active, previous in storage._conn.execute(
+                "SELECT slot.kb_id,slot.profile,slot.active_publication_id,slot.previous_publication_id "
+                "FROM agentic_ready_slots slot JOIN rag_kb_files member ON member.kb_id=slot.kb_id "
+                "WHERE member.file_url=? ORDER BY slot.kb_id,slot.profile",
+                (url,),
+            ).fetchall()
+        ],
+    }
+
+
+def read_original_derivative(payload, *, storage_factory=None):
+    from ai_actuarial.storage import Storage
+
+    target = payload["target"]
+    if target not in {"china", "overseas"}:
+        raise ValueError("unknown original-derivative target")
+    with_storage = storage_factory or Storage.open_read_only
+    storage = with_storage()
+    try:
+        return {"target": target, "snapshot": _derivative_snapshot(storage, payload["identity"])}
+    finally:
+        storage.close()
+
+
+def _derivative_metadata(before, old_packages, item):
+    metadata = before["bilingual_metadata"]
+    serving = item["serving_metadata"]
+    updated = {
+        **metadata,
+        "hub_enrichment": {**metadata["hub_enrichment"], **serving["hub_enrichment"]},
+    }
+    for lang in ("zh", "en"):
+        old = old_packages[lang]
+        package = metadata[lang]
+        changes = {
+            key: serving[lang][key]
+            for key in ("title", "summary", "keywords")
+            if serving[lang][key] != old[key]
+        }
+        if any(package.get(key) != old[key] for key in changes):
+            raise ValueError("target localized metadata differs from the reviewed source fields")
+        updated[lang] = {**package, **changes}
+    summary = before["catalog_summary"]
+    if updated["en"]["summary"] != metadata["en"]["summary"]:
+        if summary not in {None, "", old_packages["en"]["summary"]}:
+            raise ValueError("target contains a separately edited catalog summary")
+        summary = updated["en"]["summary"]
+    return updated, summary
+
+
+def _apply_original_derivative(runtime, storage, knowledge_bases, target, item, proof):
+    from ai_actuarial.capacity import ensure_capacity
+    from ai_actuarial.report_material_site import _preserve_replaced_chunk_versions
+
+    url = item["url"]
+    before = proof["target_before"]
+    if before["file"]["url"] != url or before["file"]["sha256"] != item["raw_sha256"]:
+        raise ValueError("derivative preview does not name the selected target original")
+    metadata, summary = _derivative_metadata(before, proof["hub_bilingual_before"], item)
+    root = Path(runtime.data_root)
+    indexes = list(knowledge_bases)
+    articles = {(url, item["raw_sha256"])}
+    markdown_sha = item["markdown_sha256"]
+    previous_pipeline = before["file"]["pipeline_version"]
+    with storage.transaction(immediate=True):
+        if item.get("registry_version") is not None:
+            storage._conn.execute(
+                "SELECT pg_advisory_xact_lock_shared(hashtextextended(current_schema() || ':source_registry', 0))"
+            )
+        storage._lock_postgres_key("file", url)
+        storage._lock_postgres_key("file-binding", url)
+        _check_source_identity(storage, item)
+        current = _derivative_snapshot(storage, item)
+        pending = _read_pending_ready(root, target)
+        if any(pending.values()):
+            raise ValueError(
+                "target has unrelated native Ready work; resume that work before this repair"
+            )
+        if any(
+            not storage._conn.execute(
+                "SELECT 1 FROM rag_kb_files WHERE kb_id=? AND file_url=?", (kb_id, url)
+            ).fetchone()
+            for kb_id in indexes
+        ):
+            raise ValueError("target must already have the exact original in each serving KB")
+        if any(
+            current["file"].get(key) != value
+            for key, value in before["file"].items()
+            if key != "pipeline_version"
+        ):
+            raise ValueError("target original metadata changed after derivative preview")
+        applied = (
+            current["markdown_sha256"] == markdown_sha
+            and current["markdown_source"] == _LIVE_MARKDOWN_SOURCE
+            and current["file"]["pipeline_version"]
+            in {_DERIVATIVE_PENDING_PIPELINE, previous_pipeline}
+            and current["markdown_text_variant_id"] == item["markdown_text_variant_id"]
+            and current["bilingual_metadata"] == metadata
+            and current["catalog_summary"] == summary
+            and current["catalog_keywords"] == before["catalog_keywords"]
+        )
+        if not applied:
+            if (
+                current["fingerprint"] != before["fingerprint"]
+                or current["markdown_source"] != before["markdown_source"]
+                or current["file"]["pipeline_version"] != previous_pipeline
+                or current["bindings"] != before["bindings"]
+            ):
+                raise ValueError("target Markdown, catalog, or KB binding changed after preview")
+            ensure_capacity(path="/", operation="local_content_hub_original_derivative")
+            _preserve_replaced_chunk_versions(storage, url, item["raw_sha256"])
+            ok, reason = storage.update_file_markdown(url, item["markdown"], _LIVE_MARKDOWN_SOURCE)
+            if not ok:
+                raise RuntimeError(f"native Markdown update failed: {reason}")
+            storage.upsert_catalog_item(
+                {
+                    "url": url,
+                    "sha256": item["raw_sha256"],
+                    "category": "AI",
+                    "summary": summary,
+                    "keywords": before["catalog_keywords"],
+                    "bilingual_metadata": metadata,
+                },
+                pipeline_version=_DERIVATIVE_PENDING_PIPELINE,
+                status="ok",
+            )
+    ready, errors = {}, {}
+    for kb_id, kb in knowledge_bases.items():
+        try:
+            prior = before["bindings"].get(kb_id)
+            current_binding = _derivative_bindings(storage, url).get(kb_id)
+            bound = _derivative_binding_matches(current_binding, prior, markdown_sha)
+            if not bound and current_binding != prior:
+                raise ValueError("target has a different current KB binding after preview")
+            ready[kb_id] = (
+                _confirm_current_ready(storage, kb, articles, markdown_sha256=markdown_sha)
+                if bound
+                else None
+            )
+            if not ready[kb_id]:
+                _refresh_ready(
+                    runtime,
+                    storage,
+                    kb,
+                    [] if bound else [url],
+                    derivative={
+                        "markdown_sha256": markdown_sha,
+                        "bindings": before["bindings"],
+                    },
+                )
+        except Exception as exc:
+            errors[kb_id] = str(exc)
+    with storage.transaction(immediate=True):
+        storage._lock_postgres_key("file", url)
+        storage._lock_postgres_key("file-binding", url)
+        final = _derivative_snapshot(storage, item)
+        if (
+            final["markdown_sha256"] != markdown_sha
+            or final["bilingual_metadata"] != metadata
+            or final["markdown_source"] != _LIVE_MARKDOWN_SOURCE
+            or final["file"]["pipeline_version"]
+            not in {_DERIVATIVE_PENDING_PIPELINE, previous_pipeline}
+        ):
+            raise RuntimeError("target Markdown and metadata failed exact readback")
+        for kb_id, kb in knowledge_bases.items():
+            if kb_id in errors:
+                continue
+            if _derivative_binding_matches(
+                final["bindings"].get(kb_id), before["bindings"].get(kb_id), markdown_sha
+            ):
+                ready[kb_id] = _confirm_current_ready(
+                    storage, kb, articles, markdown_sha256=markdown_sha
+                )
+            else:
+                ready[kb_id] = None
+            if not ready[kb_id]:
+                errors[kb_id] = (
+                    "active Ready index does not confirm the repaired Markdown and binding mode"
+                )
+        if not errors and final["file"]["pipeline_version"] == _DERIVATIVE_PENDING_PIPELINE:
+            storage._conn.execute(
+                "UPDATE catalog_items SET pipeline_version=? "
+                "WHERE file_url=? AND sha256=? AND pipeline_version=?",
+                (previous_pipeline, url, item["raw_sha256"], _DERIVATIVE_PENDING_PIPELINE),
+            )
+            final["file"]["pipeline_version"] = previous_pipeline
+    return {
+        "schema_version": 1,
+        "target": target,
+        "failures": [],
+        "acknowledgements": [
+            {
+                "url": url,
+                "raw_sha256": item["raw_sha256"],
+                "content_version_id": item["content_version_id"],
+                "markdown_sha256": final["markdown_sha256"],
+                "metadata_fingerprint": item["metadata_fingerprint"],
+                "status": "already_current" if applied else "written",
+            }
+        ],
+        "ready_status": "failed" if errors else "succeeded",
+        "ready_error": errors or None,
+        "ready": ready,
+        "snapshot": final,
+    }
+
+
+def _derivative_binding_matches(current, before, markdown_sha):
+    return bool(
+        current
+        and current["markdown_sha256"] == markdown_sha
+        and current["binding_mode"] == (before or {}).get("binding_mode", "follow_latest")
+    )
 
 
 def _write_item(
@@ -759,6 +1078,8 @@ def _write_item_locked(
             False,
         )
 
+    if item.get("requires_derivative_repair"):
+        raise ValueError("this original requires its preview-bound derivative repair")
     existing_before_write = storage.get_file_with_catalog(item["url"])
     needs_chunks = not _existing_content_and_memberships_current(storage, item, kb_ids)
     serving_metadata = item["serving_metadata"]
@@ -899,7 +1220,7 @@ def _write_item_locked(
         # exact URL is reactivated; unrelated retired files remain untouched.
         storage._conn.execute("UPDATE files SET deleted_at = NULL WHERE url = ?", (item["url"],))
         ok, reason = storage.update_file_markdown(
-            item["url"], item["markdown"], "local-live-capture-v1"
+            item["url"], item["markdown"], _LIVE_MARKDOWN_SOURCE
         )
         if not ok:
             raise RuntimeError(f"native Markdown upsert failed: {reason}")
@@ -994,7 +1315,9 @@ def _wait_task(runtime: Any, task_id: str, *, timeout_seconds: int = 21600) -> d
     raise TimeoutError("native task did not finish before the bounded wait expired")
 
 
-def _refresh_ready(runtime: Any, storage: Any, kb: Any, file_urls: list[str]) -> dict[str, Any]:
+def _refresh_ready(
+    runtime: Any, storage: Any, kb: Any, file_urls: list[str], *, derivative: dict | None = None
+) -> dict[str, Any]:
     from ai_actuarial.rag.kb_index import resolve_kb_bound_chunks
 
     # Reuse the configured chunk profile, chunk sets and server embedding identity.
@@ -1006,11 +1329,15 @@ def _refresh_ready(runtime: Any, storage: Any, kb: Any, file_urls: list[str]) ->
                 "files": [
                     {
                         "file_url": url,
-                        "markdown_hash": hashlib.sha256(
-                            str(storage.get_file_with_catalog(url)["markdown_content"]).encode(
-                                "utf-8"
+                        "markdown_hash": (
+                            derivative["markdown_sha256"]
+                            if derivative
+                            else _hash(
+                                str(storage.get_file_with_catalog(url)["markdown_content"]).encode(
+                                    "utf-8"
+                                )
                             )
-                        ).hexdigest(),
+                        ),
                     }
                     for url in file_urls
                 ],
@@ -1055,24 +1382,51 @@ def _refresh_ready(runtime: Any, storage: Any, kb: Any, file_urls: list[str]) ->
         )
         _wait_task(runtime, embed_id)
         for row in chunk_sets:
-            result = storage.bind_chunk_set_to_kb(
-                kb_id=kb.kb_id,
-                file_url=str(row["file_url"]),
-                chunk_set_id=str(row["chunk_set_id"]),
-                bound_by="local-actuarial-flow",
-                binding_mode="follow_latest",
-            )
+            mode = "follow_latest"
+            file_url = str(row["file_url"])
+            if derivative:
+                with storage.transaction(immediate=True):
+                    storage._lock_postgres_key("file", file_url)
+                    storage._lock_postgres_key("file-binding", file_url)
+                    current = _derivative_bindings(storage, file_url).get(kb.kb_id)
+                    previous = derivative["bindings"].get(kb.kb_id)
+                    if current != previous:
+                        raise ValueError("target chunk binding changed after derivative preview")
+                    current_markdown = storage.get_file_with_catalog(file_url)["markdown_content"]
+                    if (
+                        _hash((current_markdown or "").encode("utf-8"))
+                        != derivative["markdown_sha256"]
+                    ):
+                        raise ValueError("target Markdown changed before derivative chunk binding")
+                    if previous:
+                        mode = previous["binding_mode"]
+                    result = storage.bind_chunk_set_to_kb(
+                        kb_id=kb.kb_id,
+                        file_url=file_url,
+                        chunk_set_id=str(row["chunk_set_id"]),
+                        bound_by="local-actuarial-flow",
+                        binding_mode=mode,
+                    )
+            else:
+                result = storage.bind_chunk_set_to_kb(
+                    kb_id=kb.kb_id,
+                    file_url=file_url,
+                    chunk_set_id=str(row["chunk_set_id"]),
+                    bound_by="local-actuarial-flow",
+                    binding_mode=mode,
+                )
             if result.get("kb_id") != kb.kb_id or result.get("file_url") != row["file_url"]:
                 raise RuntimeError("native KB chunk binding was not confirmed")
             if (
                 result.get("chunk_set_id") != row.get("chunk_set_id")
-                or result.get("binding_mode") != "follow_latest"
+                or result.get("binding_mode") != mode
             ):
                 raise RuntimeError("native KB chunk binding readback does not match the source set")
         # Once every requested URL is bound to its native, profile-specific
         # chunk set, a Ready-only retry can safely rebuild the full index
         # without repeating chunk or embedding work.
-        _clear_pending_ready_for_kb(Path(runtime.data_root), kb.kb_id, file_urls)
+        if derivative is None:
+            _clear_pending_ready_for_kb(Path(runtime.data_root), kb.kb_id, file_urls)
 
     snapshot = resolve_kb_bound_chunks(storage, kb.kb_id)
     if not snapshot.get("binding_snapshot_fingerprint"):
@@ -1108,7 +1462,7 @@ def _refresh_ready(runtime: Any, storage: Any, kb: Any, file_urls: list[str]) ->
 
 
 def _confirm_current_ready(
-    storage: Any, kb: Any, articles: set[tuple[str, str]]
+    storage: Any, kb: Any, articles: set[tuple[str, str]], *, markdown_sha256: str | None = None
 ) -> dict[str, Any] | None:
     from ai_actuarial.agentic_rag.ready_data_builder import validate
     from ai_actuarial.agentic_rag.ready_data_tools import _read_jsonl
@@ -1136,7 +1490,7 @@ def _confirm_current_ready(
         placeholders = ", ".join("?" for _ in urls)
         rows = storage._conn.execute(
             f"""
-            SELECT DISTINCT sets.file_url, files.sha256
+            SELECT DISTINCT sets.file_url, files.sha256, sets.markdown_hash
             FROM kb_ready_index_state ready
             JOIN kb_index_versions version ON version.index_version_id = ready.index_version_id
             JOIN kb_index_items items ON items.index_version_id = ready.index_version_id
@@ -1152,6 +1506,8 @@ def _confirm_current_ready(
             (kb.kb_id, index_id, *urls),
         ).fetchall()
         if {(row[0], row[1]) for row in rows} != articles:
+            return None
+        if markdown_sha256 and any(row[2] != markdown_sha256 for row in rows):
             return None
     validation = _validate_recorded_ready_publication(
         active, validator=validate, allowed_output_root=str(_ready_data_root().resolve())
@@ -3292,6 +3648,20 @@ def apply_aict_source_label_normalization(
         storage.close()
 
 
+def _pending_derivative_identities(storage, urls):
+    scope = "AND c.file_url=ANY(?)" if urls else "LIMIT 1"
+    params = (
+        (_DERIVATIVE_PENDING_PIPELINE, sorted(urls)) if urls else (_DERIVATIVE_PENDING_PIPELINE,)
+    )
+    rows = storage._conn.execute(
+        "SELECT c.file_url,c.sha256 FROM catalog_items c "
+        "JOIN files f ON (f.url,f.sha256)=(c.file_url,c.sha256) "
+        "WHERE f.deleted_at IS NULL AND c.pipeline_version=? " + scope,
+        params,
+    ).fetchall()
+    return {(url, sha) for url, sha in rows}
+
+
 def apply_batch(
     payload: dict[str, Any],
     *,
@@ -3328,7 +3698,12 @@ def apply_batch(
     approved_categories = payload.get("approved_categories")
     if not isinstance(approved_categories, list) or not approved_categories:
         raise ValueError("target payload requires the current canonical category registry")
-    items = [_normalize_item(item, target, approved_categories) for item in raw_items]
+    items = [
+        _normalize_item(
+            item, target, approved_categories, derivative=bool(payload.get("original_derivative"))
+        )
+        for item in raw_items
+    ]
     if runtime_factory is None:
         from ai_actuarial.task_runtime import NativeTaskRuntime
 
@@ -3368,15 +3743,54 @@ def apply_batch(
             _check_source_identity(storage, item)
         manager = manager_factory(storage)
         knowledge_bases = _target_knowledge_bases(manager, target)
+        if proof := payload.get("original_derivative"):
+            if len(items) != 1 or not items[0].get("requires_derivative_repair"):
+                raise ValueError("one reviewed original derivative is required")
+            return _apply_original_derivative(
+                runtime, storage, knowledge_bases, target, items[0], proof
+            )
         from ai_actuarial.capacity import capacity_status
 
         capacity = capacity_status(path="/", threshold_percent=80.0)
         data_root = Path(runtime.data_root)
         pending_urls = _read_pending_ready(data_root, target)
+        queued_urls = {url for urls in pending_urls.values() for url in urls}
+        checked_urls = {url for url, _ in ready_checks}
+        requested_urls = queued_urls | checked_urls | {item["url"] for item in items}
+        derivative_originals = (
+            _pending_derivative_identities(storage, requested_urls)
+            if requested_urls or ready_pending
+            else set()
+        )
+        derivative_urls = {url for url, _ in derivative_originals}
+        # A normal arrival for a different original at this URL has its own binding.
+        derivative_urls.difference_update(
+            item["url"]
+            for item in items
+            if (item["url"], item["raw_sha256"]) not in derivative_originals
+        )
+        derivative_ready_blocked = bool(
+            derivative_urls & queued_urls
+            or derivative_originals & ready_checks
+            or (ready_pending and derivative_originals and not requested_urls)
+        )
+        ready_checks.difference_update(derivative_originals)
+        if derivative_ready_blocked and not (
+            queued_urls - derivative_urls or ready_checks or items
+        ):
+            ready_pending = False
         acknowledgements: list[dict[str, Any]] = []
         failures: list[dict[str, str]] = []
         metadata_ready_pending = False
         for item in items:
+            if (item["url"], item["raw_sha256"]) in derivative_originals:
+                failures.append(
+                    {
+                        "url": item["url"],
+                        "error": "original derivative requires its reviewed preview",
+                    }
+                )
+                continue
             was_pending = any(item["url"] in urls for urls in pending_urls.values())
             already_current = _existing_is_current(storage, item, list(knowledge_bases))
             content_current = _existing_content_and_memberships_current(
@@ -3418,7 +3832,10 @@ def apply_batch(
         ready: dict[str, Any] = {}
         ready_errors: dict[str, str] = {}
         ready_evidence: dict[str, list[str]] = {}
-        if not any(pending_urls.values()) and not metadata_ready_pending:
+        if (
+            not any(set(urls) - derivative_urls for urls in pending_urls.values())
+            and not metadata_ready_pending
+        ):
             articles = (
                 ready_checks
                 if ready_pending
@@ -3432,7 +3849,7 @@ def apply_batch(
         if not ready:
             builder = ready_builder or _refresh_ready
             for kb_id, kb in knowledge_bases.items():
-                urls = list(dict.fromkeys(pending_urls.get(kb_id, [])))
+                urls = [url for url in pending_urls.get(kb_id, []) if url not in derivative_urls]
                 if not urls and not ready_pending and not metadata_ready_pending:
                     continue
                 try:
@@ -3449,6 +3866,11 @@ def apply_batch(
                 }
                 for kb_id, publication in confirmed.items():
                     ready[kb_id]["confirmed_publication"] = publication
+        if derivative_ready_blocked:
+            for kb_id in knowledge_bases:
+                ready_errors.setdefault(
+                    kb_id, "original derivative Ready requires its reviewed preview"
+                )
         ready_ok = bool(ready) and not ready_errors
         ready_status = "succeeded" if ready_ok else ("failed" if ready_errors else "not_required")
         pending_after = _read_pending_ready(data_root, target)
@@ -4904,6 +5326,8 @@ def main() -> int:
             from ai_actuarial.publication_date_site import apply_date_projection
 
             result = apply_date_projection(payload)
+        elif isinstance(payload, dict) and payload.get("operation") == "read_original_derivative":
+            result = read_original_derivative(payload)
         elif (
             isinstance(payload, dict)
             and payload.get("operation") == "read_catalog_material_receipts"
