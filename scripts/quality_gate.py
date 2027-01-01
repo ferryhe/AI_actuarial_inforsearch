@@ -7,15 +7,13 @@ import argparse
 import codecs
 import io
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Sequence
 
 SOURCE_PATHS = ("ai_actuarial", "scripts", "tests", "config")
-BLACK_LINE = re.compile(r"^would reformat (.+)$")
-ISORT_LINE = re.compile(r"^ERROR: (.+?) Imports are incorrectly sorted and/or formatted\.$")
+RUFF_PATHS = (*SOURCE_PATHS, "doc_to_md", ".agents/skills/local-actuarial-flow/scripts")
 
 
 def _normalize_path(raw_path: str, root: Path) -> str:
@@ -27,26 +25,6 @@ def _normalize_path(raw_path: str, root: Path) -> str:
         return path.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return normalized_raw
-
-
-def parse_black_output(output: str, root: Path) -> list[str]:
-    return sorted(
-        {
-            _normalize_path(match.group(1), root)
-            for line in output.splitlines()
-            if (match := BLACK_LINE.match(line.strip()))
-        }
-    )
-
-
-def parse_isort_output(output: str, root: Path) -> list[str]:
-    return sorted(
-        {
-            _normalize_path(match.group(1), root)
-            for line in output.splitlines()
-            if (match := ISORT_LINE.match(line.strip()))
-        }
-    )
 
 
 def parse_pylint_output(output: str, root: Path) -> list[str]:
@@ -75,7 +53,7 @@ def compare_violations(
 
 
 def update_baseline(baseline_path: Path, current: dict[str, Sequence[str]]) -> None:
-    """Remove resolved formatting violations without accepting new ones."""
+    """Remove resolved Pylint violations without accepting new ones."""
     data = json.loads(baseline_path.read_text(encoding="utf-8"))
     tools = data.get("tools", {})
     for tool, violations in current.items():
@@ -121,21 +99,11 @@ def _run(
         return subprocess.CompletedProcess(command, process.wait(), "".join(output))
 
 
-def _format_scan(
-    root: Path,
-    module: str,
-    check_arg: str,
-    parser: Callable[[str, Path], list[str]],
-) -> tuple[list[str], str]:
-    result = _run(
-        [sys.executable, "-m", module, check_arg, *SOURCE_PATHS],
-        root,
-        echo_output=False,
-    )
+def _ruff(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    result = _run([sys.executable, "-m", "ruff", *args, *RUFF_PATHS], root)
     if result.returncode not in {0, 1}:
-        print(result.stdout, file=sys.stderr)
-        raise RuntimeError(f"{module} failed with exit code {result.returncode}")
-    return parser(result.stdout, root), result.stdout
+        raise RuntimeError(f"ruff {args[0]} failed with exit code {result.returncode}")
+    return result
 
 
 def _pylint_scan(root: Path) -> tuple[list[str], str]:
@@ -167,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--update-baseline",
         action="store_true",
-        help="remove resolved formatting violations; additions are always rejected",
+        help="remove resolved Pylint violations; additions are always rejected",
     )
     return parser
 
@@ -180,14 +148,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     pytest_result = None if args.static_only else _run([sys.executable, "-m", "pytest", "-q"], root)
     try:
-        black_violations, black_output = _format_scan(root, "black", "--check", parse_black_output)
-        isort_violations, isort_output = _format_scan(
-            root, "isort", "--check-only", parse_isort_output
-        )
-    except RuntimeError as exc:
-        print(f"quality gate error: {exc}", file=sys.stderr)
-        return 2
-    try:
+        lint = _ruff(root, "check")
+        formatting = _ruff(root, "format", "--check")
         pylint_violations, pylint_output = _pylint_scan(root)
     except RuntimeError as exc:
         print(f"quality gate error: {exc}", file=sys.stderr)
@@ -195,11 +157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     baseline_path = root / "quality-gate-baseline.json"
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))["tools"]
-    current = {
-        "black": black_violations,
-        "isort": isort_violations,
-        "pylint": pylint_violations,
-    }
+    current = {"pylint": pylint_violations}
     comparisons = {
         tool: compare_violations(violations, baseline[tool]) for tool, violations in current.items()
     }
@@ -207,6 +165,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     direct_failures = []
     if pytest_result is not None and pytest_result.returncode:
         direct_failures.append("pytest")
+    if lint.returncode:
+        direct_failures.append("ruff check")
+    if formatting.returncode:
+        direct_failures.append("ruff format")
     if args.update_baseline and not direct_failures:
         try:
             update_baseline(baseline_path, current)
@@ -243,10 +205,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     for tool, (new, stale) in comparisons.items()
                 ],
                 "",
-                "Black output:",
-                black_output,
-                "Isort output:",
-                isort_output,
+                "Ruff check output:",
+                lint.stdout,
+                "Ruff format output:",
+                formatting.stdout,
                 "Pylint output:",
                 pylint_output,
                 *(["Pytest output:", pytest_result.stdout] if pytest_result is not None else []),

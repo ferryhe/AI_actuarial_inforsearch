@@ -144,7 +144,7 @@ class IndexingPipeline:
                 )
                 break
             try:
-                self._log_progress(f"Indexing file {i+1}/{len(file_urls)}", i + 1, len(file_urls))
+                self._log_progress(f"Indexing file {i + 1}/{len(file_urls)}", i + 1, len(file_urls))
 
                 # Check if already indexed and not forcing reindex
                 if not force_reindex and not self._needs_indexing(kb_id, file_url):

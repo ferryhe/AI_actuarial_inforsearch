@@ -7,9 +7,9 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
-from config.settings import get_settings, PROJECT_ROOT
-from doc_to_md.utils.hardware import ensure_docling_accelerator_env
+from config.settings import PROJECT_ROOT, get_settings
 from doc_to_md.engines.base import Engine, EngineResponse
+from doc_to_md.utils.hardware import ensure_docling_accelerator_env
 
 
 class DoclingEngine(Engine):
@@ -102,4 +102,3 @@ class DoclingEngine(Engine):
             raise RuntimeError("Docling did not return a document object.")
         markdown = document.export_to_markdown()
         return EngineResponse(markdown=markdown, model=self.model)
-

@@ -34,7 +34,7 @@ try:
     from curl_cffi import CurlOpt as _CurlOpt
 
     _CURL_CFFI_AVAILABLE = True
-except ImportError:  # pragma: no cover - requirements.txt installs curl_cffi
+except ImportError:  # pragma: no cover - curl_cffi is a runtime dependency
     _CurlOpt = None  # type: ignore[assignment]
     _curl_requests = None  # type: ignore[assignment]
     _CURL_CFFI_AVAILABLE = False

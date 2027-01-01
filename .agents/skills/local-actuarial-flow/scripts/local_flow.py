@@ -2509,7 +2509,9 @@ def _material_totals(intakes, actions, rounds, pending_targets=(), *, missing_le
                 else (
                     "partial"
                     if unrecorded and (recorded or rows)
-                    else "complete" if recorded else "not_recorded"
+                    else "complete"
+                    if recorded
+                    else "not_recorded"
                 )
             )
             for target, rows in intakes.items()
@@ -3589,7 +3591,9 @@ def _executive_summary(report: dict[str, Any], language: str = "zh") -> list[str
                     else (
                         "overseas"
                         if stage.startswith("overseas_")
-                        else "conversion" if stage == "conversion" else "other"
+                        else "conversion"
+                        if stage == "conversion"
+                        else "other"
                     )
                 )
             )

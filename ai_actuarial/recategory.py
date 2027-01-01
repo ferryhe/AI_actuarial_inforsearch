@@ -50,8 +50,7 @@ def _configured_categories() -> dict[str, list[str]]:
         raise RuntimeError("categories.yaml is missing; refusing to re-categorize") from exc
     if not isinstance(config, dict):
         raise RuntimeError(
-            "categories.yaml is malformed (expected a top-level mapping); "
-            "refusing to re-categorize"
+            "categories.yaml is malformed (expected a top-level mapping); refusing to re-categorize"
         )
     categories = config.get("categories")
     if categories is None:

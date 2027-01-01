@@ -644,9 +644,7 @@ def test_auto_long_failure_details_are_omitted_from_public_result(
     monkeypatch.setattr(
         NativeTaskRuntime,
         "_progress_callback",
-        lambda _self, _task_id: (
-            lambda _current, _total, message: progress_messages.append(message)
-        ),
+        lambda _self, _task_id: lambda _current, _total, message: progress_messages.append(message),
     )
     result = NativeTaskRuntime()._run_collection(
         "auto-long-failures",

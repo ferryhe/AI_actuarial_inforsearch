@@ -8,10 +8,10 @@ from pathlib import Path
 import pytest
 
 from scripts.quality_gate import (
+    RUFF_PATHS,
+    _ruff,
     _run,
     compare_violations,
-    parse_black_output,
-    parse_isort_output,
     parse_pylint_output,
     update_baseline,
 )
@@ -90,13 +90,15 @@ def test_run_captures_output_and_preserves_returncode_when_echo_is_disabled(
     assert runner_output.count("captured stderr") == 1
 
 
-def test_formatter_output_is_normalized_to_repository_paths(tmp_path: Path) -> None:
-    python_file = tmp_path / "pkg" / "module.py"
-    black_output = "would reformat pkg\\module.py\n"
-    isort_output = f"ERROR: {python_file} Imports are incorrectly sorted and/or formatted.\n"
-
-    assert parse_black_output(black_output, tmp_path) == ["pkg/module.py"]
-    assert parse_isort_output(isort_output, tmp_path) == ["pkg/module.py"]
+@pytest.mark.parametrize("args", [("check",), ("format", "--check")])
+def test_ruff_reports_violations_without_modifying_source(tmp_path: Path, args) -> None:
+    for directory in RUFF_PATHS:
+        (tmp_path / directory).mkdir(parents=True)
+    source = tmp_path / "ai_actuarial/example.py"
+    original = "x=undefined_name\n"
+    source.write_text(original, encoding="utf-8")
+    assert _ruff(tmp_path, *args).returncode == 1
+    assert source.read_text(encoding="utf-8") == original
 
 
 def test_pylint_output_uses_path_message_and_symbol_identity(tmp_path: Path) -> None:
@@ -121,16 +123,16 @@ def test_pylint_output_uses_path_message_and_symbol_identity(tmp_path: Path) -> 
 def test_quality_baseline_is_exact_and_shrink_only(tmp_path: Path) -> None:
     baseline_path = tmp_path / "quality-gate-baseline.json"
     baseline_path.write_text(
-        json.dumps({"version": 1, "tools": {"black": ["old.py"], "isort": [], "pylint": []}}),
+        json.dumps({"version": 1, "tools": {"pylint": ["old.py"]}}),
         encoding="utf-8",
     )
 
     assert compare_violations([], ["old.py"]) == ([], ["old.py"])
-    update_baseline(baseline_path, {"black": [], "isort": [], "pylint": []})
-    assert json.loads(baseline_path.read_text(encoding="utf-8"))["tools"]["black"] == []
+    update_baseline(baseline_path, {"pylint": []})
+    assert json.loads(baseline_path.read_text(encoding="utf-8"))["tools"]["pylint"] == []
 
-    with pytest.raises(ValueError, match="would grow black"):
+    with pytest.raises(ValueError, match="would grow pylint"):
         update_baseline(
             baseline_path,
-            {"black": ["new.py"], "isort": [], "pylint": []},
+            {"pylint": ["new.py"]},
         )

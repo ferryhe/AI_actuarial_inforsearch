@@ -1015,7 +1015,7 @@ def _html_evidence(raw, url, title, *, normalize_html_url=None):
                 (
                     parent
                     for parent in lineage
-                    if _BYLINE.search(f'{parent.get("class", "")} {parent.get("id", "")}')
+                    if _BYLINE.search(f"{parent.get('class', '')} {parent.get('id', '')}")
                 ),
                 None,
             )
@@ -1050,7 +1050,7 @@ def _html_evidence(raw, url, title, *, normalize_html_url=None):
                     continue
             if machine_attribute:
                 marker = (
-                    f'{byline.get("class", "")} {byline.get("id", "")}'
+                    f"{byline.get('class', '')} {byline.get('id', '')}"
                     if byline is not None
                     else ""
                 )

@@ -20,15 +20,15 @@ def read_chat_sources() -> str:
 def test_chat_page_renders_citation_quote_fallback_and_retrieved_blocks():
     src = read_chat_sources()
 
-    assert (
-        "citation.quote" in src
-    ), "Chat citations should render quote fallback from native API responses"
-    assert (
-        "retrievedBlocks" in src
-    ), "Chat page should track retrieved blocks from the query response"
-    assert (
-        "res.data?.retrieved_blocks" in src
-    ), "Chat page should read top-level retrieved_blocks from the native chat query contract"
+    assert "citation.quote" in src, (
+        "Chat citations should render quote fallback from native API responses"
+    )
+    assert "retrievedBlocks" in src, (
+        "Chat page should track retrieved blocks from the query response"
+    )
+    assert "res.data?.retrieved_blocks" in src, (
+        "Chat page should read top-level retrieved_blocks from the native chat query contract"
+    )
     assert "Retrieved blocks" in src, "Chat page should render a retrieved blocks section"
 
 

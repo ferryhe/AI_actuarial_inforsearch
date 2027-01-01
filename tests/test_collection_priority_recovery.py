@@ -148,8 +148,7 @@ def test_collection_budget_pause_learns_enough_for_a_redirected_body(publisher):
     rebuilt = runtime._catalog_frontier(
         {
             "candidates": {
-                origin
-                + primary: {
+                origin + primary: {
                     "state": "queued",
                     "lane": "changed",
                     "generation": "archived",
@@ -1032,7 +1031,7 @@ def test_page_download_stays_a_general_file_after_catalog_rebuild(
                 + f'<a href="{REPORTS}ordinary.php?id=9">Download</a>'
                 + control.format(url=f"{REPORTS}archive.zip")
                 + f'<a href="{REPORTS}archive" download="data.zip">Download</a>'
-                + f'<nav>{control.format(url=REPORTS + "navigation")}</nav>'
+                + f"<nav>{control.format(url=REPORTS + 'navigation')}</nav>"
                 + control.format(url="https://outside.test/asset")
                 + control.format(url="/member-only/asset")
             ).encode(),
@@ -1054,8 +1053,7 @@ def test_page_download_stays_a_general_file_after_catalog_rebuild(
     assert retry["kind"] == "document" and not retry.get("expected_pdf")
     inventory = {
         "candidates": {
-            origin
-            + pdf: {
+            origin + pdf: {
                 "state": "queued",
                 "lane": "history",
                 "generation": "next-day",

@@ -539,36 +539,36 @@ def test_translation_keeps_source_quotes_and_rejects_new_unsupported_quotes():
     assert validate_english_output(json.dumps(result), source)
 
     repeated_saved_quote = json.loads(json.dumps(result))
-    repeated_saved_quote["sections"][0]["paragraphs"][
-        0
-    ] = "The authors describe it as a “low-cost feature engineering” method, a “low-cost feature engineering” method."
+    repeated_saved_quote["sections"][0]["paragraphs"][0] = (
+        "The authors describe it as a “low-cost feature engineering” method, a “low-cost feature engineering” method."
+    )
     with pytest.raises(ValueError, match="quote_mismatch"):
         validate_english_output(json.dumps(repeated_saved_quote), source)
 
     added_supported_quote = json.loads(json.dumps(result))
-    added_supported_quote["sections"][0]["paragraphs"][
-        0
-    ] = "The authors describe it as a “low-cost feature engineering” method and a “novel pipeline”."
+    added_supported_quote["sections"][0]["paragraphs"][0] = (
+        "The authors describe it as a “low-cost feature engineering” method and a “novel pipeline”."
+    )
     assert validate_english_output(json.dumps(added_supported_quote), source)
 
     dropped_quote = json.loads(json.dumps(result))
-    dropped_quote["sections"][0]["paragraphs"][
-        0
-    ] = "The authors describe it as a low-cost feature engineering method."
+    dropped_quote["sections"][0]["paragraphs"][0] = (
+        "The authors describe it as a low-cost feature engineering method."
+    )
     with pytest.raises(ValueError, match="quote_mismatch"):
         validate_english_output(json.dumps(dropped_quote), source)
 
     replaced_quote = json.loads(json.dumps(result))
-    replaced_quote["sections"][0]["paragraphs"][
-        0
-    ] = "The authors describe it as a “novel pipeline”."
+    replaced_quote["sections"][0]["paragraphs"][0] = (
+        "The authors describe it as a “novel pipeline”."
+    )
     with pytest.raises(ValueError, match="quote_mismatch"):
         validate_english_output(json.dumps(replaced_quote), source)
 
     unsupported_quote = json.loads(json.dumps(result))
-    unsupported_quote["sections"][0]["paragraphs"][
-        0
-    ] = "The authors describe it as a “miraculous” method."
+    unsupported_quote["sections"][0]["paragraphs"][0] = (
+        "The authors describe it as a “miraculous” method."
+    )
     with pytest.raises(ValueError, match="quote_mismatch"):
         validate_english_output(json.dumps(unsupported_quote), source)
 

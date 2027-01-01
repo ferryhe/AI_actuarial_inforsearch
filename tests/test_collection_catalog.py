@@ -348,13 +348,13 @@ def test_confirmed_hub_material_and_target_receipts_drive_the_catalog_week(tmp_p
     monkeypatch.setattr(
         runtime,
         "catalog_material_members",
-        lambda ids, db_url: (report_materials.catalog_material_members(ids, db_url, schema=schema)),
+        lambda ids, db_url: report_materials.catalog_material_members(ids, db_url, schema=schema),
     )
     read_original_dates = publication_date_hub.catalog_original_publications
     monkeypatch.setattr(
         publication_date_hub,
         "catalog_original_publications",
-        lambda ids, db_url: (read_original_dates(ids, db_url, schema=schema)),
+        lambda ids, db_url: read_original_dates(ids, db_url, schema=schema),
     )
     records = {}
     for url, raw, result in [(PAGE, page, page_result), (PDF, pdf, body_result)]:
@@ -1611,7 +1611,7 @@ def test_standalone_html_requires_exact_article_body_and_no_unresolved_attachmen
     markdown = f"# {title}\n\n" + "\n\n".join(prose)
     doc = (
         f'<html><head><link rel="canonical" href="{url}"></head>'
-        f'<body><main><h1>{title}</h1>{"".join(f"<p>{p}</p>" for p in prose)}{{attachment}}</main></body></html>'
+        f"<body><main><h1>{title}</h1>{''.join(f'<p>{p}</p>' for p in prose)}{{attachment}}</main></body></html>"
     )
     version = "18"
     relation = {

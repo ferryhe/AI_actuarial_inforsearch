@@ -103,7 +103,6 @@ class ScheduledCollector(BaseCollector):
                 progress_callback(0, total_sites, "Starting scheduled collection")
 
             for i, site_config in enumerate(site_configs):
-
                 # Wrapper for site-level progress to include site info
                 def site_progress(c, t, m):
                     if progress_callback:
@@ -111,7 +110,7 @@ class ScheduledCollector(BaseCollector):
                         # For now, let's show "Site X/Y: [Site Progress]"
                         # and pass the site's local progress numbers.
                         # The UI might fluctuate but at least it moves.
-                        prefix = f"[{i+1}/{total_sites}] {site_config.name}"
+                        prefix = f"[{i + 1}/{total_sites}] {site_config.name}"
                         progress_callback(c, t, f"{prefix}: {m}")
 
                 tools = {

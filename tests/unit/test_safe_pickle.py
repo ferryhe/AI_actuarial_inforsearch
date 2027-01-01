@@ -83,16 +83,7 @@ class TestSafeUnpickler:
         # Explicit regression test for builtins-based bypasses.
         # This payload references builtins.eval and attempts to apply it to "1+1".
         # SafeUnpickler should reject the global lookup before anything can execute.
-        malicious = (
-            b"\x80\x04"
-            b"\x8c\x08builtins\x94"
-            b"\x8c\x04eval\x94"
-            b"\x93\x94"
-            b"\x8c\x031+1\x94"
-            b"\x85\x94"
-            b"R"
-            b"."
-        )
+        malicious = b"\x80\x04\x8c\x08builtins\x94\x8c\x04eval\x94\x93\x94\x8c\x031+1\x94\x85\x94R."
 
         with pytest.raises(pickle.UnpicklingError):
             SafeUnpickler(io.BytesIO(malicious)).load()
@@ -122,14 +113,7 @@ class TestSafeUnpickler:
 
         # Pickle that would try to use builtins.__import__
         malicious = (
-            b"\x80\x04"
-            b"\x8c\x08builtins\x94"
-            b"\x8c\x09__import__\x94"
-            b"\x93\x94"
-            b"\x8c\x03os\x94"
-            b"\x85\x94"
-            b"R"
-            b"."
+            b"\x80\x04\x8c\x08builtins\x94\x8c\x09__import__\x94\x93\x94\x8c\x03os\x94\x85\x94R."
         )
 
         with pytest.raises(pickle.UnpicklingError):

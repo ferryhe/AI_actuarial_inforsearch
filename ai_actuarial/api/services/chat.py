@@ -4,7 +4,6 @@ import hashlib
 import importlib
 import json
 import logging
-import time
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -25,7 +24,7 @@ from ai_actuarial.api.deps import (
     restricted_kbs,
 )
 from ai_actuarial.chatbot.prompts import build_full_prompt
-from ai_actuarial.config import settings
+from ai_actuarial.config import settings as settings
 from ai_actuarial.kb_status import classify_kb_status
 from ai_actuarial.retrieval_indicators import (
     build_retrieval_indicators,
@@ -1786,7 +1785,9 @@ def _turn_metadata(
     sources = (
         raw_scope
         if isinstance(raw_scope, list)
-        else raw_sources if isinstance(raw_sources, list) else []
+        else raw_sources
+        if isinstance(raw_sources, list)
+        else []
     )
     if not sources and not isinstance(raw_scope, list) and payload.get("document_file_url"):
         sources = [payload]
@@ -1858,9 +1859,7 @@ def _retrieval_failure_error() -> ChatApiError:
 
 
 def _kb_unavailable_error() -> ChatApiError:
-    message = (
-        "The selected knowledge base is no longer available. " "Select another knowledge base."
-    )
+    message = "The selected knowledge base is no longer available. Select another knowledge base."
     return ChatApiError(
         message,
         status_code=409,
@@ -2854,7 +2853,9 @@ def query_chat(
                 status_code=(
                     422
                     if code == "CHAT_CONTEXT_TOO_LARGE"
-                    else 504 if code == "CHAT_PROVIDER_TIMEOUT" else 502
+                    else 504
+                    if code == "CHAT_PROVIDER_TIMEOUT"
+                    else 502
                 ),
                 payload={
                     "success": False,

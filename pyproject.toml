@@ -3,42 +3,119 @@ name = "ai_actuarial_inforsearch"
 version = "0.1.0"
 description = "Actuarial AI article/file discovery and archiving tool"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
+dependencies = [
+    # Core runtime
+    "fastapi>=0.115.0",
+    "python-multipart>=0.0.20",
+    "uvicorn>=0.30.0",
+    "itsdangerous>=2.2.0",
+    "pydantic-settings>=2.0.0",
+    "PyYAML>=6.0",
+    "requests>=2.31.0",
+    "curl_cffi>=0.7.0",
+    "schedule>=1.2.2",
+    "langdetect==1.0.9",
+
+    # Database and security
+    "psycopg2-binary>=2.9.0",
+    "cryptography>=41.0.0",
+
+    # Document and content extraction
+    "trafilatura>=1.9.0",
+    "pypdf>=6.0.0",
+    "python-docx>=1.2.0",
+    "python-pptx>=1.0.2",
+    "openpyxl>=3.1.5,<4",
+    "Pillow>=10.2.0",
+
+    # AI providers: ChatGPT/OpenAI-compatible and Mistral
+    "openai>=1.68.0",
+    "mistralai==1.12.4",
+    "tiktoken>=0.12.0",  # Required by the offline tokenizer warm-up.
+
+    # Markdown/OCR conversion engines for standard runtime
+    # System prerequisite: OpenDataLoader requires Java 11+ on PATH.
+    "opendataloader-pdf>=2.0.0",
+    "markitdown[pdf,docx,xlsx]>=0.1.3",
+    # Use Docling Slim to avoid Docling's heavyweight standard extras.
+    "docling-slim>=2.0.0",
+    # CPU PDF backend pieces; PDFs fall back to text extraction without the full model stack.
+    "docling-parse>=6.0.0",
+    "pypdfium2>=4.30.0",
+
+    # RAG/vector search dependencies
+    "faiss-cpu>=1.7.4",
+    "numpy>=1.24.0",
+    "tzdata; sys_platform == 'win32'",
+]
+
+[dependency-groups]
+symbols = ["vulture==2.16"]
+coverage = ["coverage>=7.10"]
+dev = [
+    {include-group = "symbols"},
+    {include-group = "coverage"},
+    "ruff>=0.15.12",
+    # Testing
+    "pytest>=8.0.0",
+    "pytest-cov>=4.1.0",
+    "pytest-mock>=3.12.0",
+    "packaging>=24.0",
+
+    # Code Quality
+    "mypy>=1.8.0",
+    "pylint==4.0.8",
+
+    # Security
+    "pip-audit>=2.6.0",
+    "bandit>=1.7.0",
+
+    # Pre-commit hooks
+    "pre-commit>=3.6.0",
+
+    # Documentation
+    "mkdocs>=1.5.0",
+    "mkdocs-material>=9.5.0",
+
+    # Type stubs
+    "types-PyYAML>=6.0.0",
+    "types-requests>=2.31.0",
+]
 
 [project.scripts]
 ai-actuarial = "ai_actuarial.cli:main"
 ai-actuarial-local-flow = "ai_actuarial.local_collection_runtime:main"
 ai-actuarial-sources = "ai_actuarial.source_registry_cli:main"
 
-[tool.black]
-line-length = 100
-target-version = ['py310']
-include = '\.pyi?$'
-extend-exclude = '''
-/(
-  # directories
-  \.eggs
-  | \.git
-  | \.hg
-  | \.mypy_cache
-  | \.tox
-  | \.venv
-  | build
-  | dist
-)/
-'''
+[build-system]
+requires = ["uv_build>=0.14,<0.15"]
+build-backend = "uv_build"
 
-[tool.isort]
-profile = "black"
-line_length = 100
-multi_line_output = 3
-include_trailing_comma = true
-force_grid_wrap = 0
-use_parentheses = true
-ensure_newline_before_comments = true
+[tool.uv.build-backend]
+module-root = ""
+module-name = ["ai_actuarial", "config", "doc_to_md"]
+
+[tool.ruff]
+target-version = "py313"
+include = ["*.py", "*.pyi"]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# These files set up imports or register references in order.
+"config/dead_code_whitelist.py" = ["E402"]
+"scripts/catalog_resume.py" = ["E402"]
+"scripts/diagnose_embedding_runtime.py" = ["E402"]
+"scripts/maintenance/reconcile_legacy_kb_bindings.py" = ["E402"]
+"tests/test_fastapi_chat_endpoints.py" = ["E402"]
+"tests/test_issue_356_canonical_roles.py" = ["E402"]
+"tests/**" = ["E731"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.13"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = false

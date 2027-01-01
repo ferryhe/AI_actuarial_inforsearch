@@ -1,4 +1,5 @@
-FROM python:3.11-slim
+FROM python:3.14-slim
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /usr/local/bin/uv
 
 ARG BUILD_GIT_SHA=unknown
 ARG BUILD_RELEASE_ID=unknown
@@ -50,9 +51,12 @@ RUN apt-get update && apt-get install -y ca-certificates curl gnupg \
     # Clean up
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements first for better caching
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Cache locked dependencies separately from the application source.
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv PATH="/opt/venv/bin:$PATH"
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-install-project --no-python-downloads --no-cache \
+    && uv pip check --python /opt/venv/bin/python \
+    && python -c "import curl_cffi, docling_parse, faiss, fastapi, mistralai, opendataloader_pdf, psycopg2, tiktoken; from markitdown import MarkItDown"
 
 # Copy application code
 COPY . .

@@ -673,7 +673,9 @@ def _quantities(
         occurrence_end = (
             match.end("unit")
             if match["unit"]
-            else match.end("scale") if match["scale"] else match.end("number")
+            else match.end("scale")
+            if match["scale"]
+            else match.end("number")
         )
         add_value(
             ("number" if dimension == "count" else dimension, value),
@@ -2630,9 +2632,9 @@ class ArticleInterpretationService:
             )
             source = draft["coverage"].get("source")
             if source:
-                draft[
-                    "body_markdown_zh"
-                ] += f"\n\n规范来源：{source['name_zh']}（{source['name_en']}）。"
+                draft["body_markdown_zh"] += (
+                    f"\n\n规范来源：{source['name_zh']}（{source['name_en']}）。"
+                )
             if draft["coverage"]["uncovered_sections"]:
                 draft["body_markdown_zh"] += "\n\n未覆盖章节：" + "、".join(
                     draft["coverage"]["uncovered_sections"]
@@ -2975,7 +2977,9 @@ class ArticleInterpretationService:
                 else (
                     "timeout"
                     if isinstance(exc, (TimeoutError, LLMTimeoutError))
-                    else "validation" if isinstance(exc, ValueError) else "upstream"
+                    else "validation"
+                    if isinstance(exc, ValueError)
+                    else "upstream"
                 )
             )
             if draft.get("body_markdown_zh") and not isinstance(
@@ -3014,7 +3018,9 @@ class ArticleInterpretationService:
             draft["budget_exhaustion_scope"] = (
                 "origin_round"
                 if round_exhausted
-                else "article" if draft["budget_exhausted"] else None
+                else "article"
+                if draft["budget_exhausted"]
+                else None
             )
             # Article-local exhaustion terminates this slot; only the round loop's
             # own deadline/call counter can prevent the following source.
@@ -3308,7 +3314,9 @@ class ArticleInterpretationService:
                         else (
                             "complete"
                             if result.get("status") == "ready"
-                            else "skipped" if result.get("status") == "skipped" else "failed"
+                            else "skipped"
+                            if result.get("status") == "skipped"
+                            else "failed"
                         )
                     )
                 )
@@ -3777,7 +3785,7 @@ def update_interpretation_body(
             (_json(updated), updated.get("status", "ready"), interpretation_id, row[0]),
         )
         readback = connection.execute(
-            "SELECT status,payload_json FROM article_interpretations " "WHERE interpretation_id=?",
+            "SELECT status,payload_json FROM article_interpretations WHERE interpretation_id=?",
             (interpretation_id,),
         ).fetchone()
         persisted = dict(readback[1]) if readback else {}

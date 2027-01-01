@@ -288,7 +288,9 @@ def _select_material(
                 "reason": (
                     "summary_topic_method_diversity_rank"
                     if included
-                    else "candidate_limit" if eligible else "identity_exceeds_budget_or_missing"
+                    else "candidate_limit"
+                    if eligible
+                    else "identity_exceeds_budget_or_missing"
                 ),
             }
         )

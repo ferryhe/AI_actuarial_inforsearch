@@ -1454,7 +1454,7 @@ def test_portal_pagination_signals_exclude_controls_but_keep_ordinary_entries(
 ) -> None:
     portal = SOURCE_PORTALS_BY_KEY["soa-research-topics"]
     body = (
-        '<main><a href="/research/ai-pricing-paper">AI pricing paper</a>' f"{control}</main>"
+        f'<main><a href="/research/ai-pricing-paper">AI pricing paper</a>{control}</main>'
     ).encode()
 
     observation = runtime._source_portal_observation(
@@ -1838,8 +1838,7 @@ def test_portal_descriptions_fit_transport_limit_and_keep_full_member_evidence(
         with connection.cursor() as cursor:
             cursor.execute(f'SET search_path TO "{schema}"')
             cursor.execute(
-                "SELECT title FROM source_portal_entries WHERE capture_id = %s "
-                "AND entry_url = %s",
+                "SELECT title FROM source_portal_entries WHERE capture_id = %s AND entry_url = %s",
                 (current["capture_id"], "https://www.soa.org/research/added-0"),
             )
             full_title = cursor.fetchone()[0]

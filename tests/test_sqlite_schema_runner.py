@@ -548,12 +548,15 @@ def test_status_plan_apply_genuine_v12_preserves_rows_and_is_idempotent(
             ).fetchone()
             == seeded_file
         )
-        assert conn.execute("""
+        assert (
+            conn.execute("""
             SELECT provider, category, instance_id, label, is_default,
                    api_key_encrypted, status, notes
             FROM api_tokens
             WHERE instance_id = 'legacy-default'
-            """).fetchone() == seeded_token
+            """).fetchone()
+            == seeded_token
+        )
         current_objects = {
             str(row[0])
             for row in conn.execute(
@@ -753,10 +756,13 @@ def test_v10_manual_operation_state_migration_rolls_back_on_failure(
 
     assert _user_version(db_path) == 9
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("""
+        assert (
+            conn.execute("""
             SELECT 1 FROM sqlite_schema
             WHERE type = 'table' AND name = 'agentic_ready_manual_operation_state'
-            """).fetchone() is None
+            """).fetchone()
+            is None
+        )
 
 
 def test_mixed_v7_migration_invalidates_unprovable_kb_index_mapping(
@@ -1248,10 +1254,13 @@ def test_schema_runner_rejects_mutating_source_validator_during_apply(
     assert query_only_values and set(query_only_values) == {1}
     assert _user_version(db_path) == 16
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("""
+        assert (
+            conn.execute("""
             SELECT 1 FROM sqlite_schema
             WHERE type = 'table' AND name = 'validator_mutation_leak'
-            """).fetchone() is None
+            """).fetchone()
+            is None
+        )
         file_columns = {str(row[1]) for row in conn.execute("PRAGMA table_xinfo(files)").fetchall()}
     assert "schema_runner_v7_marker" not in file_columns
 

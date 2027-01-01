@@ -238,7 +238,7 @@ def resolve_embedding_selection(
                    profile_config_hash, chunk_count
             FROM file_chunk_sets
             WHERE status = 'ready'
-              AND chunk_set_id IN ({','.join('?' for _ in requested_chunk_sets)})
+              AND chunk_set_id IN ({",".join("?" for _ in requested_chunk_sets)})
             """,
             tuple(requested_chunk_sets),
         ).fetchall()

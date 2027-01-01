@@ -6,7 +6,7 @@
 
 两站服务器 2026-10-25 的只读配置显示 `Scheduled Collection=false`；本机 Docker 未启动，无法连接 local Hub。必须先完成 source/Hub adapters、固定历史路径的双语 runner 参数化、按任一规范 AI 类别注释而非单类/关键词筛选，以及国内/海外独立增量发布和 Ready 验收，才可评估真实启用。旧 `replace_articles.py` 是清空式替换，禁止用于周期更新；旧全局噪音规则也会误删 25 类范围内教育/考试/会议资料。详见 skill references。
 
-运行需要 Python 3.10+ 和 `America/New_York` IANA 时区数据；若 Windows Python 缺少该数据库，请在工具所用 Python 环境安装 `tzdata`。回执为 v2 每日自然日格式；旧 v1 两小时回执应隔离，helper 会拒绝混用。单次离线运行示例：
+运行需要 Python 3.13+ 和 `America/New_York` IANA 时区数据；若 Windows Python 缺少该数据库，请在工具所用 Python 环境安装 `tzdata`。回执为 v2 每日自然日格式；旧 v1 两小时回执应隔离，helper 会拒绝混用。单次离线运行示例：
 
 ```powershell
 python .agents/skills/local-actuarial-flow/scripts/local_flow.py plan --date 2026-10-25 --receipts PATH --json

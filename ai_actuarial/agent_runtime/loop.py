@@ -830,9 +830,9 @@ def run(
             )
     if recent_questions:
         prompt_data["recent_questions"] = recent_questions
-        prompt_data[
-            "instruction"
-        ] += " Recent questions describe user context only; they are not evidence."
+        prompt_data["instruction"] += (
+            " Recent questions describe user context only; they are not evidence."
+        )
     prompt = json.dumps(prompt_data, ensure_ascii=False)
     source_restricted: bool | None = None
     try:
@@ -1386,8 +1386,7 @@ def run(
                             section = document_sections[item["evidence_id"]]
                             quote = render_quote(item["quote"], quoted_chars)
                             part = (
-                                f"{item['summary'].strip()} — “{quote}” "
-                                f"[{section['source_url']}]"
+                                f"{item['summary'].strip()} — “{quote}” [{section['source_url']}]"
                             )
                             reference = _quoted_reference(
                                 item["quote"], section["excerpt"], "\n".join((*parts, part))
@@ -1493,7 +1492,9 @@ def run(
                         staleness = (
                             "soft-stale"
                             if serving_stale and severity == "soft_stale"
-                            else "stale" if serving_stale else "not stale"
+                            else "stale"
+                            if serving_stale
+                            else "not stale"
                         )
                         answer = (
                             f"《{doc['title']}》的 Ready 发布可用；当前服务状态：{staleness}。原文：{doc['source_url']}"

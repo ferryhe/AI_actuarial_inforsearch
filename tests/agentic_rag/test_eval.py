@@ -9,9 +9,7 @@ import pytest
 from ai_actuarial.agentic_rag.eval import (
     AgenticEvalCase,
     AgenticEvaluator,
-    CaseResult,
     EvalCase,
-    EvalReport,
     RetrievalEvaluator,
     RetrievedItem,
     SimpleKeywordRetriever,

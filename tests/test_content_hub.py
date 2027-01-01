@@ -1062,8 +1062,7 @@ def test_live_capture_lists_only_ai_primary_and_preserves_secondary_categories(
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT COUNT(*) FROM article_enrichment_annotations "
-                "WHERE content_version_id = %s",
+                "SELECT COUNT(*) FROM article_enrichment_annotations WHERE content_version_id = %s",
                 (first["content_version_id"],),
             )
             assert cursor.fetchone()[0] == 0

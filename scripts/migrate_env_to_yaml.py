@@ -354,7 +354,7 @@ def migrate(dry_run: bool = False, create_backup: bool = True) -> None:
     # Create backup if requested
     if create_backup:
         backup_path = sites_path.with_suffix(
-            f'.yaml.backup.{datetime.now().strftime("%Y%m%d_%H%M%S")}'
+            f".yaml.backup.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         )
         with open(backup_path, "w", encoding="utf-8") as f:
             yaml.dump(config, f, default_flow_style=False, allow_unicode=True, indent=2)

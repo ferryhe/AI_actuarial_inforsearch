@@ -86,7 +86,9 @@ class MathpixEngine(RetryableRequestMixin, Engine):
         started_at = time.perf_counter()
         last_status = "unknown"
         while True:
-            payload = self._request_with_retry(lambda: self._fetch_status(pdf_id), operation=f"mathpix_status_{pdf_id}")
+            payload = self._request_with_retry(
+                lambda: self._fetch_status(pdf_id), operation=f"mathpix_status_{pdf_id}"
+            )
             status = str(payload.get("status") or "").strip().lower()
             if status:
                 last_status = status
@@ -94,7 +96,9 @@ class MathpixEngine(RetryableRequestMixin, Engine):
                 return payload
             if status in self._TERMINAL_ERROR_STATUSES or payload.get("error"):
                 detail = payload.get("error") or payload.get("error_info") or payload
-                raise RuntimeError(f"Mathpix job {pdf_id} failed with status '{status or 'unknown'}': {detail}")
+                raise RuntimeError(
+                    f"Mathpix job {pdf_id} failed with status '{status or 'unknown'}': {detail}"
+                )
             if time.perf_counter() - started_at >= self.timeout_seconds:
                 raise TimeoutError(
                     f"Mathpix job {pdf_id} did not complete within {self.timeout_seconds:.0f}s "
@@ -103,7 +107,9 @@ class MathpixEngine(RetryableRequestMixin, Engine):
             time.sleep(self.poll_interval_seconds)
 
     def _fetch_status(self, pdf_id: str) -> dict[str, Any]:
-        response = requests.get(f"{self.base_url}/pdf/{pdf_id}", headers=self.headers, timeout=self.timeout_seconds)
+        response = requests.get(
+            f"{self.base_url}/pdf/{pdf_id}", headers=self.headers, timeout=self.timeout_seconds
+        )
         return self._parse_json_response(response, operation=f"mathpix_fetch_status_{pdf_id}")
 
     def _download_document_result(self, pdf_id: str) -> str:
@@ -147,18 +153,25 @@ class MathpixEngine(RetryableRequestMixin, Engine):
                 raise RuntimeError(f"Mathpix image OCR returned no text field: {payload}")
             return text
 
-        return self._request_with_retry(send_request, operation="mathpix_image_ocr").strip() or "_No content returned by Mathpix._"
+        return (
+            self._request_with_retry(send_request, operation="mathpix_image_ocr").strip()
+            or "_No content returned by Mathpix._"
+        )
 
     @staticmethod
     def _parse_json_response(response: requests.Response, *, operation: str) -> dict[str, Any]:
         try:
             response.raise_for_status()
         except requests.HTTPError as exc:
-            raise RuntimeError(f"{operation} failed with HTTP {response.status_code}: {response.text[:300]}") from exc
+            raise RuntimeError(
+                f"{operation} failed with HTTP {response.status_code}: {response.text[:300]}"
+            ) from exc
         try:
             payload = response.json()
         except ValueError as exc:
-            raise RuntimeError(f"{operation} returned non-JSON response: {response.text[:300]}") from exc
+            raise RuntimeError(
+                f"{operation} returned non-JSON response: {response.text[:300]}"
+            ) from exc
         if not isinstance(payload, dict):
             raise RuntimeError(f"{operation} returned an unexpected payload: {payload!r}")
         return payload

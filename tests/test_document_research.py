@@ -616,9 +616,7 @@ def test_standard_findings_filter_before_five_result_budget(research, monkeypatc
     embeddings = []
     vector_store = SimpleNamespace(
         metadata=[row["metadata"] for row in rows],
-        search=lambda query_vector, *, k, similarity_threshold: (
-            search_sizes.append(k) or rows[:k]
-        ),
+        search=lambda query_vector, *, k, similarity_threshold: search_sizes.append(k) or rows[:k],
     )
     retriever = object.__new__(retrieval.RAGRetriever)
     retriever.kb_manager = SimpleNamespace(

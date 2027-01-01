@@ -1416,7 +1416,9 @@ def test_document_evidence_supports_the_question_time_scope(scenario):
     assert result.model_attempts == (
         6
         if scenario == "repair" or verifier_lookup
-        else 4 if scenario in ("refine", "repeat") else 3
+        else 4
+        if scenario in ("refine", "repeat")
+        else 3
     )
     if scenario in ("no_current", "repeat"):
         assert result.error_code == "SUMMARY_UNVERIFIED" and not result.evidence_ids
@@ -2267,9 +2269,9 @@ def r16_registry(host_fixture, tmp_path):
                 ):
                     tool["required_scopes"].append("assistant.internal")
                 if dates_access and tool["tool_id"] == "document_research.find_documents":
-                    tool[
-                        "description"
-                    ] += " For date comparisons, follow with resources_updates.document_dates."
+                    tool["description"] += (
+                        " For date comparisons, follow with resources_updates.document_dates."
+                    )
                 if (
                     readiness_access == "restricted"
                     and tool["tool_id"] == "document_research.readiness"
@@ -2279,9 +2281,9 @@ def r16_registry(host_fixture, tmp_path):
                     readiness_access
                     and tool["tool_id"] == "document_research.read_document_sections"
                 ):
-                    tool[
-                        "description"
-                    ] += " For explicit status questions, call document_research.readiness."
+                    tool["description"] += (
+                        " For explicit status questions, call document_research.readiness."
+                    )
                 if (
                     recent_internal
                     and tool["tool_id"] == "resources_updates.recent"
@@ -6200,10 +6202,13 @@ def test_weekly_action_is_not_clickable_after_files_read_is_denied(host_fixture,
             for evidence_id, item in zip(hit.evidence_ids, hit.data["sections"])
             if item["reference"]["section_id"] == "weekly-reports"
         )
-        tool_id, args = "usage_navigation.guide", {
-            "query": "How do I view weekly updates?",
-            "language": "en",
-        }
+        tool_id, args = (
+            "usage_navigation.guide",
+            {
+                "query": "How do I view weekly updates?",
+                "language": "en",
+            },
+        )
         skill_id = "usage_navigation"
     else:
         auth = allowed

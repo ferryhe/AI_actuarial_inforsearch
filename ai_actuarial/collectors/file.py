@@ -235,8 +235,7 @@ class FileCollector(BaseCollector):
 
         # If we get here, we've exceeded max retries
         raise RuntimeError(
-            f"Failed to find unique filename after {MAX_FILENAME_RETRIES} attempts "
-            f"for {filename}"
+            f"Failed to find unique filename after {MAX_FILENAME_RETRIES} attempts for {filename}"
         )
 
     def _guess_content_type(self, suffix: str) -> str:

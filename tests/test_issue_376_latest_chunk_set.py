@@ -267,8 +267,7 @@ def test_postgresql_schema_includes_latest_covering_index(tmp_path: Path) -> Non
     storage = Storage(postgres_url_for_path(tmp_path / "latest-index.db"))
     try:
         indexdef = storage._conn.execute(
-            "SELECT indexdef FROM pg_indexes "
-            "WHERE schemaname = current_schema() AND indexname = ?",
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?",
             (LATEST_INDEX,),
         ).fetchone()[0]
     finally:

@@ -17,4 +17,3 @@ class LocalEngine(Engine):
             text = "_No textual content could be extracted._"
         markdown = f"# {path.stem}\n\n{text}\n"
         return EngineResponse(markdown=markdown, model="local-text-wrapper")
-

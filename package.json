@@ -236,7 +236,7 @@
     "dead-code:symbols": "python scripts/dead_code_gate.py symbols --report-dir reports/dead-code-symbols",
     "dead-code:check": "npm run dead-code:files && npm run dead-code:symbols",
     "dead-code:watch": "knip --watch --production --include files,exports,types,duplicates",
-    "quality:check": "python scripts/quality_gate.py"
+    "quality:check": "uv run --locked python scripts/quality_gate.py"
   },
   "keywords": [],
   "author": "",

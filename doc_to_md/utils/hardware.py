@@ -45,4 +45,3 @@ def _safe_import_torch():
         return torch
     except Exception:  # noqa: BLE001
         return None
-

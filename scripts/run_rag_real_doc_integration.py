@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime
-from pathlib import Path
 
 from ai_actuarial.postgres import resolve_database_config
 from ai_actuarial.rag.indexing import IndexingPipeline
