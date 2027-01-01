@@ -1286,6 +1286,7 @@ def _pdf_evidence(raw, title, url):
     if not expected or end is None:
         return language, [], "pdf_cover_title_unconfirmed"
     evidence = [course_cover] if course_cover else []
+    explicit_label_seen = False
     source = urlsplit(url)
     if source.scheme == "https" and source.netloc.casefold() == "arxiv.org":
         preprint = re.fullmatch(r"/pdf/(\d{4}\.\d{4,5}v1)(?:\.pdf)?", source.path)
@@ -1295,9 +1296,10 @@ def _pdf_evidence(raw, title, url):
             )
             for index, text in cover:
                 if match := stamp.fullmatch(text):
-                    evidence.append(
-                        _fact("publication", match[1], text, f"page 1, text line {index}")
-                    )
+                    fact = _fact("publication", match[1], text, f"page 1, text line {index}")
+                    if fact:
+                        evidence.append(fact)
+                        explicit_label_seen = True
     if _australian_report_pdf(url) and _australian_dialogue_cover(
         _title(reader.metadata.title or "") if reader.metadata else "",
         expected,
@@ -1312,7 +1314,6 @@ def _pdf_evidence(raw, title, url):
         if _ACTIVITY_DATES.search(text) or _ACTIVITY_PRESENTATION.search(text)
     }
     claimed_value_line = None
-    explicit_label_seen = False
     for position, (index, text) in enumerate(cover_lines):
         if index == claimed_value_line:
             continue

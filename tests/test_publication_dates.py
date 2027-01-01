@@ -3255,6 +3255,20 @@ def test_arxiv_first_page_stamp_requires_the_exact_first_version(url, title, exp
 
 
 @pytest.mark.parametrize(
+    ("nearby", "status", "value"),
+    [
+        ("January 2027", "verified", "2026-12-28"),
+        ("Published: January 2, 2027", "pending", None),
+    ],
+)
+def test_arxiv_stamp_takes_precedence_only_over_inferred_dates(nearby, status, value):
+    raw = _cover(TITLE, TITLE, nearby, "arXiv:2612.45556v1 [cs.AI] 28 Dec 2026")
+    result = extract_original_dates(raw, "https://arxiv.org/pdf/2612.45556v1", TITLE)
+    publication = date_decision(result["evidence"], result["reason"])["publication"]
+    assert (publication["status"], publication.get("value")) == (status, value)
+
+
+@pytest.mark.parametrize(
     ("lines", "value", "reason"),
     [
         ((TITLE, "March 2022"), "2022-03", None),
