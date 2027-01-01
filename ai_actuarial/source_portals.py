@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 def canonical_collection_host(host: str) -> str:
@@ -34,8 +35,8 @@ class SourcePortal:
     scope_key: str = "main-or-article-v2"
 
     @property
-    def extraction_source_id(self) -> str:
-        return self.extraction_site_id or self.site_ids[0]
+    def extraction_source_id(self) -> str | None:
+        return self.extraction_site_id or next(iter(self.site_ids), None)
 
 
 SIA_FAC_ENTRY_LINKS = (
@@ -449,21 +450,44 @@ SOURCE_PORTALS = (
         "哥伦比亚精算师协会官网的公开资料与活动入口。",
         "Public resources and activities on the ACA's official website.",
     ),
+    SourcePortal(
+        "arxiv",
+        "https://arxiv.org/",
+        (),
+        (),
+        "arXiv 预印本",
+        "arXiv Preprints",
+        "arXiv",
+        "arXiv",
+        "开放获取预印本平台。本站按人工提供的论文链接收录。",
+        "An open-access preprint platform. This site collects papers from manually supplied links.",
+    ),
 )
 
 SOURCE_PORTALS_BY_URL = {}
 for _portal in SOURCE_PORTALS:
+    if not _portal.capture_urls:
+        continue
     for _url in dict.fromkeys((_portal.url, *_portal.capture_urls)):
         _prior = SOURCE_PORTALS_BY_URL.get(_url)
         if _prior is not None and _prior.portal_key != _portal.portal_key:
             raise ValueError(f"Source portal URL belongs to multiple portal cards: {_url}")
         SOURCE_PORTALS_BY_URL[_url] = _portal
 SOURCE_PORTALS_BY_KEY = {portal.portal_key: portal for portal in SOURCE_PORTALS}
-SOURCE_PORTAL_URLS = (*SOURCE_PORTALS_BY_URL, SOA_AI_OLD_TOPIC_URL)
+SOURCE_PORTAL_URLS = (
+    *SOURCE_PORTALS_BY_URL,
+    *(portal.url for portal in SOURCE_PORTALS if not portal.capture_urls),
+    SOA_AI_OLD_TOPIC_URL,
+)
 
 
 def source_portal_for_observation(site_id: str, url: str, source_page_url: str = "") -> str | None:
     """Assign each observed item once; SOA AI needs an explicit topic provenance."""
+    if site_id == "arxiv":
+        paper = urlsplit(url)
+        if paper.hostname == "arxiv.org" and paper.path.startswith(("/abs/", "/html/", "/pdf/")):
+            return "arxiv"
+        return None
     if site_id == "soa":
         ai_roots = (
             SOURCE_PORTALS_BY_KEY["soa-artificial-intelligence"].url,

@@ -334,7 +334,8 @@ def _source_intake_updates(
     by_host: dict[str, set[str]] = {}
     for portal in SOURCE_PORTALS:
         host = (urlsplit(portal.url).hostname or "").removeprefix("www.")
-        by_host.setdefault(host, set()).add(portal.site_ids[0])
+        site_id = portal.site_ids[0] if portal.site_ids else portal.portal_key
+        by_host.setdefault(host, set()).add(site_id)
     by_key: dict[str | None, dict[str, dict[str, Any]]] = {}
     seen: set[tuple[str, str]] = set()
     for row, timing, published_on in _source_intake(storage) if rows is None else rows:
@@ -350,7 +351,8 @@ def _source_intake_updates(
         seen.add(identity)
 
         referrer = row.get("source_page_url") or ""
-        site = row.get("source_site") or row.get("source_key") or ""
+        source_key = row.get("source_key")
+        site = source_key if source_key == "arxiv" else row.get("source_site") or source_key or ""
         portal_key = source_portal_for_observation(site, url, referrer)
         if portal_key is None:
             host = (urlsplit(referrer or url).hostname or "").removeprefix("www.")
