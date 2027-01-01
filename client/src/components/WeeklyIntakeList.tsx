@@ -107,7 +107,7 @@ export function WeeklyIntakeList({ snapshot, lang, t }: WeeklyIntakeListProps) {
                     {(file.published_time || file.publication_reference) && (
                       <span className="ml-2 text-xs text-muted-foreground">
                         {file.published_time || file.publication_reference?.value}
-                        {!file.published_time && <span className="ml-1 rounded border px-1">{t("db.publication_estimated")}</span>}
+                        {!file.published_time && <> <span className="ml-1 rounded border px-1">{t("db.publication_estimated")}</span></>}
                       </span>
                     )}
                     {original && <span className="ml-2 text-xs text-muted-foreground">{t("weekly.reader_original")}</span>}

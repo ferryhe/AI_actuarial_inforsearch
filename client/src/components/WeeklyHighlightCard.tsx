@@ -66,7 +66,7 @@ function WeeklyArticleCard({ file, index, lang, t, onOpenFile }: WeeklyArticleCa
           title={publicationDate || (utcIso ? `${utcIso} (UTC)` : undefined)}
         >
           {formatWeeklyShortDate(displayDate, lang)}
-          {estimate && <span className="ml-1 rounded border px-1">{t("db.publication_estimated")}</span>}
+          {estimate && <> <span className="ml-1 rounded border px-1">{t("db.publication_estimated")}</span></>}
         </time>
       </span>
       {category ? (
