@@ -1086,8 +1086,7 @@ def test_typed_conference_date_remains_auditable_beside_independent_publication(
     facts = extract_original_dates(_html(body), URL, TITLE)["evidence"]
     dates = date_decision(facts)
     assert dates["publication"].get("value") == independent
-    (pending,) = pending_date_decisions(dates)
-    semantic, decision = pending
+    ((semantic, decision),) = list(pending_date_decisions(dates))
     assert semantic == "publication"
     assert decision["reason"] == "activity_label_conflicts_with_date_property"
     (machine,) = decision["evidence"]
@@ -1496,7 +1495,7 @@ def test_independent_publication_survives_direct_activity_text_and_audits_tail(c
     facts = extract_original_dates(raw, URL, TITLE)["evidence"]
     dates = date_decision(facts)
     assert dates["publication"]["value"] == "2026-11-09"
-    ((_, review),) = pending_date_decisions(dates)
+    ((_, review),) = list(pending_date_decisions(dates))
     (claim,) = review["evidence"]
     assert claim["label_excerpt"] == "Conference date"
     assert claim["label_location"] == "/html/body/main/p/time/following-sibling::text()[1]"
@@ -2861,7 +2860,7 @@ def test_first_date_sync_after_replacement_can_read_a_bound_cached_original(site
         )
     _write_original(storage, URL, *replacement, V2_SEEN)
     _write_original(storage, unrelated_url, *unrelated_replacement, V2_SEEN)
-    cache = storage.data_root / f'{original[1]["raw_sha256"]}.original'
+    cache = storage.data_root / f"{original[1]['raw_sha256']}.original"
     cache.write_bytes(b"damaged local original")
     first_sync = sync()
     assert first_sync["date_revision"] == 4
@@ -2913,8 +2912,9 @@ def test_snapshot_keeps_exact_legacy_date_binding_after_normal_replacement(site_
         snapshot = generate_weekly_update_summary(
             db_path=db, storage=storage, now=WEEK_CLOSE, **WEEK
         )
-    assert snapshot["metadata"]["weekly_original_dates_v1"][URL]["version"]["version_id"] == (
-        original[1]["content_version_id"]
+    assert (
+        snapshot["metadata"]["weekly_original_dates_v1"][URL]["version"]["version_id"]
+        == (original[1]["content_version_id"])
     )
     replacement = capture(URL, "2024-10-01")
     _write_original(storage, URL, *replacement, "2026-12-02T12:00:00+00:00")

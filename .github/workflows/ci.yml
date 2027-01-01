@@ -21,10 +21,18 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - &uv
+        name: Set up uv
+        uses: astral-sh/setup-uv@v7
         with:
-          python-version: '3.11'
+          version: '0.14.0'
+          enable-cache: true
+
+      - &symbols
+        name: Set up Python and the symbol scanner
+        run: |
+          uv sync --locked --only-group symbols
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -52,10 +60,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+      - *uv
+      - *symbols
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -63,10 +69,8 @@ jobs:
           node-version: '20.19.0'
           cache: npm
 
-      - name: Install dead-code dependencies
-        run: |
-          npm ci
-          python -m pip install vulture==2.16
+      - name: Install Node dependencies
+        run: npm ci
 
       - name: Check TypeScript and Python symbols
         run: npm run dead-code:symbols
@@ -84,23 +88,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        python: ['3.13', '3.14']
         shard: [1, 2, 3]
     env:
+      UV_PYTHON: ${{ matrix.python }}
       POSTGRES_TEST_URL: postgresql://postgres:postgres@127.0.0.1:55432/ai_actuarial_test
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - &python-test-setup
-        name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
-            pyproject.toml
+      - *uv
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -123,33 +120,11 @@ jobs:
         run: npm ci
 
       - &python-test-deps
-        name: Install Python test dependencies
+        name: Install locked Python dependencies
         run: |
-          python -m pip install --upgrade pip
-          python - <<'PY'
-          from pathlib import Path
-
-          skip = {
-              'opendataloader-pdf',
-              'markitdown',
-              'docling',
-              'marker-pdf',
-          }
-          filtered = []
-          for raw in Path('requirements.txt').read_text(encoding='utf-8').splitlines():
-              line = raw.strip()
-              if not line or line.startswith('#'):
-                  continue
-              package = line.split('==', 1)[0].split('>=', 1)[0].split('[', 1)[0]
-              package = package.strip().lower().replace('_', '-').replace('.', '-')
-              if package in skip:
-                  continue
-              filtered.append(line)
-          Path('.github/ci-requirements.txt').write_text(
-              '\n'.join(filtered) + '\n', encoding='utf-8'
-          )
-          PY
-          python -m pip install -r .github/ci-requirements.txt -r requirements-dev.txt
+          uv sync --locked
+          uv pip check
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Run pytest shard
         shell: bash
@@ -159,6 +134,7 @@ jobs:
           PYTEST_ADDOPTS: "-o faulthandler_timeout=120"
           COVERAGE_FILE: reports/quality-pytest/coverage.data
         run: |
+          python -c "import sys; assert sys.version_info[:2] == tuple(map(int, '$UV_PYTHON'.split('.')))"
           mkdir -p reports/quality-pytest
           python -m pytest -o addopts='' --verbose -q --strict-markers --tb=short \
             -p scripts.pytest_shard --ci-shard ${{ matrix.shard }} \
@@ -169,7 +145,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: quality-part-pytest-${{ matrix.shard }}
+          name: quality-part-pytest-${{ matrix.python }}-${{ matrix.shard }}
           path: reports/quality-pytest/
           overwrite: true
 
@@ -178,7 +154,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - *python-test-setup
+      - *uv
       - *python-test-deps
       - name: Run Python static checks
         run: python scripts/quality_gate.py --static-only
@@ -206,11 +182,11 @@ jobs:
           test "$DEAD_CODE/$PYTEST/$STATIC" = "success/success/success"
 
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install coverage
-        run: python -m pip install 'coverage>=7.10'
+      - *uv
+      - name: Install locked coverage
+        run: |
+          uv sync --locked --only-group coverage
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Download quality reports
         uses: actions/download-artifact@v4
@@ -221,11 +197,15 @@ jobs:
       - name: Verify the pytest collection and combine coverage
         shell: bash
         run: |
-          python -m scripts.pytest_shard reports/quality-gate
-          python -m coverage combine --rcfile=pytest.ini reports/quality-gate/quality-part-pytest-{1,2,3}/coverage.data
-          python -m coverage report --rcfile=pytest.ini --show-missing --skip-covered \
-            | tee reports/quality-gate/coverage.txt
-          python -m coverage html --rcfile=pytest.ini --directory=reports/quality-gate/htmlcov
+          for version in 3.13 3.14; do
+            report="reports/quality-gate/$version"
+            mkdir -p "$report"
+            python -m scripts.pytest_shard reports/quality-gate "$version"
+            export COVERAGE_FILE="$report/coverage.data"
+            python -m coverage combine --rcfile=pytest.ini reports/quality-gate/quality-part-pytest-"$version"-{1,2,3}/coverage.data
+            python -m coverage report --rcfile=pytest.ini --show-missing --skip-covered | tee "$report/coverage.txt"
+            python -m coverage html --rcfile=pytest.ini --directory="$report/htmlcov"
+          done
 
       - name: Upload combined quality report
         uses: actions/upload-artifact@v4
@@ -272,7 +252,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - *python-test-setup
+      - *uv
       - *postgres16
       - *python-test-deps
 
@@ -327,43 +307,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          cache: pip
-          cache-dependency-path: requirements.txt
-
-      - name: Read and validate the Office requirement
-        id: office-requirement
-        run: |
-          python - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          requirements = []
-          for raw in Path('requirements.txt').read_text(encoding='utf-8').splitlines():
-              line = raw.strip()
-              if not line or line.startswith('#'):
-                  continue
-              package = re.split(r'[\s\[<>=!~;]', line, maxsplit=1)[0]
-              if package.lower().replace('_', '-').replace('.', '-') == 'markitdown':
-                  requirements.append(line)
-          match = re.fullmatch(r'markitdown\[([^]]+)](>=.+)', requirements[0]) if len(requirements) == 1 else None
-          extras = {extra.strip().lower() for extra in match.group(1).split(',')} if match else set()
-          if not match or extras != {'pdf', 'docx', 'xlsx'} or match.group(2) != '>=0.1.3':
-              raise SystemExit(f'Expected exact MarkItDown Office extras, found: {requirements}')
-          with Path(os.environ['GITHUB_OUTPUT']).open('a', encoding='utf-8') as output:
-              print(f'requirement={requirements[0]}', file=output)
-          PY
-
-      - name: Install focused Office dependencies
-        run: >-
-          python -m pip install
-          pytest
-          pydantic-settings
-          '${{ steps.office-requirement.outputs.requirement }}'
+      - *uv
+      - *python-test-deps
 
       - name: Run Office conversion smoke
         run: |

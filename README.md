@@ -104,7 +104,7 @@ This separation keeps future upgrades local: a collector, conversion engine, cla
 
 Requirements:
 
-- Python 3.10+
+- uv and Python 3.13 or later. Development and the production image use 3.14. CI tests both 3.13 and 3.14.
 - PostgreSQL 16 server and a database/schema the app can access
 - Node.js `^20.19.0` or `>=22.12.0` for the Vite 7 frontend toolchain
 - Java 11+ on `PATH` only when using OpenDataLoader PDF conversion
@@ -114,10 +114,12 @@ Requirements:
 Start the API:
 
 ```bash
-pip install -r requirements.txt
+uv sync --locked
 export DATABASE_URL='postgresql://<user>:<password>@127.0.0.1:5432/ai_actuarial'
-python -m ai_actuarial api --host 127.0.0.1 --port 8000
+uv run --locked python -m ai_actuarial api --host 127.0.0.1 --port 8000
 ```
+
+Run `uv run --locked ruff check` for lint and import order and `uv run --locked ruff format` to format. After changing dependencies, run `uv lock` and commit the lockfile. Test the minimum version with `uv run --locked --python 3.13 python -m pytest`.
 
 The runtime initializes its versioned PostgreSQL schema on startup. Keep database
 credentials in the process environment or a private secret store. File data is
@@ -234,13 +236,13 @@ Knowledge bases carry a `manifest_profile`:
 Build a ready-data manifest from the CLI:
 
 ```bash
-python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile formula --validate
+uv run --locked python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile formula --validate
 ```
 
 Run deterministic eval smoke:
 
 ```bash
-python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
+uv run --locked python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
 ```
 
 See [Agentic RAG Guide](docs/guides/AGENTIC_RAG.md) for profiles, APIs, UI behavior, storage paths, and eval commands.
@@ -269,7 +271,7 @@ AI_actuarial_inforsearch/
 |-- tests/                  # Python and source-level tests
 |-- vite.config.ts          # Vite dev server and build config
 |-- package.json            # Node dependencies and scripts
-`-- requirements.txt        # Python runtime dependencies
+`-- pyproject.toml, uv.lock # Python dependencies and locked versions
 ```
 
 ## Diagnostics
@@ -294,13 +296,13 @@ needed.
 Diagnose secret and credential state without printing secret values:
 
 ```bash
-python scripts/diagnose_secrets_runtime.py --json
+uv run --locked python scripts/diagnose_secrets_runtime.py --json
 ```
 
 Generate a Fernet key for `TOKEN_ENCRYPTION_KEY`:
 
 ```bash
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+uv run --locked python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
 ## Build and Test
@@ -308,12 +310,12 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 ```bash
 npm run build
 npm run dead-code:check
-python scripts/quality_gate.py
-python -m pytest tests/test_fastapi_entrypoint.py tests/test_fastapi_no_flask_runtime.py tests/test_react_fastapi_authority.py tests/test_fastapi_react_cleanup.py -q
-python -m pytest tests/test_fastapi_auth_endpoints.py tests/test_auth_react_source.py tests/test_fastapi_chat_endpoints.py tests/test_tasks_react_source.py -q
-python -m pytest tests/test_markdown_conversion_config.py tests/test_web_listening_rule.py tests/test_weekly_updates.py tests/test_task_runtime_full_pipeline.py -q
-python -m pytest tests/agentic_rag/test_eval.py tests/agentic_rag/test_planner_agentic_loop.py -q
-python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
+uv run --locked python scripts/quality_gate.py
+uv run --locked python -m pytest tests/test_fastapi_entrypoint.py tests/test_fastapi_no_flask_runtime.py tests/test_react_fastapi_authority.py tests/test_fastapi_react_cleanup.py -q
+uv run --locked python -m pytest tests/test_fastapi_auth_endpoints.py tests/test_auth_react_source.py tests/test_fastapi_chat_endpoints.py tests/test_tasks_react_source.py -q
+uv run --locked python -m pytest tests/test_markdown_conversion_config.py tests/test_web_listening_rule.py tests/test_weekly_updates.py tests/test_task_runtime_full_pipeline.py -q
+uv run --locked python -m pytest tests/agentic_rag/test_eval.py tests/agentic_rag/test_planner_agentic_loop.py -q
+uv run --locked python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
 ```
 
 ## More Details

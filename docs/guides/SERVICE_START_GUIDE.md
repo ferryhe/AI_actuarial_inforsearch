@@ -14,17 +14,11 @@ Use Node.js `^20.19.0` or `>=22.12.0`; the Vite 7 frontend toolchain no longer s
 
 ### 1. Install Python Dependencies
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-```
-
-If PowerShell blocks activation:
+Install uv. The repository selects Python 3.14 by default and supports Python 3.13.
+The lockfile includes runtime and development dependencies.
 
 ```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\Activate.ps1
+uv sync --locked
 ```
 
 ### 2. Install Frontend Dependencies
@@ -39,7 +33,7 @@ Use port `8000` for local Vite proxy compatibility:
 
 ```powershell
 $env:DATABASE_URL = 'postgresql://<user>:<password>@127.0.0.1:5432/ai_actuarial'
-python -m ai_actuarial api --host 127.0.0.1 --port 8000
+uv run --locked python -m ai_actuarial api --host 127.0.0.1 --port 8000
 ```
 
 Health check:
@@ -69,15 +63,15 @@ If Vite selects a different port, keep the browser on that printed URL. The API 
 After the API has a populated database with knowledge-base chunk data, build a KB-scoped ready_data manifest:
 
 ```powershell
-python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile general --validate
-python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile regulation --validate
-python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile formula --validate
+uv run --locked python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile general --validate
+uv run --locked python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile regulation --validate
+uv run --locked python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile formula --validate
 ```
 
 Run the deterministic Agentic eval smoke, which does not require provider keys:
 
 ```powershell
-python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
+uv run --locked python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
 ```
 
 In the UI:

@@ -69,9 +69,12 @@ def check_collection(manifests: list[dict[str, str | list[str]]]) -> int:
 
 if __name__ == "__main__":
     artifacts = Path(sys.argv[1])
+    prefix = f"{sys.argv[2]}-" if len(sys.argv) > 2 else ""
     manifests = [
         json.loads(
-            (artifacts / f"quality-part-pytest-{shard}/collection.json").read_text(encoding="utf-8")
+            (artifacts / f"quality-part-pytest-{prefix}{shard}/collection.json").read_text(
+                encoding="utf-8"
+            )
         )
         for shard in SHARDS
     ]

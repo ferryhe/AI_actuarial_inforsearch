@@ -1,3 +1,6 @@
+import json
+import subprocess
+import sys
 from collections import Counter
 
 import pytest
@@ -22,3 +25,18 @@ def test_collection_gate_rejects_missing_or_repeated_tests():
         check_collection(manifests[:2])
     with pytest.raises(ValueError, match="exactly once"):
         check_collection([*manifests, manifests[0]])
+
+
+def test_collection_reports_are_isolated_by_python_version(tmp_path):
+    for version in ("3.13", "3.14"):
+        nodes = [f"{version}-{shard}" for shard in SHARDS]
+        for shard, node in zip(SHARDS, nodes, strict=True):
+            directory = tmp_path / f"quality-part-pytest-{version}-{shard}"
+            directory.mkdir()
+            (directory / "collection.json").write_text(
+                json.dumps({"collection": _digest(nodes), "selected": [node]}), encoding="utf-8"
+            )
+    for version in ("3.13", "3.14"):
+        subprocess.run(
+            [sys.executable, "-m", "scripts.pytest_shard", str(tmp_path), version], check=True
+        )
