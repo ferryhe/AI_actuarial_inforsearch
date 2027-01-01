@@ -87,6 +87,7 @@ def test_arxiv_card_has_no_rotation_or_catalog_capture(raw_source, source_key, r
     assert "arxiv" not in runtime.SITES
     assert "arxiv" not in runtime._load_flow_module().ACTIVE_SITES
     assert source_portal_for_observation("arxiv", "") is None
+    assert source_portal_for_observation("arxiv", "http://arxiv.org/pdf/2612.34833v1") is None
     assert source_portal_for_observation("arxiv", "https://mirror.example/pdf/2612.34833v1") is None
     article = {
         "url": "https://arxiv.org/pdf/2612.34833v1",

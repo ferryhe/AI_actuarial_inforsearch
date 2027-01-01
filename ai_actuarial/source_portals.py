@@ -485,7 +485,11 @@ def source_portal_for_observation(site_id: str, url: str, source_page_url: str =
     """Assign each observed item once; SOA AI needs an explicit topic provenance."""
     if site_id == "arxiv":
         paper = urlsplit(url)
-        if paper.hostname == "arxiv.org" and paper.path.startswith(("/abs/", "/html/", "/pdf/")):
+        if (
+            paper.scheme == "https"
+            and paper.netloc.casefold() == "arxiv.org"
+            and paper.path.startswith(("/abs/", "/html/", "/pdf/"))
+        ):
             return "arxiv"
         return None
     if site_id == "soa":
