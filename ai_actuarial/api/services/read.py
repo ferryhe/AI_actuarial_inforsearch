@@ -405,14 +405,21 @@ def _source_intake_updates(
 
 def _arxiv_intake_days(storage: Storage, day: date | None = None):
     day_filter = " = ?" if day is not None else " IS NOT NULL"
+    aggregate = "ARRAY_AGG(url)" if day is not None else "COUNT(*)"
+    # Resolve canonical sources only after narrowing to official paper URLs.
     return storage._conn.execute(
         f"""
-        SELECT intake_day, COUNT(*) FROM (
-            SELECT {EASTERN_FILE_INTAKE_DATE_SQL} AS intake_day
-            FROM files f
-            WHERE f.deleted_at IS NULL AND NULLIF(f.local_path, '') IS NOT NULL
-              AND f.url ~ '^https://arxiv[.]org/(abs|html|pdf)/[^/?#]+'
-              AND {source_sql()} = 'arxiv'
+        WITH official_files AS MATERIALIZED (
+            SELECT url, sha256, source_site, first_seen
+            FROM files
+            WHERE starts_with(url, 'https://arxiv.org/')
+              AND url ~ '^https://arxiv[.]org/(abs|html|pdf)/[^/?#]+'
+              AND deleted_at IS NULL AND NULLIF(local_path, '') IS NOT NULL
+        )
+        SELECT intake_day, {aggregate} FROM (
+            SELECT {EASTERN_FILE_INTAKE_DATE_SQL} AS intake_day, f.url
+            FROM official_files f
+            WHERE {source_sql()} = 'arxiv'
         ) AS manual_intake
         WHERE intake_day{day_filter}
         GROUP BY intake_day
@@ -435,22 +442,20 @@ def source_portal_daily_intake(*, db_path: str, day: date) -> dict[str, Any]:
             ).fetchall()
             if key not in RETIRED_PORTAL_KEYS
         }
-        arxiv = bool(_arxiv_intake_days(storage, day))
-        if not keys and not arxiv:
+        arxiv_urls = dict(_arxiv_intake_days(storage, day)).get(day)
+        if not keys and not arxiv_urls:
             return {"intake": {}}
         end = datetime.combine(day + timedelta(days=1), time.min, ZoneInfo("America/New_York"))
 
-        def daily_rows(*, manual=False):
+        def daily_rows(*, urls=None):
             files, _ = storage.query_files_with_catalog(
-                first_seen_from=acquired_on,
-                first_seen_before=end.astimezone(timezone.utc).isoformat(),
+                first_seen_from=None if urls else acquired_on,
+                first_seen_before=None if urls else end.astimezone(timezone.utc).isoformat(),
                 limit=None,
                 exclude_urls=SOURCE_PORTAL_URLS,
+                only_urls=urls,
                 include_publication_date=True,
-                allow_material_markdown=False,
-                source="arxiv" if manual else "",
-                exclude_source="" if manual else "arxiv",
-                version_first_seen=not manual,
+                version_first_seen=not urls,
             )
             for row in files:
                 if eastern_intake_day(row["first_seen"]) != day:
@@ -466,8 +471,10 @@ def source_portal_daily_intake(*, db_path: str, day: date) -> dict[str, Any]:
 
         automated = keys - {"arxiv"}
         groups = _source_intake_updates(storage, automated, rows=daily_rows()) if automated else {}
-        if arxiv:
-            groups.update(_source_intake_updates(storage, {"arxiv"}, rows=daily_rows(manual=True)))
+        if arxiv_urls:
+            groups.update(
+                _source_intake_updates(storage, {"arxiv"}, rows=daily_rows(urls=arxiv_urls))
+            )
             keys.add("arxiv")
         baselines = dict(
             storage._conn.execute(

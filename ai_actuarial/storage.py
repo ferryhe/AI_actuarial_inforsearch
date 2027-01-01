@@ -3217,6 +3217,7 @@ class Storage:
         published_time_before: str | None = None,
         snapshot_id: str = "",
         exclude_urls: Iterable[str] = (),
+        only_urls: list[str] | None = None,
         material_view: bool = False,
         allow_material_markdown: bool = True,
         include_publication_date: bool = False,
@@ -3241,6 +3242,7 @@ class Storage:
             published_time_from: Inclusive UTC-date boundary for verified day-precision publication
             published_time_before: Exclusive UTC-date boundary for verified day-precision publication
             snapshot_id: Restrict rows to immutable weekly snapshot membership
+            only_urls: Restrict rows to these exact URLs
             version_first_seen: Use the current exact version's intake timestamp for original rows
 
         Returns:
@@ -3291,6 +3293,9 @@ class Storage:
         if exclusion:
             filters.append(exclusion)
             params.extend(excluded)
+        if only_urls is not None:
+            filters.append(f"{snapshot_url} = ANY(?)")
+            params.append(only_urls)
 
         if not include_deleted:
             if snapshot_id:
