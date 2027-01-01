@@ -38,6 +38,8 @@ Every Codex worker run must:
 
 ## Verification Policy
 
+- For manual article intake, including AI Brief links, complete the [original date check and public readback](.agents/skills/local-actuarial-flow/references/runtime.zh-CN.md#人工采集原发日期) for each exact original version. Report unresolved dates explicitly.
+
 - Prefer focused tests for touched code.
 - For CLI contract changes, verify `--help`, `--json` output, schema fixtures, and idempotent reruns.
 - For frontend/API work, run local service/build checks and browser smoke when UI behavior changes.

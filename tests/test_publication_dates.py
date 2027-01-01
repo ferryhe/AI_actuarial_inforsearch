@@ -2623,6 +2623,20 @@ def test_citation_meta_requires_own_bibliographic_subject(
     )
 
 
+def test_cambridge_online_byline_is_publication_evidence_for_its_article():
+    url = "https://www.cambridge.org/core/journals/annals/article/report/" + "A" * 32
+    byline = "Published online by Cambridge University Press: <strong>29 December 2026</strong>"
+    for page, body, expected in (
+        (url, f'<div class="row published-date"><p>{byline}</p></div>', "2026-12-29"),
+        (url, f'<div class="row published-date" hidden><p>{byline}</p></div>', None),
+        (url, f"<p>{byline}</p>", None),
+        (URL, f'<div class="row published-date"><p>{byline}</p></div>', None),
+    ):
+        result = extract_original_dates(_html(body, url=page), page, TITLE)
+        publication = date_decision(result["evidence"], result["reason"])["publication"]
+        assert publication.get("value") == expected
+
+
 def test_pending_dates_can_be_traversed_past_newer_successful_deliveries(site_with_dates):
     storage, _, capture, sync = site_with_dates
     first_missing = capture(URL + "first-missing/", "2026-11-08")[1]["content_version_id"]
@@ -3220,6 +3234,24 @@ def _cover(title, *lines, language="en"):
     target = io.BytesIO()
     writer.write(target)
     return target.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("url", "title", "expected"),
+    [
+        ("https://arxiv.org/pdf/2612.45556v1", TITLE, "2026-12-28"),
+        ("https://arxiv.org/pdf/2612.45556v1.pdf", TITLE, "2026-12-28"),
+        ("https://arxiv.org/pdf/2612.45556v2", TITLE, None),
+        ("https://arxiv.org/pdf/2612.45557v1", TITLE, None),
+        ("https://example.org/pdf/2612.45556v1", TITLE, None),
+        ("https://arxiv.org/pdf/2612.45556v1", "A different paper", None),
+    ],
+)
+def test_arxiv_first_page_stamp_requires_the_exact_first_version(url, title, expected):
+    original = _cover(TITLE, TITLE, "December 30, 2026", "arXiv:2612.45556v1  [cs.AI]  28 Dec 2026")
+    result = extract_original_dates(original, url, title)
+    publication = date_decision(result["evidence"], result["reason"])["publication"]
+    assert publication.get("value") == expected
 
 
 @pytest.mark.parametrize(
