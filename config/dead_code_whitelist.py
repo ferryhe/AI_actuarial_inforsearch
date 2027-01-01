@@ -429,6 +429,7 @@ WeeklySnapshotFilesModel.truncated  # reason: Pydantic serializes this response 
 WeeklySnapshotFilesModel.material_publication_count  # reason: Pydantic serializes this response field.
 WeeklySnapshotFileModel.intake_timing  # reason: Pydantic serializes this response field.
 WeeklySnapshotFileModel.file_available  # reason: Pydantic serializes this response field.
+WeeklySnapshotFileModel.publication_reference  # reason: Pydantic serializes this response field.
 WeeklySnapshotDetailModel.summary_markdown  # reason: Pydantic serializes this response field.
 
 from ai_actuarial.web_listening_rule import (
