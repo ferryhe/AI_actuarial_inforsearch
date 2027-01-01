@@ -12,7 +12,6 @@ from ..services import chat as chat_service
 from ..services.agentic_rag import (
     AgenticRagError,
     _resolve_ready_output_dir,
-    chat_agentic_rag,
     search_ready_calculation_terms,
     search_ready_formula_cards,
     search_ready_sections,

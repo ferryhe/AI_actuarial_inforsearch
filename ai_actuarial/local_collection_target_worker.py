@@ -3639,7 +3639,9 @@ def apply_aict_source_label_normalization(
                         "status": (
                             "updated"
                             if changed and apply
-                            else "would_update" if changed else "unchanged"
+                            else "would_update"
+                            if changed
+                            else "unchanged"
                         ),
                     }
                 )

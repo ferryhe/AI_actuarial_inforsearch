@@ -9,9 +9,8 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from datetime import time as datetime_time
-from datetime import timezone
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -3147,11 +3146,14 @@ class NativeTaskRuntime:
         category_sql, params = self._category_sql(
             str(data.get("category") or "").strip(), alias="c"
         )
-        where = """
+        where = (
+            """
             f.deleted_at IS NULL
             AND c.markdown_content IS NOT NULL
             AND c.markdown_content != ''
-        """ + category_sql
+        """
+            + category_sql
+        )
         limit = self._positive_int(data.get("scan_count"), 50)
         offset = max(0, self._positive_int(data.get("scan_start_index"), 1) - 1)
         rows = storage._conn.execute(

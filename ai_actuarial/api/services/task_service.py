@@ -305,7 +305,7 @@ def get_markdown_stats_summary(*, db_path: str, category: str | None = None) -> 
             FROM catalog_items c
             LEFT JOIN files f ON f.url = c.file_url
             WHERE c.category IS NOT NULL
-            {f"AND c.category = ?" if category else ""}
+            {"AND c.category = ?" if category else ""}
             GROUP BY {sources_filter}
             ORDER BY total DESC
             LIMIT 20
@@ -348,7 +348,7 @@ def get_chunk_stats_summary(*, db_path: str, category: str | None = None) -> dic
             FROM catalog_items c
             LEFT JOIN file_chunk_sets s ON s.file_url = c.file_url
             WHERE 1=1
-            {f"AND c.category = ?" if category else ""}
+            {"AND c.category = ?" if category else ""}
             AND s.chunk_set_id IS NOT NULL
             """,
             params,
@@ -366,7 +366,7 @@ def get_chunk_stats_summary(*, db_path: str, category: str | None = None) -> dic
             LEFT JOIN files f ON f.url = c.file_url
             LEFT JOIN file_chunk_sets s ON s.file_url = c.file_url
             WHERE c.category IS NOT NULL
-            {f"AND c.category = ?" if category else ""}
+            {"AND c.category = ?" if category else ""}
             GROUP BY COALESCE(f.source_site, '(none)')
             ORDER BY total DESC
             LIMIT 20

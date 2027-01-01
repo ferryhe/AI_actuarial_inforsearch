@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Mapping
 
 from ai_actuarial.storage import (
@@ -357,7 +356,9 @@ def _public_latest_operation(
         "latest_operation_kind": (
             "build"
             if has_automation_operation and automation_state in _PUBLIC_BUILD_OPERATION_STATES
-            else "automation" if has_automation_operation else "none"
+            else "automation"
+            if has_automation_operation
+            else "none"
         ),
         "latest_operation_state": automation_state if has_automation_operation else "idle",
         "latest_operation_at": automation_at if has_automation_operation else None,

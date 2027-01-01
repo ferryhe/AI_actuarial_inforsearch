@@ -10,27 +10,30 @@ Install the pinned scanners first:
 
 ```bash
 npm ci
-python -m pip install -r requirements-dev.txt
+uv sync --locked
 ```
 
 Run the fast file layer, the symbol layer, or both:
 
 ```bash
-npm run dead-code:files
-npm run dead-code:symbols
-npm run dead-code:check
+uv run --locked npm run dead-code:files
+uv run --locked npm run dead-code:symbols
+uv run --locked npm run dead-code:check
 ```
 
 The unified Python quality gate runs the requested checks without modifying the checkout:
 
 ```bash
-python scripts/quality_gate.py
+uv run --locked python scripts/quality_gate.py
 # equivalent tool sequence:
-python -m pytest -q
-python -m black --check ai_actuarial scripts tests config
-python -m isort --check-only ai_actuarial scripts tests config
-python -m pylint --errors-only --disable=import-error ai_actuarial scripts tests config
+uv run --locked python -m pytest -q
+uv run --locked ruff check ai_actuarial scripts tests config doc_to_md .agents/skills/local-actuarial-flow/scripts
+uv run --locked ruff format --check ai_actuarial scripts tests config doc_to_md .agents/skills/local-actuarial-flow/scripts
+uv run --locked python -m pylint --errors-only --disable=import-error ai_actuarial scripts tests config
 ```
+
+On Windows with Python 3.13, if FAISS fails to load its DLL during pytest collection,
+use `uv run --locked --python 3.13 python -m pytest --capture=sys` to avoid redirecting native handles.
 
 Reports are written below `reports/` as readable text and JSON. CI uploads the same files as
 artifacts. The pre-commit hook runs file reachability; pre-push runs symbol analysis and the
@@ -48,7 +51,7 @@ entries. The Python graph is configured in `[tool.dead_code]` in `pyproject.toml
 - `dynamic_imports` lists repository modules imported through runtime strings. Every entry
   needs a reason, and a stale entry fails the scan.
 
-Use `python scripts/dead_code_gate.py files --mode development` only when investigating test
+Use `uv run --locked python scripts/dead_code_gate.py files --mode development` only when investigating test
 reachability. CI and the standard npm commands use production mode.
 
 ## Findings, baselines, and allowlists
@@ -77,18 +80,17 @@ remain visible without being treated as dead-code findings.
 4. Remove resolved baseline entries with:
 
    ```bash
-   python scripts/dead_code_gate.py all --update-baseline
+   uv run --locked python scripts/dead_code_gate.py all --update-baseline
    ```
 
 The update refuses any new finding or 100%-confidence Vulture result and preserves the review
 metadata for retained entries. Never copy current scanner output wholesale into the baseline.
 
-`quality-gate-baseline.json` applies the same exact, shrink-only migration to historical Black,
-Isort, and Pylint violations. New files are expected to pass immediately. After formatting or
-fixing a legacy file, run:
+`quality-gate-baseline.json` tracks Pylint violations with the same shrink-only policy. Ruff lint,
+import order and formatting must pass without a baseline. After fixing a Pylint finding, run:
 
 ```bash
-python scripts/quality_gate.py --update-baseline
+uv run --locked python scripts/quality_gate.py --update-baseline
 ```
 
 Pytest failures are never baselined. Both baseline update commands are intentional maintenance
@@ -97,13 +99,13 @@ operations; CI only runs check mode and never deletes or rewrites source files.
 ## CI order
 
 The `dead-code-files` job runs first, followed by `dead-code-symbols`. The symbol check
-gates the three pytest jobs, Python static checks, frontend checks, and smoke tests.
+gates three pytest jobs per Python version (3.13 and 3.14), Python static checks, frontend checks, and smoke tests.
 
 Each pytest job starts its own PostgreSQL 16 cluster and collects the full suite. Pytest assigns
 each file to one job using historical timings in `.github/pytest-durations.json`. New files
 are assigned automatically. The required `quality-gate` job verifies that every collected
-test belongs to exactly one group, checks that all groups and static checks passed, and uploads
-the combined coverage report with the group logs and results. To diagnose a failed run, use
+test belongs to exactly one group per version, checks that all groups and static checks passed, and uploads
+separate combined coverage reports for each Python version with the group logs and results. To diagnose a failed run, use
 the group's individual artifacts.
 
-Locally, `python scripts/quality_gate.py` still runs the whole suite and the static checks.
+Locally, `uv run --locked python scripts/quality_gate.py` still runs the whole suite and the static checks.

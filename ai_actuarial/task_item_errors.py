@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Mapping
+from typing import Mapping
 
 ITEM_ERROR_LIMIT = 50
 

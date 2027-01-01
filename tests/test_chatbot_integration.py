@@ -6,7 +6,6 @@ Tests the complete query flow: query → retrieval → LLM → response
 with mocked external services.
 """
 
-import json
 import os
 import sys
 import tempfile
@@ -14,7 +13,7 @@ import types
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import Mock, patch
 
 import httpx
 import numpy as np
@@ -36,7 +35,6 @@ from ai_actuarial.chatbot.exceptions import (
 from ai_actuarial.chatbot.llm import LLMClient
 from ai_actuarial.chatbot.prompts import build_full_prompt
 from ai_actuarial.chatbot.retrieval import RAGRetriever
-from ai_actuarial.chatbot.router import QueryRouter
 from ai_actuarial.storage import Storage
 
 
@@ -331,9 +329,9 @@ class TestChatbotIntegration(unittest.TestCase):
         mock_client = Mock()
         mock_response = Mock()
         mock_response.choices = [Mock()]
-        mock_response.choices[0].message.content = (
-            "This is a test response with proper citations [Source: test.pdf]."
-        )
+        mock_response.choices[
+            0
+        ].message.content = "This is a test response with proper citations [Source: test.pdf]."
         mock_response.usage.total_tokens = 150
 
         mock_client.chat.completions.create.return_value = mock_response
@@ -610,9 +608,9 @@ class TestChatbotIntegration(unittest.TestCase):
 
         mock_response1 = Mock()
         mock_response1.choices = [Mock()]
-        mock_response1.choices[0].message.content = (
-            "Solvency II is a regulatory framework [Source: scr_guide.pdf]."
-        )
+        mock_response1.choices[
+            0
+        ].message.content = "Solvency II is a regulatory framework [Source: scr_guide.pdf]."
         mock_response1.usage.total_tokens = 150
         mock_client.chat.completions.create.return_value = mock_response1
 
@@ -630,7 +628,9 @@ class TestChatbotIntegration(unittest.TestCase):
 
         mock_response2 = Mock()
         mock_response2.choices = [Mock()]
-        mock_response2.choices[0].message.content = (
+        mock_response2.choices[
+            0
+        ].message.content = (
             "The SCR uses standard formula or internal model [Source: scr_guide.pdf]."
         )
         mock_response2.usage.total_tokens = 180

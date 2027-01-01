@@ -586,7 +586,9 @@ def _site_link_versions(storage, identities, allow_material_markdown):
                         storage, path, actual, markdown, reuse_raw_checksum=True
                     )
                 )
-                else "pending" if binding == "conflict" else "unavailable"
+                else "pending"
+                if binding == "conflict"
+                else "unavailable"
             ),
             "replaced": bool(actual and actual != sha),
         }

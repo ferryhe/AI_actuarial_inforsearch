@@ -104,7 +104,7 @@ flowchart LR
 
 ### 环境要求
 
-- Python 3.10+
+- uv，最低支持 Python 3.13。开发和生产镜像使用 3.14，CI 同时测试 3.13 和 3.14。
 - PostgreSQL 16 服务和应用数据库
 - Node.js `^20.19.0` 或 `>=22.12.0`，用于 Vite 7 前端工具链
 - 使用 OpenDataLoader PDF 转换时，`PATH` 中需要 Java 11+
@@ -114,10 +114,12 @@ flowchart LR
 ### 启动 API
 
 ```bash
-pip install -r requirements.txt
+uv sync --locked
 export DATABASE_URL='postgresql://<user>:<password>@127.0.0.1:5432/ai_actuarial'
-python -m ai_actuarial api --host 127.0.0.1 --port 8000
+uv run --locked python -m ai_actuarial api --host 127.0.0.1 --port 8000
 ```
+
+用 `uv run --locked ruff check` 检查代码和导入顺序，用 `uv run --locked ruff format` 格式化。修改依赖后运行 `uv lock` 并提交锁文件。可用 `uv run --locked --python 3.13 python -m pytest` 验证最低版本。
 
 运行时会初始化版本化 PostgreSQL schema。数据库凭据放在私有进程环境或
 secret store。文件数据与 PostgreSQL 分开保存：在当前配置中设置绝对路径
@@ -232,13 +234,13 @@ Agentic RAG 是建立在现有 catalog、chunks、知识库注册表和 Chat 产
 CLI 构建 ready-data 清单：
 
 ```bash
-python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile formula --validate
+uv run --locked python -m ai_actuarial.agentic_rag.ready_data_builder --kb-id <kb-id> --profile formula --validate
 ```
 
 运行确定性 eval smoke：
 
 ```bash
-python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
+uv run --locked python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
 ```
 
 更多 profile、API、UI 行为、存储路径和 eval 命令见 [Agentic RAG Guide](docs/guides/AGENTIC_RAG.md)。
@@ -267,7 +269,7 @@ AI_actuarial_inforsearch/
 ├─ tests/                  # Python 和源码级测试
 ├─ vite.config.ts          # Vite 开发服务器和构建配置
 ├─ package.json            # Node 依赖和脚本
-└─ requirements.txt        # Python 运行依赖
+└─ pyproject.toml, uv.lock # Python 依赖和锁定版本
 ```
 
 ## 诊断
@@ -275,13 +277,13 @@ AI_actuarial_inforsearch/
 诊断 secret/credential 状态，且不输出明文密钥：
 
 ```bash
-python scripts/diagnose_secrets_runtime.py --json
+uv run --locked python scripts/diagnose_secrets_runtime.py --json
 ```
 
 生成 `TOKEN_ENCRYPTION_KEY`：
 
 ```bash
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+uv run --locked python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
 ## 构建和测试
@@ -289,12 +291,12 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 ```bash
 npm run build
 npm run dead-code:check
-python scripts/quality_gate.py
-python -m pytest tests/test_fastapi_entrypoint.py tests/test_fastapi_no_flask_runtime.py tests/test_react_fastapi_authority.py tests/test_fastapi_react_cleanup.py -q
-python -m pytest tests/test_fastapi_auth_endpoints.py tests/test_auth_react_source.py tests/test_fastapi_chat_endpoints.py tests/test_tasks_react_source.py -q
-python -m pytest tests/test_markdown_conversion_config.py tests/test_web_listening_rule.py tests/test_weekly_updates.py tests/test_task_runtime_full_pipeline.py -q
-python -m pytest tests/agentic_rag/test_eval.py tests/agentic_rag/test_planner_agentic_loop.py -q
-python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
+uv run --locked python scripts/quality_gate.py
+uv run --locked python -m pytest tests/test_fastapi_entrypoint.py tests/test_fastapi_no_flask_runtime.py tests/test_react_fastapi_authority.py tests/test_fastapi_react_cleanup.py -q
+uv run --locked python -m pytest tests/test_fastapi_auth_endpoints.py tests/test_auth_react_source.py tests/test_fastapi_chat_endpoints.py tests/test_tasks_react_source.py -q
+uv run --locked python -m pytest tests/test_markdown_conversion_config.py tests/test_web_listening_rule.py tests/test_weekly_updates.py tests/test_task_runtime_full_pipeline.py -q
+uv run --locked python -m pytest tests/agentic_rag/test_eval.py tests/agentic_rag/test_planner_agentic_loop.py -q
+uv run --locked python -m ai_actuarial.agentic_rag.eval --mode agentic --cases eval/agentic_cases.jsonl --output-dir eval/fixtures/agentic_ready_data --profile formula --json
 ```
 
 ## 更多说明

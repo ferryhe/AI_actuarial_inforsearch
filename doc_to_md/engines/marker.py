@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any, Dict
 
 from config.settings import get_settings
-from doc_to_md.utils.hardware import ensure_marker_accelerator_env
 from doc_to_md.engines.base import Engine, EngineAsset, EngineResponse
+from doc_to_md.utils.hardware import ensure_marker_accelerator_env
 
 
 class MarkerEngine(Engine):
@@ -71,4 +71,3 @@ class MarkerEngine(Engine):
             assets.append(EngineAsset(filename=name, data=buffer.getvalue(), subdir="images"))
 
         return EngineResponse(markdown=markdown, model=self.model, assets=assets)
-

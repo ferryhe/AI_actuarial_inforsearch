@@ -292,9 +292,9 @@ def test_lost_ack_retry_reuses_frozen_pair_and_refreshes_only_for_new_guide_revi
     assert len(generator.calls) == 1
     china_files, overseas_files = _files(china_url), _files(overseas_url)
     assert [row["url"] for row in china_files] == [row["url"] for row in overseas_files]
-    assert (
-        china_files[:3] != overseas_files[:3]
-    ), "raw storage reads retain site-local catalog metadata"
+    assert china_files[:3] != overseas_files[:3], (
+        "raw storage reads retain site-local catalog metadata"
+    )
     assert [row["url"] for row in china_files[:3]] == [
         "https://example.org/weekly-0.pdf",
         "https://example.org/weekly-1.pdf",

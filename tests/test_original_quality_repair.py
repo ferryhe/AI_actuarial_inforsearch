@@ -323,7 +323,7 @@ def test_derivative_preview_apply_partial_ready_and_repeat(
                 },
                 pipeline_version="source-capture-v1",
             )
-            for kb_id in (("ai", "all") if target == "china" else ("ai",)):
+            for kb_id in ("ai", "all") if target == "china" else ("ai",):
                 if manager.get_kb(kb_id) is None:
                     manager.create_kb(kb_id=kb_id, name=kb_id)
                 manager.add_files_to_kb(kb_id, [url])

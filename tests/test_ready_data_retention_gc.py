@@ -50,8 +50,7 @@ def _postgres_business_state(storage: Storage) -> dict[str, str]:
     table_names = [
         str(row[0])
         for row in storage._conn.execute(
-            "SELECT tablename FROM pg_tables "
-            "WHERE schemaname = current_schema() ORDER BY tablename"
+            "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename"
         )
     ]
     state: dict[str, str] = {}
@@ -698,7 +697,7 @@ def test_serving_output_path_alias_is_protected_by_plan_and_claim(tmp_path: Path
             expected_gc_state="eligible",
             expected_marked_at=OLD_MARK,
             quarantine_dir=str(
-                Path(str(alias["output_dir"])).parent / f'.gc-quarantine-{alias["publication_id"]}'
+                Path(str(alias["output_dir"])).parent / f".gc-quarantine-{alias['publication_id']}"
             ),
             cutoff_at=CUTOFF,
             minimum_age_days=14,

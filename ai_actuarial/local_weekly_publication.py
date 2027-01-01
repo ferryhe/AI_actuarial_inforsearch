@@ -326,7 +326,9 @@ def _snapshot_material_intake(week, members, recommendations, frozen_dates):
         "status": (
             "not_recorded"
             if unbound and unbound == len(members)
-            else "partial" if unbound else "complete"
+            else "partial"
+            if unbound
+            else "complete"
         ),
         "unmatched_file_count": unbound,
         "member_material_ids": member_material_ids,

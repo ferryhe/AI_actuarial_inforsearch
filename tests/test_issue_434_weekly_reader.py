@@ -862,9 +862,9 @@ def test_long_distinct_chinese_summaries_compact_before_exclusion(memory):
 
 def test_abbreviation_handling_still_rejects_a_negation_fragment():
     rows = materials(1)
-    rows[0][
-        "summary"
-    ] = "There is no evidence that U.S. insurers and U.K. insurers are safe. More validation is required."
+    rows[0]["summary"] = (
+        "There is no evidence that U.S. insurers and U.K. insurers are safe. More validation is required."
+    )
     payload = json.loads(output(rows))
     for lang in ("zh", "en"):
         payload[lang]["articles"][0]["excerpt"] = "insurers are safe."

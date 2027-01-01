@@ -269,7 +269,9 @@ class DocumentResearch:
             "status": (
                 "ready_publication_usable"
                 if ready_target
-                else "standard_index_present" if kb[1] else "body_unavailable"
+                else "standard_index_present"
+                if kb[1]
+                else "body_unavailable"
             ),
             "publication_id": manifest.get("publication_id"),
             "index_version": manifest.get("index_version_id"),
@@ -304,7 +306,9 @@ class DocumentResearch:
         required_body_terms = (
             ("sample", "respond", "participant", "response")
             if body_query == "sample respondents"
-            else ("limit", "caution", "constraint") if body_query == "limitations" else ()
+            else ("limit", "caution", "constraint")
+            if body_query == "limitations"
+            else ()
         )
         evidence = []
         if manifest["usable"]:

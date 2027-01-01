@@ -171,7 +171,9 @@ class Storage:
         self.database = (
             database
             if isinstance(database, DatabaseConfig)
-            else DatabaseConfig(database) if database is not None else resolve_database_config()
+            else DatabaseConfig(database)
+            if database is not None
+            else resolve_database_config()
         )
         self.db_path = self.database  # Kept as an opaque compatibility name for service callers.
         self.data_root = (
@@ -197,7 +199,9 @@ class Storage:
         instance.database = (
             database
             if isinstance(database, DatabaseConfig)
-            else DatabaseConfig(database) if database is not None else resolve_database_config()
+            else DatabaseConfig(database)
+            if database is not None
+            else resolve_database_config()
         )
         instance.db_path = instance.database
         instance.data_root = (
@@ -240,7 +244,9 @@ class Storage:
         instance.database = (
             database
             if isinstance(database, DatabaseConfig)
-            else DatabaseConfig(database) if database is not None else resolve_database_config()
+            else DatabaseConfig(database)
+            if database is not None
+            else resolve_database_config()
         )
         instance.db_path = instance.database
         instance.data_root = (
@@ -2373,7 +2379,7 @@ class Storage:
         values.append(self.now())
         values.extend((run_id, stage_name))
         self._conn.execute(
-            f"UPDATE pipeline_stage SET {', '.join(fields)} " "WHERE run_id = ? AND stage_name = ?",
+            f"UPDATE pipeline_stage SET {', '.join(fields)} WHERE run_id = ? AND stage_name = ?",
             values,
         )
         self._maybe_commit()
@@ -4276,7 +4282,8 @@ class Storage:
                   )
             )
         """
-        total = int(self._conn.execute(f"""
+        total = int(
+            self._conn.execute(f"""
                 SELECT COUNT(*)
                 FROM (
                     SELECT id
@@ -4287,7 +4294,8 @@ class Storage:
                     FROM weekly_update_summaries AS legacy
                     WHERE {legacy_not_published}
                 )
-                """).fetchone()[0])
+                """).fetchone()[0]
+        )
         cur = self._conn.execute(
             f"""
             SELECT source, id, period_start, period_end, generated_at, file_count,
@@ -5413,7 +5421,7 @@ class Storage:
                 s.file_url, s.profile_id, s.markdown_hash, s.profile_config_hash
             FROM global_chunks g
             JOIN file_chunk_sets s ON s.chunk_set_id = g.chunk_set_id
-            WHERE g.chunk_set_id IN ({','.join('?' for _ in ids)})
+            WHERE g.chunk_set_id IN ({",".join("?" for _ in ids)})
               AND s.status = 'ready'
             ORDER BY s.file_url, g.chunk_set_id, g.chunk_index
             """,
@@ -5474,7 +5482,7 @@ class Storage:
                    status
             FROM chunk_embeddings
             WHERE embedding_identity_key = ?
-              AND chunk_id IN ({','.join('?' for _ in ids)})
+              AND chunk_id IN ({",".join("?" for _ in ids)})
             """,
             (MAX_EMBEDDING_VECTOR_JSON_BYTES, key, *ids),
         ).fetchall()

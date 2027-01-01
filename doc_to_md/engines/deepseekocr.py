@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import base64
-from io import BytesIO
 import re
+from io import BytesIO
 from pathlib import Path
 from typing import List, Sequence, Tuple, TypeVar
 
 from config.settings import get_settings
+from doc_to_md.engines.base import Engine, EngineResponse, RetryableRequestMixin
 from doc_to_md.pipeline.text_extraction import extract_text
 from doc_to_md.utils.tokens import split_by_tokens
-from doc_to_md.engines.base import Engine, EngineResponse, RetryableRequestMixin
 
 T = TypeVar("T")
 
@@ -19,9 +19,9 @@ T = TypeVar("T")
 class DeepSeekOCREngine(RetryableRequestMixin, Engine):
     """Send documents to DeepSeek-OCR's OpenAI-compatible API for vision/text processing.
 
-Note: DeepSeek-OCR's OpenAI-compatible API only supports one image per request.
-Multi-image batching is not supported; each page must be sent in a separate call.
-"""
+    Note: DeepSeek-OCR's OpenAI-compatible API only supports one image per request.
+    Multi-image batching is not supported; each page must be sent in a separate call.
+    """
 
     name = "deepseekocr"
     _PDF_RENDER_DPI = 220
@@ -50,7 +50,9 @@ Multi-image batching is not supported; each page must be sent in a separate call
         try:
             from openai import OpenAI  # type: ignore
         except ImportError as exc:  # pragma: no cover
-            raise RuntimeError("DeepSeek-OCR engine requires `openai`. Install it via `pip install openai`.") from exc
+            raise RuntimeError(
+                "DeepSeek-OCR engine requires `openai`. Install it via `pip install openai`."
+            ) from exc
 
         super().__init__(retry_attempts=settings.siliconflow_retry_attempts)
         self.api_key = resolved_api_key
@@ -148,7 +150,9 @@ Multi-image batching is not supported; each page must be sent in a separate call
             raise ValueError("No images provided to DeepSeek OCR")
 
         page_no, base64_image = images[0]
-        user_prompt = self._build_user_prompt_for_images(filename, [page_no], page_index, page_total)
+        user_prompt = self._build_user_prompt_for_images(
+            filename, [page_no], page_index, page_total
+        )
 
         content = [
             {
@@ -190,7 +194,9 @@ Multi-image batching is not supported; each page must be sent in a separate call
         try:
             import pypdfium2 as pdfium  # type: ignore
         except ImportError as exc:  # pragma: no cover
-            raise RuntimeError("DeepSeek-OCR PDF rendering requires `pypdfium2`. Install via `pip install pypdfium2`.") from exc
+            raise RuntimeError(
+                "DeepSeek-OCR PDF rendering requires `pypdfium2`. Install via `pip install pypdfium2`."
+            ) from exc
 
         rendered: list[Tuple[int, str]] = []
         pdf = pdfium.PdfDocument(str(path))
@@ -216,14 +222,18 @@ Multi-image batching is not supported; each page must be sent in a separate call
         sanitized = (text or "").strip()
         if not sanitized:
             return [sanitized]
-        return split_by_tokens(sanitized, max_tokens=self.max_tokens, overlap_tokens=self.chunk_overlap)
+        return split_by_tokens(
+            sanitized, max_tokens=self.max_tokens, overlap_tokens=self.chunk_overlap
+        )
 
     def _chunk_sequence(self, items: Sequence[T], size: int) -> List[Sequence[T]]:
         if size <= 0:
             return [items]
         return [items[i : i + size] for i in range(0, len(items), size)]
 
-    def _build_user_prompt(self, filename: str, text: str, chunk_index: int, chunk_total: int) -> str:
+    def _build_user_prompt(
+        self, filename: str, text: str, chunk_index: int, chunk_total: int
+    ) -> str:
         chunk_context = ""
         if chunk_total > 1:
             chunk_context = (
@@ -240,7 +250,9 @@ Multi-image batching is not supported; each page must be sent in a separate call
         )
 
     @staticmethod
-    def _build_user_prompt_for_images(filename: str, page_numbers: Sequence[int], page_index: int, page_total: int) -> str:
+    def _build_user_prompt_for_images(
+        filename: str, page_numbers: Sequence[int], page_index: int, page_total: int
+    ) -> str:
         page_note = ""
         if page_total > 1:
             page_note = f"This is page {page_index} of {page_total} from '{filename}'. Maintain continuity across pages.\n"
@@ -253,7 +265,11 @@ Multi-image batching is not supported; each page must be sent in a separate call
 
     def _compose_markdown(self, filename: str, parts: Sequence[str], page_total: int) -> str:
         cleaned_parts = [part.strip() for part in parts if part and part.strip()]
-        body = "\n\n".join(cleaned_parts) if cleaned_parts else "_No content returned by DeepSeek-OCR._"
+        body = (
+            "\n\n".join(cleaned_parts)
+            if cleaned_parts
+            else "_No content returned by DeepSeek-OCR._"
+        )
         if page_total <= 1:
             return body
         notice = (

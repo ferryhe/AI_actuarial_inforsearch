@@ -2394,9 +2394,9 @@ class _KBListStorageView:
             if identity_error:
                 self._coverage[kb_id]["binding_error"] = identity_error
             elif identity and requested_key and not allow_ready:
-                self._coverage[kb_id][
-                    "binding_error"
-                ] = "embedding_identity_key is not allowed by the current server configuration"
+                self._coverage[kb_id]["binding_error"] = (
+                    "embedding_identity_key is not allowed by the current server configuration"
+                )
             identity_rows.append(
                 (
                     kb_id,
@@ -5320,7 +5320,7 @@ def list_knowledge_base_files(
             params.append(status_filter)
         source = f"""FROM rag_kb_files kf JOIN files f ON kf.file_url = f.url
             LEFT JOIN catalog_items c ON c.file_url = kf.file_url
-            WHERE {' AND '.join(where)}"""
+            WHERE {" AND ".join(where)}"""
         total = int(storage._conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0])
         cursor = storage._conn.execute(
             f"""SELECT kf.file_url, f.title, c.category, f.source_site,

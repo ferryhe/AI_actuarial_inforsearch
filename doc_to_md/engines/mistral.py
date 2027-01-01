@@ -13,8 +13,8 @@ from typing import Callable, List, Tuple, TypeVar
 from pypdf import PdfReader, PdfWriter
 
 from config.settings import get_settings
-from doc_to_md.utils.tokens import count_tokens
 from doc_to_md.engines.base import Engine, EngineAsset, EngineResponse
+from doc_to_md.utils.tokens import count_tokens
 
 T = TypeVar("T")
 
@@ -46,7 +46,9 @@ class MistralEngine(Engine):
         try:
             from mistralai import Mistral  # type: ignore
         except ImportError as exc:  # pragma: no cover
-            raise RuntimeError("Mistral engine requires `mistralai`. Install via `pip install mistralai`.") from exc
+            raise RuntimeError(
+                "Mistral engine requires `mistralai`. Install via `pip install mistralai`."
+            ) from exc
 
         self.api_key = resolved_api_key
         self.model = model or settings.mistral_default_model
@@ -57,8 +59,12 @@ class MistralEngine(Engine):
         self.max_pages_per_chunk = settings.mistral_max_pages_per_chunk
         default_extract_footer = bool(getattr(settings, "mistral_extract_footer", True))
         default_extract_header = bool(getattr(settings, "mistral_extract_header", True))
-        self.extract_footer = default_extract_footer if extract_footer is None else bool(extract_footer)
-        self.extract_header = default_extract_header if extract_header is None else bool(extract_header)
+        self.extract_footer = (
+            default_extract_footer if extract_footer is None else bool(extract_footer)
+        )
+        self.extract_header = (
+            default_extract_header if extract_header is None else bool(extract_header)
+        )
         self._retry_backoff = 1.5
         self.client = Mistral(api_key=self.api_key, timeout_ms=self.timeout_ms)
 
@@ -123,7 +129,9 @@ class MistralEngine(Engine):
             tokens_per_page.append(count_tokens(page_text))
 
         if total_pages <= self.max_pages_per_chunk and sum(tokens_per_page) <= self.max_pdf_tokens:
-            return [_DocumentChunk(data=original_bytes, label=path.name, page_range=(1, total_pages))]
+            return [
+                _DocumentChunk(data=original_bytes, label=path.name, page_range=(1, total_pages))
+            ]
 
         chunks: list[_DocumentChunk] = []
         start = 0
@@ -224,7 +232,9 @@ class MistralEngine(Engine):
                 time.sleep(delay)
                 delay *= 2
         assert last_exc is not None
-        raise RuntimeError(f"Operation '{operation}' failed after {self.retry_attempts} attempts") from last_exc
+        raise RuntimeError(
+            f"Operation '{operation}' failed after {self.retry_attempts} attempts"
+        ) from last_exc
 
     def _render_markdown_and_assets(self, title: str, response) -> Tuple[str, List[EngineAsset]]:
         sections: List[str] = [f"# {title}", ""]
@@ -236,7 +246,9 @@ class MistralEngine(Engine):
             cleaned_page = self._strip_placeholder_images(getattr(page, "markdown", "") or "")
             sections.append(cleaned_page or "_No text extracted on this page._")
 
-            image_snippets, page_assets = self._render_images(normalized_stem, getattr(page, "images", []), page.index)
+            image_snippets, page_assets = self._render_images(
+                normalized_stem, getattr(page, "images", []), page.index
+            )
             if image_snippets:
                 sections.extend(image_snippets)
             assets.extend(page_assets)
@@ -245,7 +257,9 @@ class MistralEngine(Engine):
 
         return "\n".join(sections).strip(), assets
 
-    def _render_images(self, normalized_stem: str, images, page_index: int) -> Tuple[List[str], List[EngineAsset]]:
+    def _render_images(
+        self, normalized_stem: str, images, page_index: int
+    ) -> Tuple[List[str], List[EngineAsset]]:
         if not self.include_images or not images:
             return [], []
 

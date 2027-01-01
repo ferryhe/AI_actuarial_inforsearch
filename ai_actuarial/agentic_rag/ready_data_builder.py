@@ -1299,8 +1299,7 @@ def validate(output_dir: str) -> dict:
         orphan_docs = row_doc_ids - catalog_doc_ids
         if orphan_docs:
             errors.append(
-                f"{len(orphan_docs)} {label} doc_ids not in catalog "
-                f"(e.g. {list(orphan_docs)[:3]})"
+                f"{len(orphan_docs)} {label} doc_ids not in catalog (e.g. {list(orphan_docs)[:3]})"
             )
         row_section_ids = {e.get("section_id", "") for e in rows if e.get("section_id")}
         orphan_sections = row_section_ids - known_section_ids

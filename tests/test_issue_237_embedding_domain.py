@@ -433,9 +433,9 @@ def test_supported_default_embedding_models_have_known_dimensions() -> None:
     }
     dimensions = {key: infer_embedding_dimension(key[1]) for key in supported_models}
 
-    assert all(
-        type(dimension) is int and dimension > 0 for dimension in dimensions.values()
-    ), dimensions
+    assert all(type(dimension) is int and dimension > 0 for dimension in dimensions.values()), (
+        dimensions
+    )
     assert {key: dimensions[key] for key in expected_dimensions} == expected_dimensions
 
 

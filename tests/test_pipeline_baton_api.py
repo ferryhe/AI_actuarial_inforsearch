@@ -17,8 +17,8 @@ def test_pipeline_baton_api_uses_runtime_bridge_and_existing_permissions(
     app.state.pipeline_baton_status = lambda: view
     app.state.pipeline_baton_start = lambda: calls.append(("start", None)) or view
     app.state.pipeline_baton_tick = lambda: calls.append(("tick", None)) or view
-    app.state.pipeline_baton_configure = (
-        lambda overrides: calls.append(("config", overrides)) or view
+    app.state.pipeline_baton_configure = lambda overrides: (
+        calls.append(("config", overrides)) or view
     )
     reader_headers = {"Authorization": f"Bearer {seed['reader_token']}"}
     operator_headers = {"Authorization": f"Bearer {seed['operator_token']}"}

@@ -36,7 +36,9 @@ def validate_file(path: Path) -> Literal[True]:
         raise FileValidationError(f"File is empty: {path}")
     if file_size > MAX_FILE_SIZE_BYTES:
         size_mb = file_size / (1024 * 1024)
-        raise FileValidationError(f"File too large: {size_mb:.1f}MB exceeds limit of {MAX_FILE_SIZE_MB}MB")
+        raise FileValidationError(
+            f"File too large: {size_mb:.1f}MB exceeds limit of {MAX_FILE_SIZE_MB}MB"
+        )
 
     try:
         with path.open("rb") as f:
@@ -67,4 +69,3 @@ def is_likely_corrupted_docx(path: Path) -> bool:
     except Exception:  # noqa: BLE001
         return True
     return False
-

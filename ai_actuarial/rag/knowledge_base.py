@@ -91,7 +91,9 @@ class KnowledgeBaseManager:
     """
 
     def __init__(
-        self, storage, config: Optional[RAGConfig] = None  # ai_actuarial.storage.Storage instance
+        self,
+        storage,
+        config: Optional[RAGConfig] = None,  # ai_actuarial.storage.Storage instance
     ):
         """
         Initialize KB manager.
@@ -563,7 +565,7 @@ class KnowledgeBaseManager:
         conn.execute(
             f"""
             UPDATE rag_knowledge_bases 
-            SET {', '.join(updates)}
+            SET {", ".join(updates)}
             WHERE kb_id = ?
         """,
             params,

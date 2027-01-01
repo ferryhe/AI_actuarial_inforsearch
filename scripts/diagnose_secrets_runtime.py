@@ -172,7 +172,7 @@ def build_report(args: argparse.Namespace) -> dict[str, Any]:
     dotenv_values = _parse_env_file(env_path)
     env_values = _merged_env(dotenv_values)
     config_path = Path(args.config).expanduser() if args.config else Path(get_sites_config_path())
-    config = load_yaml(str(config_path), default={})
+    load_yaml(str(config_path), default={})
     database_url = env_values.get(args.database_url_env)
     db_summary, credentials, routing, db_error = _db_report(database_url)
 

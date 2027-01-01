@@ -114,6 +114,6 @@ python .agents/skills/local-actuarial-flow/scripts/local_flow.py report --date 2
 
 `report` 默认仍输出 JSON；`--format markdown` 输出人类可读表，`--language zh|en` 选择中文或英文（默认 zh），仅影响 Markdown，不改变 JSON、数据范围或状态。偏好优先级为显式 CLI 参数、用户明确指定的报告语言、对话语言、中文回退。中文 30 请求预算提示固定使用“30次访问预算用完，下次继续”，英文对应 “The 30-request budget is exhausted; continue next time.” `--json` 保持兼容。Markdown 开头的执行摘要应简述整体完成度、可见产出、主要阻塞/纯预算暂停和建议。传入 `--runtime-output` 后，只有与当前非预览运行精确匹配的回执可作为本次结果；同日较早回执保留为历史，不可替代失败或缺失的当前尝试。未提供运行输出时可按日期展示已有回执数量和错误，但须明确当前运行关联未知；不得把它们写成本次运行成功。建议把计划内未运行与已尝试但缺回执分开：前者核实是否应执行，后者核对当前回执。预览、monitor-only 和 hold 分开说明，不计入来源采集。实际来源、转换、目标错误不可被预算提示遮盖；纯预算暂停单列。缺少指标保持未知。建议仅为后续检查，不表示已执行重试、提升预算、删除数据或更改发布规则。可选 `--runtime-output` 读取同日期 `run-daily` JSON，指出有运行证据但缺 final receipt 的站点并显示实际整轮耗时。运行输出只提供可见性，不参与失败 case 折叠、关闭或研究队列。报告包含当日计划/实际站点、来源请求/页面/新链接、文件类型、Hub 新增/重复、转换、AI 首类候选、国内/海外入库及可搜索状态和逐站停止阶段。观察统计包括同日重跑，唯一计数只从精确身份集合生成。`ack` 与各自的 Ready 状态分开；pending/unknown/not_required 不被误报为成功或网页故障。跨日积压需未来按目标和 `content_version_id` 去重读取，不能把多份回执快照直接相加。
 
-需要 Python 3.10+ 和可用的 `America/New_York` IANA 时区数据；Windows 如缺数据，在同一 Python 环境安装 `tzdata`。helper 只规划、读取 JSON 并输出 JSON 或 Markdown，不访问网站、Hub 或目标服务，不写 ledger，也不启用定时任务。
+需要 Python 3.13+ 和可用的 `America/New_York` IANA 时区数据；Windows 如缺数据，在同一 Python 环境安装 `tzdata`。helper 只规划、读取 JSON 并输出 JSON 或 Markdown，不访问网站、Hub 或目标服务，不写 ledger，也不启用定时任务。
 
 06:00 采集的 `collection_quality.relationships` 记录当前页缺少已核验关系、PDF 反链失效、译件角色或语种异常、双站回读不一致及回读待确认。每条按当前源版本、目标版本和原因去重，保存两端回读和处置建议。同期 v2 回执和 `run-daily` 输出记录同一份结果。09:00 报告读取前一日完全匹配的非预览运行和回执。缺回执、版本不匹配或目标失联时保留未知；后续取得证据才记录恢复。关联复核使用现有采集请求预算及双站增量同步。

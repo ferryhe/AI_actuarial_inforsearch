@@ -1152,7 +1152,7 @@ def _primary_anchor(link, title):
 
 
 def _attachment_role(link, page_language):
-    label = f'{link["anchor"]} {link["section"]}'.lower()
+    label = f"{link['anchor']} {link['section']}".lower()
     if re.search(r"proceedings|compilation|collected papers|chapter|合订|论文集|分篇", label):
         return "compilation_part"
     if re.search(r"related|references?|further reading|相关|参考", label):
@@ -1628,7 +1628,9 @@ def _primary_material_id(cursor, page, body_id, earlier_introduction):
         return (
             introduction["material_id"]
             if introduction
-            else body["material_id"] if body else body_id
+            else body["material_id"]
+            if body
+            else body_id
         )
     if introduction["material_id"] != page_id or introduction["role"] != "introduction":
         return None
@@ -1803,7 +1805,7 @@ def _linked_suggestion_order(item):
 def _linked_secondary_role(link, language, expected, lines):
     if role := _attachment_role(link, language):
         return role
-    label = f'{link["anchor"]} {link["section"]}'
+    label = f"{link['anchor']} {link['section']}"
     if re.search(r"\b(?:abstract|executive summary|report summary)\b", label, re.I):
         return "abstract"
     if re.search(r"\b(?:essay collection|collection of essays)\b", label, re.I):
@@ -2067,8 +2069,12 @@ def _candidate_links(
         elif fetch and fetch["status"] in {"source_recheck_required", "retrieval_failed"}:
             status, reason = "pending", fetch["status"]
         elif fetch and fetch.get("status") != "fetched":
-            status, reason = "unavailable", fetch.get("rejection_reason") or (
-                "returned_html" if fetch.get("actual_type") == "html" else str(fetch["status"])
+            status, reason = (
+                "unavailable",
+                fetch.get("rejection_reason")
+                or (
+                    "returned_html" if fetch.get("actual_type") == "html" else str(fetch["status"])
+                ),
             )
         elif target and check != "verified":
             status, reason = "unavailable", check

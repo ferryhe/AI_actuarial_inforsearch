@@ -113,7 +113,9 @@ def _extract_docx(path: Path) -> str:
         return "[DOCX file appears to be corrupted or invalid]"
 
     if Document is None:  # pragma: no cover
-        raise RuntimeError("DOCX extraction requires `python-docx`. Install it via `pip install python-docx`.")
+        raise RuntimeError(
+            "DOCX extraction requires `python-docx`. Install it via `pip install python-docx`."
+        )
 
     doc = Document(str(path))
     paragraphs = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
@@ -140,4 +142,3 @@ def _extract_text_file(path: Path) -> str:
     if path.suffix.lower() in {".html", ".htm"}:
         raw = html.unescape(raw)
     return raw.strip()
-

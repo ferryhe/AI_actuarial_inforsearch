@@ -2903,8 +2903,10 @@ def test_metadata_backfill_preserves_historical_hub_signature_and_rejects_stale_
     monkeypatch.setattr(
         runtime,
         "_invoke_target_worker",
-        lambda _config, _target, payload: sent_payloads.append(payload)
-        or {"schema_version": 1, "target": "china", "dry_run": True},
+        lambda _config, _target, payload: (
+            sent_payloads.append(payload)
+            or {"schema_version": 1, "target": "china", "dry_run": True}
+        ),
     )
     config = {"hub_connection_file": "hub.json"}
 
@@ -5349,7 +5351,7 @@ def test_france_current_memoir_listing_discovers_public_detail_pdf(
     listing_url = site.seeds[0]
     detail_url = f"{listing_url}?id=4846c6057c963bcd1c19c2921023050a"
     document_url = (
-        "https://www.institutdesactuaires.com/docs/mem/" "92120aac7893c2700f17b737734ddad1.pdf"
+        "https://www.institutdesactuaires.com/docs/mem/92120aac7893c2700f17b737734ddad1.pdf"
     )
     listing = (
         '<html><body><h1>Mémoires d’actuariat</h1><a href="?id=4846c6057c963bcd1c19c2921023050a">'

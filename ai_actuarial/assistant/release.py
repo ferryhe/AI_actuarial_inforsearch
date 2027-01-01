@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from ai_actuarial.agent_runtime.artifacts import ArtifactError, ArtifactStore, RevisionConflict
+from ai_actuarial.agent_runtime.artifacts import ArtifactError, ArtifactStore
 from ai_actuarial.api.deps import PUBLIC_BROWSE_PERMISSIONS
 from ai_actuarial.build_info import get_build_info
 

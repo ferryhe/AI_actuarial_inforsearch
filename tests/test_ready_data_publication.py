@@ -324,17 +324,17 @@ def test_rollback_fail_closes_invalid_slot_publication_invariants(
                 )
             elif corruption == "active_wrong_profile":
                 storage._conn.execute(
-                    "UPDATE agentic_ready_publications SET profile = ? " "WHERE publication_id = ?",
+                    "UPDATE agentic_ready_publications SET profile = ? WHERE publication_id = ?",
                     ("special", expected_active),
                 )
             elif corruption == "previous_wrong_kb":
                 storage._conn.execute(
-                    "UPDATE agentic_ready_publications SET kb_id = ? " "WHERE publication_id = ?",
+                    "UPDATE agentic_ready_publications SET kb_id = ? WHERE publication_id = ?",
                     ("kb-other", expected_previous),
                 )
             else:
                 storage._conn.execute(
-                    "UPDATE agentic_ready_publications SET profile = ? " "WHERE publication_id = ?",
+                    "UPDATE agentic_ready_publications SET profile = ? WHERE publication_id = ?",
                     ("special", expected_previous),
                 )
 
@@ -1020,10 +1020,13 @@ def test_sqlite_schema_status_rejects_legacy_draft_identity_without_mutating(
         }
         assert after_schema == before_schema
         assert "publication_revision" not in after_schema
-        assert check.execute("""
+        assert (
+            check.execute("""
             SELECT active_publication_id, previous_publication_id
             FROM agentic_ready_slots
-            """).fetchone() == slot_pointer
+            """).fetchone()
+            == slot_pointer
+        )
         assert (
             check.execute(
                 "SELECT 1 FROM sqlite_schema WHERE name = ?",

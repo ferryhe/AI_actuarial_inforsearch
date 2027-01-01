@@ -221,9 +221,9 @@ def test_app_correction_serializes_with_import_after_old_source_key_read(storage
         assert outcomes["import_old_key"] == "pending"
         correction_thread.start()
         correction_started = True
-        assert correction_file_lock_attempted.wait(
-            10
-        ), "correction did not attempt Storage's native per-URL lock"
+        assert correction_file_lock_attempted.wait(10), (
+            "correction did not attempt Storage's native per-URL lock"
+        )
         assert not correction_done.wait(0.25), "correction passed the paused import's file lock"
     finally:
         resume_import.set()

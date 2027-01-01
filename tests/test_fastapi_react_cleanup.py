@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
+
+from packaging.requirements import Requirement
 
 from ai_actuarial.cli import build_parser
 
@@ -22,13 +25,13 @@ def test_runtime_tree_no_longer_contains_legacy_web_assets() -> None:
     assert not (ROOT / "ai_actuarial" / "web").exists()
 
 
+def _runtime_packages() -> set[str]:
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    return {Requirement(dep).name.lower() for dep in project["dependencies"]}
+
+
 def test_requirements_do_not_include_flask_runtime_dependencies() -> None:
-    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
-    normalized = {
-        line.strip().split("==", 1)[0].split(">=", 1)[0].lower()
-        for line in requirements
-        if line.strip() and not line.strip().startswith("#")
-    }
+    normalized = _runtime_packages()
 
     assert "flask" not in normalized
     assert "flask-limiter" not in normalized
@@ -37,12 +40,7 @@ def test_requirements_do_not_include_flask_runtime_dependencies() -> None:
 
 
 def test_requirements_do_not_include_local_embedding_or_gpu_heavy_dependencies() -> None:
-    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
-    normalized = {
-        line.strip().split("==", 1)[0].split(">=", 1)[0].lower()
-        for line in requirements
-        if line.strip() and not line.strip().startswith("#")
-    }
+    normalized = _runtime_packages()
 
     assert "keybert" not in normalized
     assert "sentence-transformers" not in normalized
@@ -65,12 +63,7 @@ def test_dockerfile_installs_java_without_gpu_heavy_runtime_packages() -> None:
 
 
 def test_requirements_use_docling_slim_without_standard_heavy_extra() -> None:
-    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
-    normalized = {
-        line.strip().split("==", 1)[0].split(">=", 1)[0].lower()
-        for line in requirements
-        if line.strip() and not line.strip().startswith("#")
-    }
+    normalized = _runtime_packages()
 
     assert "docling-slim" in normalized
     assert "docling-parse" in normalized
