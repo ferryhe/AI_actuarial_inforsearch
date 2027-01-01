@@ -31,6 +31,61 @@ def _identity(owned):
     return owned["version_id"], owned["url"], owned["sha256"]
 
 
+def validate_publication_reference(reference):
+    if reference is None:
+        return
+    keys = {"value", "kind", "scope", "source_url", "observation", "observed_version"}
+    if not isinstance(reference, dict) or set(reference) - keys:
+        raise ValueError("invalid publication reference fields")
+    value, source = reference.get("value"), reference.get("source_url")
+    observation, version = reference.get("observation"), reference.get("observed_version")
+    if not (
+        isinstance(value, str)
+        and len(value) == 10
+        and normalize_date(value) == value
+        and isinstance(source, str)
+        and _url(source)
+        and reference.get("kind") in {"observed_public", "public_by"}
+        and reference.get("scope") in {"exact_version", "related_copy", "prior_page"}
+        and isinstance(observation, str)
+        and 0 < len(observation) <= 160
+        and isinstance(version, str)
+        and 0 < len(version) <= 160
+    ):
+        raise ValueError("invalid publication reference evidence")
+
+
+def publication_references(storage, urls):
+    if not urls:
+        return {}
+    rows = storage._conn.execute(
+        """SELECT ref.payload FROM (
+            SELECT DISTINCT ON (version_id) version_id, payload
+            FROM original_date_events
+            WHERE url = ANY(?) AND jsonb_exists(payload, 'publication_reference')
+            ORDER BY version_id, revision DESC
+        ) ref
+        JOIN LATERAL (
+            SELECT payload, verification FROM original_date_events
+            WHERE version_id = ref.version_id
+            ORDER BY jsonb_exists(payload, 'operator_publication_date') DESC, revision DESC
+            LIMIT 1
+        ) latest ON latest.verification = 'verified'
+          AND NOT jsonb_exists(latest.payload, 'operator_publication_date')
+        WHERE jsonb_typeof(ref.payload->'publication_reference') = 'object'""",
+        (list(urls),),
+    ).fetchall()
+    result = {}
+    for (event,) in rows:
+        identity = event["source_version"]
+        if not _binding_conflict(storage, *_identity(identity)):
+            result[identity["url"], identity["sha256"]] = {
+                **event["publication_reference"],
+                "version_id": identity["version_id"],
+            }
+    return result
+
+
 def _binding_conflict(storage, version_id, url, sha256):
     identity = (version_id, url, sha256)
     prior = storage._conn.execute(
@@ -135,6 +190,7 @@ def apply_date_projection(payload, *, storage_factory=None):
                     _positive(revision) and _positive(version_id) and _url(url) and _digest(sha256)
                 ):
                     raise ValueError("invalid original date event identity")
+                validate_publication_reference(event.get("publication_reference"))
                 if revision <= current:
                     prior = storage._conn.execute(
                         "SELECT payload FROM original_date_events WHERE revision = ?", (revision,)
