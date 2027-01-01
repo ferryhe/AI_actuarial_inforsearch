@@ -23,6 +23,7 @@ from ai_actuarial.source_portals import (
     SOURCE_PORTALS,
     SOURCE_PORTALS_BY_KEY,
     SOURCE_PORTALS_BY_URL,
+    source_portal_for_observation,
 )
 from tests.postgres_helpers import uninitialized_postgres_url_for_path
 
@@ -40,11 +41,12 @@ def _database_schema(tmp_path: Path, name: str) -> tuple[str, str]:
 
 def test_catalog_urls_are_exact_runtime_site_seeds_and_aliases() -> None:
     assert SOURCE_PORTAL_URLS
-    assert len(SOURCE_PORTALS) == 30
+    monitored = [portal for portal in SOURCE_PORTALS if portal.site_ids]
+    assert len(monitored) == 30
     assert "istituto-historical-site" not in SOURCE_PORTALS_BY_KEY
     represented = {site_id for portal in SOURCE_PORTALS for site_id in portal.site_ids}
     assert set(runtime.SITES) - represented == set()
-    for portal in SOURCE_PORTALS:
+    for portal in monitored:
         assert set(portal.site_ids) <= set(runtime.SITES)
         assert portal.extraction_source_id in runtime.SITES
         site = runtime.SITES[portal.extraction_source_id]
@@ -67,6 +69,35 @@ def test_catalog_urls_are_exact_runtime_site_seeds_and_aliases() -> None:
         "soa-ai-topic-landing"
     )
     assert "https://www.actuaries.org.uk/insight/" in SOURCE_PORTAL_URLS
+
+
+@pytest.mark.parametrize(
+    ("raw_source", "source_key", "referrer"),
+    [
+        ("arxiv", "pending", "https://arxiv.org/abs/2612.34833v1"),
+        ("local_docling", "arxiv", "https://www.soa.org/research/papers/"),
+    ],
+)
+def test_arxiv_card_has_no_rotation_or_catalog_capture(raw_source, source_key, referrer) -> None:
+    from ai_actuarial.api.services.read import _source_intake_updates
+
+    portal = SOURCE_PORTALS_BY_KEY["arxiv"]
+    assert not portal.site_ids and not portal.capture_urls and portal.extraction_source_id is None
+    assert portal.url in SOURCE_PORTAL_URLS and portal.url not in SOURCE_PORTALS_BY_URL
+    assert "arxiv" not in runtime.SITES
+    assert "arxiv" not in runtime._load_flow_module().ACTIVE_SITES
+    assert source_portal_for_observation("arxiv", "") is None
+    assert source_portal_for_observation("arxiv", "http://arxiv.org/pdf/2612.34833v1") is None
+    assert source_portal_for_observation("arxiv", "https://mirror.example/pdf/2612.34833v1") is None
+    article = {
+        "url": "https://arxiv.org/pdf/2612.34833v1",
+        "source_site": raw_source,
+        "source_key": source_key,
+        "source_page_url": referrer,
+        "first_seen": "2027-01-01T15:22:23Z",
+    }
+    records = _source_intake_updates(None, {"arxiv"}, rows=iter([(article, "new", "2026-12-21")]))
+    assert records["arxiv"][0]["files"][0]["published_on"] == "2026-12-21"
 
 
 def test_soa_ai_card_entries_and_fixed_collection_sources() -> None:
@@ -2136,6 +2167,8 @@ def test_source_portal_app_sync_and_database_role_filter(tmp_path: Path) -> None
     assert [row["url"] for row in exported] == ["https://www.soa.org/research/ai-pricing-study"]
 
     source_portals = list_source_portals(db_path=app_url)["portals"]
+    arxiv = next(item for item in source_portals if item["portal_key"] == "arxiv")
+    assert arxiv["url"] == "https://arxiv.org/" and arxiv["updates"] == []
     synced = next(item for item in source_portals if item["portal_key"] == portal.portal_key)
     assert [item["acquired_on"] for item in synced["updates"]] == ["2026-11-01", "2026-10-31"]
     assert "capture_id" not in synced["updates"][0]

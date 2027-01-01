@@ -447,6 +447,8 @@ def test_unknown_receipt_format_cannot_guess_or_remove_overlay(storage, format_v
         ("https://www.soa.org/research/ai.pdf", "soa-research", "soa"),
         ("https://actuaries.org.hk/paper.pdf", "iaa", "ashk"),
         ("https://actuaries.org/paper.pdf", "ashk", "iaa"),
+        ("https://arxiv.org/pdf/2612.34833v1", "local_docling", "arxiv"),
+        ("https://mirror.example/pdf/2612.34833v1", "arxiv", "pending"),
     ],
 )
 def test_exact_publisher_resolution(storage, url, raw, key):
