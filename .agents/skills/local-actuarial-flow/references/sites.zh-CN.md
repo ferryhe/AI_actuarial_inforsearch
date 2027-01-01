@@ -44,3 +44,5 @@
 | 32 | `conac-mexico` / Colegio Nacional de Actuarios | collect | playbook 的 `--apply-filters` 不受支持，实际脚本也未写出 `--write-candidates` 文件；先修 CLI/产物合同，并让固定入口发现的正文页继续进入队列。2026-10-30 官方 `/s/...pdf` 链接实际跳到 `static1.squarespace.com` PDF；先核对来源页与最终对象的绑定，再评估限定路径的 CDN 许可，不放开任意跨域跳转。 |
 
 所有 32 项的 `collect.py` 只能发现/预分桶或转换候选，没有统一完成下载、Markdown、Hub 增量写入、双语摘要/分类、AI 双端同步和日报。IABA/EAA 等零候选仍可能是有效结果；不要因零候选触发无限重试。跨项同文必须用规范 URL 与原件 SHA 核验，不能以一条候选数等同新增版本数。
+
+arXiv 是独立的人工来源卡，32 个轮换监控项之外。只接收用户给出的单篇链接，按 [arXiv 人工采集技能](../../arxiv-manual-intake/SKILL.md)核对版本、原发日期和两站发布。

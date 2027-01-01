@@ -576,6 +576,10 @@ def _publisher_page_kind(url):
         r"/article/[^/]+/?", source.path
     ):
         return "cas"
+    if source.hostname in {"cambridge.org", "www.cambridge.org"} and re.fullmatch(
+        r"/core/journals/[^/]+/article/[^/]+/[0-9A-Fa-f]{32}/?", source.path
+    ):
+        return "cambridge"
     return None
 
 
@@ -978,7 +982,8 @@ def _html_evidence(raw, url, title, *, normalize_html_url=None):
         if semantic and context is not None:
             text = node.get("content")
             add(_fact(semantic, text, text, tree.getpath(node) + "/@content"), context)
-    publisher_node = _publisher_date_node(main_heading, _publisher_page_kind(url))
+    publisher = _publisher_page_kind(url)
+    publisher_node = _publisher_date_node(main_heading, publisher)
     for region in regions:
         region_headings = region.xpath(".//h1")
         if not region_headings or _title(region_headings[0].text_content()) != _title(headline):
@@ -1096,7 +1101,12 @@ def _html_evidence(raw, url, title, *, normalize_html_url=None):
                     continue
                 labelled = _labelled(text, path, html=True)
                 if labelled is None and publication_slot:
-                    if _LABEL.fullmatch(adjacent):
+                    cambridge_byline = "Published online by Cambridge University Press: "
+                    if publisher == "cambridge" and text.startswith(cambridge_byline):
+                        labelled = _visible_date_fact(
+                            "publication", text.removeprefix(cambridge_byline), text, path
+                        )
+                    elif _LABEL.fullmatch(adjacent):
                         labelled = _labelled(adjacent, tree.getpath(adjacent_node), html=True)
                     else:
                         labelled = _visible_date_fact("publication", text, text, path)
@@ -1276,6 +1286,20 @@ def _pdf_evidence(raw, title, url):
     if not expected or end is None:
         return language, [], "pdf_cover_title_unconfirmed"
     evidence = [course_cover] if course_cover else []
+    explicit_label_seen = False
+    source = urlsplit(url)
+    if source.scheme == "https" and source.netloc.casefold() == "arxiv.org":
+        preprint = re.fullmatch(r"/pdf/(\d{4}\.\d{4,5}v1)(?:\.pdf)?", source.path)
+        if preprint:
+            stamp = re.compile(
+                rf"arXiv:{re.escape(preprint[1])} \[[a-zA-Z0-9.-]+\] (\d{{1,2}} [A-Za-z]{{3}} \d{{4}})"
+            )
+            for index, text in cover:
+                if match := stamp.fullmatch(text):
+                    fact = _fact("publication", match[1], text, f"page 1, text line {index}")
+                    if fact:
+                        evidence.append(fact)
+                        explicit_label_seen = True
     if _australian_report_pdf(url) and _australian_dialogue_cover(
         _title(reader.metadata.title or "") if reader.metadata else "",
         expected,
@@ -1290,7 +1314,6 @@ def _pdf_evidence(raw, title, url):
         if _ACTIVITY_DATES.search(text) or _ACTIVITY_PRESENTATION.search(text)
     }
     claimed_value_line = None
-    explicit_label_seen = False
     for position, (index, text) in enumerate(cover_lines):
         if index == claimed_value_line:
             continue
