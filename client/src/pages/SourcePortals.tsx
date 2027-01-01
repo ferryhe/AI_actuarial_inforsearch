@@ -215,7 +215,8 @@ function SourceDailyCollection({ portals }: { portals: SourcePortal[] }) {
   }, [day, retry]);
 
   if (!day) return <p className="text-sm text-muted-foreground">{t("source_portals.no_updates")}</p>;
-  const intake = result?.day === day ? result.intake : undefined;
+  const loadingIntake = result?.day !== day;
+  const intake = loadingIntake ? undefined : result.intake;
 
   return (
     <section className="space-y-4" aria-label={t("source_portals.daily")} data-testid="source-portals-daily">
@@ -227,7 +228,7 @@ function SourceDailyCollection({ portals }: { portals: SourcePortal[] }) {
         </select>
       </div>
       <p className="text-xs text-muted-foreground">{t("source_portals.recent_rule")}</p>
-      {result?.day !== day ? (
+      {loadingIntake ? (
         <p className="text-sm text-muted-foreground" role="status">{t("source_portals.loading_intake")}</p>
       ) : !intake ? (
         <SourcePortalError error={t("source_portals.intake_error")} onRetry={() => setRetry((value) => value + 1)} />
@@ -248,7 +249,9 @@ function SourceDailyCollection({ portals }: { portals: SourcePortal[] }) {
               {!update.manual_intake && (
                 <p className="mt-1 text-sm text-muted-foreground">{t("source_portals.catalog_checked")}</p>
               )}
-              <PortalObservation update={update} intake={entries} />
+              {(!loadingIntake || !update.ai_discovery?.materials.length) && (
+                <PortalObservation update={update} intake={entries} />
+              )}
               {intake && !entries.length ? (
                 <p className="mt-2 text-sm text-muted-foreground">{t("source_portals.no_intake")}</p>
               ) : null}

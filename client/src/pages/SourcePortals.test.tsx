@@ -216,6 +216,21 @@ it.each(["zh", "en"])("links collected daily discoveries to their local details 
   expect(within(disclosure).getByRole("link", { name: "TIERNY B." })).toHaveAttribute("href", discoveryOnly);
 });
 
+it("waits for daily intake before presenting discovery links", async () => {
+  const materials = [{ url: "https://www.soa.org/report.pdf", title: "Discovered report" }];
+  const pendingIntake = new Promise<never>(() => {});
+  state.apiGet.mockImplementation((path: string) => path === "/api/source-portals"
+    ? Promise.resolve({ portals: [{
+      ...portal,
+      updates: [{ ...portal.updates[0], ai_discovery: { materials, partial: false } }],
+    }] })
+    : pendingIntake);
+  renderPortalApp("/source-portals?day=2026-11-01");
+
+  expect(await screen.findByText("source_portals.loading_intake")).toBeVisible();
+  expect(screen.queryByTestId("source-portal-ai-details")).not.toBeInTheDocument();
+});
+
 it.each(["legacy", "verified"])("keeps a long %s public summary short until expanded", async (kind) => {
   const firstLine = "The directory added several research topics.";
   const detail = "The longer published directory summary is still available in the disclosure.";
