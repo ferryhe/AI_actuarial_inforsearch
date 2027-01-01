@@ -26,7 +26,8 @@ from ai_actuarial.source_portals import (
     source_portal_cards,
     source_portal_for_observation,
 )
-from ai_actuarial.storage import Storage
+from ai_actuarial.source_registry import source_sql
+from ai_actuarial.storage import EASTERN_FILE_INTAKE_DATE_SQL, Storage
 
 PUBLIC_FILE_LIST_FIELDS: tuple[str, ...] = (
     "url",
@@ -402,8 +403,34 @@ def _source_intake_updates(
     }
 
 
+def _arxiv_intake_days(storage: Storage, day: date | None = None):
+    day_filter = " = ?" if day is not None else " IS NOT NULL"
+    aggregate = "ARRAY_AGG(url)" if day is not None else "COUNT(*)"
+    # Resolve canonical sources only after narrowing to official paper URLs.
+    return storage._conn.execute(
+        f"""
+        WITH official_files AS MATERIALIZED (
+            SELECT url, sha256, source_site, first_seen
+            FROM files
+            WHERE starts_with(url, 'https://arxiv.org/')
+              AND url ~ '^https://arxiv[.]org/(abs|html|pdf)/[^/?#]+'
+              AND deleted_at IS NULL AND NULLIF(local_path, '') IS NOT NULL
+        )
+        SELECT intake_day, {aggregate} FROM (
+            SELECT {EASTERN_FILE_INTAKE_DATE_SQL} AS intake_day, f.url
+            FROM official_files f
+            WHERE {source_sql()} = 'arxiv'
+        ) AS manual_intake
+        WHERE intake_day{day_filter}
+        GROUP BY intake_day
+        ORDER BY intake_day DESC
+        """,
+        (day,) if day is not None else (),
+    ).fetchall()
+
+
 def source_portal_daily_intake(*, db_path: str, day: date) -> dict[str, Any]:
-    """Show only visible catalog records for a day with published source summaries."""
+    """Show visible intake for published observations and manual arXiv submissions."""
     acquired_on = day.isoformat()
     storage = Storage(db_path)
     try:
@@ -415,19 +442,21 @@ def source_portal_daily_intake(*, db_path: str, day: date) -> dict[str, Any]:
             ).fetchall()
             if key not in RETIRED_PORTAL_KEYS
         }
-        if not keys:
+        arxiv_urls = dict(_arxiv_intake_days(storage, day)).get(day)
+        if not keys and not arxiv_urls:
             return {"intake": {}}
         end = datetime.combine(day + timedelta(days=1), time.min, ZoneInfo("America/New_York"))
-        files, _ = storage.query_files_with_catalog(
-            first_seen_from=acquired_on,
-            first_seen_before=end.astimezone(timezone.utc).isoformat(),
-            limit=None,
-            exclude_urls=SOURCE_PORTAL_URLS,
-            include_publication_date=True,
-            version_first_seen=True,
-        )
 
-        def daily_rows():
+        def daily_rows(*, urls=None):
+            files, _ = storage.query_files_with_catalog(
+                first_seen_from=None if urls else acquired_on,
+                first_seen_before=None if urls else end.astimezone(timezone.utc).isoformat(),
+                limit=None,
+                exclude_urls=SOURCE_PORTAL_URLS,
+                only_urls=urls,
+                include_publication_date=True,
+                version_first_seen=not urls,
+            )
             for row in files:
                 if eastern_intake_day(row["first_seen"]) != day:
                     continue
@@ -440,7 +469,13 @@ def source_portal_daily_intake(*, db_path: str, day: date) -> dict[str, Any]:
                     timing, published_on = "other", None
                 yield row, timing, published_on
 
-        groups = _source_intake_updates(storage, keys, rows=daily_rows())
+        automated = keys - {"arxiv"}
+        groups = _source_intake_updates(storage, automated, rows=daily_rows()) if automated else {}
+        if arxiv_urls:
+            groups.update(
+                _source_intake_updates(storage, {"arxiv"}, rows=daily_rows(urls=arxiv_urls))
+            )
+            keys.add("arxiv")
         baselines = dict(
             storage._conn.execute(
                 "SELECT portal_key, min(observed_on) FROM source_portal_catalog_runs "
@@ -480,6 +515,11 @@ def list_source_portals(
             "SELECT portal_key, acquired_on, description_zh, description_en, ai_discovery_json "
             "FROM source_portal_updates ORDER BY portal_key, acquired_on DESC"
         ).fetchall()
+        arxiv_days = (
+            _arxiv_intake_days(storage)
+            if not card_rows or any(row[0] == "arxiv" for row in card_rows)
+            else []
+        )
         if include_collection_activity:
             catalog_rows = storage._conn.execute(
                 "SELECT portal_key, detail_json FROM source_portal_catalog_runs "
@@ -527,6 +567,16 @@ def list_source_portals(
                 **({"ai_discovery": row[4]} if row[4] is not None else {}),
             }
         )
+    if "arxiv" in by_key:
+        by_key["arxiv"]["updates"] = [
+            {
+                "acquired_on": day.isoformat(),
+                "description_zh": f"按人工提供的链接收录了 {count} 篇论文。",
+                "description_en": f"Collected {count} {'paper' if count == 1 else 'papers'} from manually supplied links.",
+                "manual_intake": True,
+            }
+            for day, count in arxiv_days
+        ]
     response = {"portals": cards}
     if include_collection_activity:
         for card in cards:

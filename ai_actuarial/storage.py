@@ -36,6 +36,18 @@ AGENTIC_READY_PUBLICATION_PROFILES = frozenset({"general", "regulation", "formul
 MAX_EMBEDDING_VECTOR_JSON_BYTES = 2_000_000
 _VISIBLE_SOURCE_FILE = "f.local_path IS NOT NULL AND f.local_path != '' AND f.deleted_at IS NULL"
 
+# Preserve date-only imports. Interpret offset-free timestamps as UTC.
+EASTERN_FILE_INTAKE_DATE_SQL = """
+CASE WHEN f.first_seen ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+          AND ai_julianday(f.first_seen) IS NOT NULL THEN
+    CASE WHEN length(f.first_seen) = 10 THEN f.first_seen::date
+         WHEN substring(f.first_seen from 11) ~* '(z|[+-][0-9]{2}(:?[0-9]{2})?)$'
+         THEN (f.first_seen::timestamptz AT TIME ZONE 'America/New_York')::date
+         ELSE (f.first_seen::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')::date
+    END
+END
+"""
+
 
 def agentic_ready_publication_matches_scope(
     publication: Any,
@@ -3205,6 +3217,7 @@ class Storage:
         published_time_before: str | None = None,
         snapshot_id: str = "",
         exclude_urls: Iterable[str] = (),
+        only_urls: list[str] | None = None,
         material_view: bool = False,
         allow_material_markdown: bool = True,
         include_publication_date: bool = False,
@@ -3229,6 +3242,7 @@ class Storage:
             published_time_from: Inclusive UTC-date boundary for verified day-precision publication
             published_time_before: Exclusive UTC-date boundary for verified day-precision publication
             snapshot_id: Restrict rows to immutable weekly snapshot membership
+            only_urls: Restrict rows to these exact URLs
             version_first_seen: Use the current exact version's intake timestamp for original rows
 
         Returns:
@@ -3279,6 +3293,9 @@ class Storage:
         if exclusion:
             filters.append(exclusion)
             params.extend(excluded)
+        if only_urls is not None:
+            filters.append(f"{snapshot_url} = ANY(?)")
+            params.append(only_urls)
 
         if not include_deleted:
             if snapshot_id:

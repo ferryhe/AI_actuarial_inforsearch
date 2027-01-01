@@ -23,6 +23,7 @@ interface PortalUpdate {
   acquired_on: string;
   description_zh: string;
   description_en: string;
+  manual_intake?: boolean;
   ai_discovery?: { materials: { url: string; title: string }[]; partial: boolean };
 }
 
@@ -228,7 +229,9 @@ function SourceDailyCollection({ portals }: { portals: SourcePortal[] }) {
                   {localized(lang, portal.title_zh, portal.title_en)}
                 </Link>
               </h2>
-              <p className="mt-1 text-sm text-muted-foreground">{t("source_portals.catalog_checked")}</p>
+              {!update.manual_intake && (
+                <p className="mt-1 text-sm text-muted-foreground">{t("source_portals.catalog_checked")}</p>
+              )}
               <PortalObservation update={update} />
               {intake && !entries.length ? (
                 <p className="mt-2 text-sm text-muted-foreground">{t("source_portals.no_intake")}</p>
