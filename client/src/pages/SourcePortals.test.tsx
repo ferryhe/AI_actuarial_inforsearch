@@ -103,6 +103,32 @@ function makePortal(index: number) {
   };
 }
 
+it("shows manual intake on the daily timeline without a directory check", async () => {
+  const arxiv = {
+    ...portal,
+    portal_key: "arxiv",
+    title_en: "arXiv",
+    updates: [{
+      acquired_on: "2027-01-01",
+      description_zh: "按人工提供的链接收录了 1 篇论文。",
+      description_en: "Collected 1 paper from manually supplied links.",
+      manual_intake: true,
+    }],
+  };
+  state.apiGet.mockImplementation(async (path: string) => path === "/api/source-portals"
+    ? { portals: [arxiv] }
+    : { intake: { arxiv: [{
+      url: "https://arxiv.org/pdf/2612.34833v1",
+      title: "Manual paper",
+      timing: "new",
+      published_on: "2026-12-21",
+    }] } });
+  renderPortalApp("/source-portals?day=2027-01-01");
+  expect(await screen.findByText(arxiv.updates[0].description_en)).toBeInTheDocument();
+  expect(await screen.findByText("Manual paper")).toBeInTheDocument();
+  expect(screen.queryByText("source_portals.catalog_checked")).not.toBeInTheDocument();
+});
+
 beforeEach(() => {
   state.apiGet.mockReset();
   state.lang = "en";

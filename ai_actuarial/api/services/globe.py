@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from ai_actuarial.source_portals import SOURCE_PORTAL_URLS
 from ai_actuarial.source_registry import source_sql
+from ai_actuarial.storage import EASTERN_FILE_INTAKE_DATE_SQL as _INTAKE_DATE
 from ai_actuarial.storage import Storage
 
 PAGE_SIZE = 15
@@ -37,18 +38,6 @@ PUBLISHER_LOCATION = {
     "spain_actuaries": "ES",
     "swiss_actuaries": "CH",
 }
-
-# Preserve the calendar date for date-only imports. Offset-free timestamps are UTC.
-_INTAKE_DATE = """
-CASE WHEN f.first_seen ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
-          AND ai_julianday(f.first_seen) IS NOT NULL THEN
-    CASE WHEN length(f.first_seen) = 10 THEN f.first_seen::date
-         WHEN substring(f.first_seen from 11) ~* '(z|[+-][0-9]{2}(:?[0-9]{2})?)$'
-         THEN (f.first_seen::timestamptz AT TIME ZONE 'America/New_York')::date
-         ELSE (f.first_seen::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')::date
-    END
-END
-"""
 
 
 def read_globe(
