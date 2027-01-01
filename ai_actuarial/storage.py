@@ -3562,10 +3562,11 @@ class Storage:
             files.append(file_dict)
 
         if publication_query or material_view or include_publication_date:
-            from .publication_date_site import site_file_date_projection
+            from .publication_date_site import publication_references, site_file_date_projection
             from .publication_dates import reviewed_catalog_publication_date
 
             date_urls = set()
+            references = {}
             if files and not self._schema_only and self._conn.table_exists("original_date_events"):
                 date_urls = {
                     url
@@ -3574,6 +3575,8 @@ class Storage:
                         (list({row["url"] for row in files}),),
                     ).fetchall()
                 } | introduction_urls
+                if date_urls and not snapshot_id:
+                    references = publication_references(self, date_urls)
             for row in files:
                 dates = (
                     site_file_date_projection(self, row, material=material_view)
@@ -3595,6 +3598,10 @@ class Storage:
                     and not row["deleted_at"]
                 ):
                     row["publication_date"] = reviewed_catalog_publication_date(row)
+                if not row["publication_date"] and row["local_path"] and not row["deleted_at"]:
+                    reference = references.get((row["url"], row["sha256"]))
+                    if reference:
+                        row["publication_reference"] = reference
 
         if publication_window:
             start = self._parse_iso_to_utc(published_time_from)
@@ -3608,10 +3615,16 @@ class Storage:
                 and (end is None or value < end.date().isoformat())
             ]
         if publication_order:
-            dated = [row for row in files if row["publication_date"]]
+
+            def display_date(row):
+                return row["publication_date"] or row.get("publication_reference", {}).get(
+                    "value", ""
+                )
+
+            dated = [row for row in files if display_date(row)]
             # ISO year, year-month and day strings compare in calendar order without padding.
-            dated.sort(key=lambda row: row["publication_date"], reverse=direction == "DESC")
-            files = dated + [row for row in files if not row["publication_date"]]
+            dated.sort(key=display_date, reverse=direction == "DESC")
+            files = dated + [row for row in files if not display_date(row)]
         if publication_query:
             total = len(files)
             files = files[offset : offset + limit if limit is not None else None]

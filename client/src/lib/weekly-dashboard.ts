@@ -52,6 +52,7 @@ export interface WeeklySnapshotFile {
   original_filename?: string | null;
   first_seen: string;
   published_time?: string | null;
+  publication_reference?: import("./date-format").PublicationReference | null;
   category?: string | null;
   keywords?: unknown;
   summary?: string | null;

@@ -29,6 +29,7 @@ from ai_actuarial.publication_date_hub import (
     backfill_original_dates,
     date_projection_page,
     register_operator_publication_date,
+    register_publication_references,
 )
 from ai_actuarial.publication_date_site import apply_date_projection, site_file_date_projection
 from ai_actuarial.publication_dates import (
@@ -3807,6 +3808,62 @@ def test_material_order_uses_verified_dates_across_pages(site_with_dates):
         )["files"][0]["url"]
         == URL + "old"
     )
+
+
+def test_reference_date_is_display_only_and_bound_to_snapshot_version(site_with_dates, tmp_path):
+    storage, db, capture, sync = site_with_dates
+    hub_db = _database(tmp_path, "dates-hub")
+    options = {"database_url": hub_db, "schema": _schema(hub_db)}
+    raw, receipt = capture(URL, "Unknown")
+    _write_original(storage, URL, raw, receipt, V1_SEEN)
+    before = sync()["date_revision"]
+    snapshot = generate_weekly_update_summary(db_path=db, storage=storage, **WEEK, now=WEEK_CLOSE)
+    identity = {
+        "url": URL,
+        "sha256": receipt["raw_sha256"],
+        "version_id": receipt["content_version_id"],
+    }
+    reference = {
+        "value": "2026-11-20",
+        "kind": "observed_public",
+        "scope": "exact_version",
+        "source_url": URL,
+        "observation": "archived public response",
+        "observed_version": receipt["raw_sha256"],
+    }
+    rows = [(identity, reference)]
+    assert register_publication_references(tmp_path / "hub", rows, **options) == [
+        identity["version_id"]
+    ]
+    assert register_publication_references(tmp_path / "hub", rows, **options) == []
+    backfill_original_dates(
+        tmp_path / "hub", version_ids=[identity["version_id"]], apply=True, **options
+    )
+    assert sync(after=before)["date_revision"] == before + 1
+
+    detail = get_file_detail(db_path=db, url=URL)
+    assert detail["publication_date"] is None
+    assert detail["publication_reference"] == {**reference, "version_id": identity["version_id"]}
+    direct, _ = storage.query_files_with_catalog(published_time_from="2026-11-01T00:00:00Z")
+    assert not direct
+    published = get_weekly_update_summary_files(
+        db_path=db, snapshot_id=snapshot["id"], published_only=True
+    )
+    assert [
+        (row["url"], row["published_time"], row["publication_reference"]["value"])
+        for row in published["files"]
+    ] == [(URL, None, reference["value"])]
+    frozen = storage.get_weekly_snapshot(snapshot_id=snapshot["id"])["metadata"][
+        "weekly_original_dates_v1"
+    ]
+    assert frozen[URL]["published_time"] is None
+
+    updated_raw, updated = capture(URL, "2026-11-26")
+    _write_original(storage, URL, updated_raw, updated, V2_SEEN)
+    sync(after=before + 1)
+    newer = get_file_detail(db_path=db, url=URL)
+    assert newer["publication_date"] == "2026-11-26"
+    assert newer["publication_reference"] is None
 
 
 def test_publication_order_uses_reviewed_catalog_dates_before_date_replay(
