@@ -93,6 +93,14 @@ python .agents/skills/local-actuarial-flow/scripts/local_flow.py report --date 2
 
 06:00 运行清单的 `collection_quality` 留存确切原件的日期、网页页头和正文质检，以及两个目标各自的实际读回。每个来源每轮最多核查 100 个确切原件，包含最多 8 个之前尚未确认的重试。质检复用既有日期投影请求，从本机 Hub 和两站当前版本取证。两站读回、待确认和重试恢复分别呈现。09:00 日报沿用前日的运行清单，有检查而无异常时明确写 0 项。缺少对应的运行清单时标记未知。
 
+### 人工采集原发日期
+
+从 AI Brief 或用户提供的网址单独采集时，每篇在原件入 Hub 后按 URL、SHA-256 和版本号回读 `publication_date_hub.catalog_original_publications`。本地清单和双语注释的 `date_review_status=complete` 只供核对，不能证明 Hub 已登记原发日期。
+
+原件无日级日期、证据冲突，或已有原站日期尚未登记时，查同版本 arXiv 官方 v1 页面、期刊文章页或直接链接该 PDF 的出版社报告页。保存官网网址、原文日期证据和网页快照哈希。按证据支持的精度，用 `publication_date_hub.register_operator_publication_date` 向已核验的精确原件登记，并再次回读 Hub。无法核实的日期保留待核，回执列明原因；采集和双语处理仍可继续。其他日期另记。
+
+对符合发布规则且已经同步正文的版本，运行 `sync-dates`，分别使用国内和海外公开 API 核对列表及详情中的 `publication_date`。日期待核或站点读回未确认时，在回执逐篇注明；仅在 Hub 和应发布站点的值都核对一致后，报告日期已同步。
+
 ### 历史原件的精确修复
 
 先用两站在用原件的 URL、SHA-256 和 Hub 版本号形成同批清单。日期预览和应用使用同组 `--version-id`，每批最多 100 项。保留预览 JSON 作为审批和复核依据。
