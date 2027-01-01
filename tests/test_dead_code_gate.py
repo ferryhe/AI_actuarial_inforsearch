@@ -163,7 +163,7 @@ def test_whitelist_references_must_have_reasons_and_resolve(tmp_path: Path) -> N
     _write(target, "def registered():\n    return True\n")
     _write(
         whitelist,
-        "from pkg.hooks import registered\n\n" "registered  # reason: Framework registration.\n",
+        "from pkg.hooks import registered\n\nregistered  # reason: Framework registration.\n",
     )
 
     validate_whitelist(tmp_path, whitelist)

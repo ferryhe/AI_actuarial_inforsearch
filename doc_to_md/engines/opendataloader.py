@@ -25,7 +25,9 @@ class OpenDataLoaderEngine(Engine):
         settings = get_settings()
         self._hybrid = settings.opendataloader_hybrid
         self._use_struct_tree = settings.opendataloader_use_struct_tree
-        self.model = model or (f"opendataloader-hybrid:{self._hybrid}" if self._hybrid else "opendataloader")
+        self.model = model or (
+            f"opendataloader-hybrid:{self._hybrid}" if self._hybrid else "opendataloader"
+        )
 
     def _ensure_java(self) -> None:
         if shutil.which("java") is None:
@@ -50,7 +52,9 @@ class OpenDataLoaderEngine(Engine):
         major = int(match.group(1))
         effective = int(match.group(2) or "0") if major == 1 else major
         if effective < 11:
-            raise RuntimeError(f"OpenDataLoader engine requires Java 11+, but Java {effective} was found.")
+            raise RuntimeError(
+                f"OpenDataLoader engine requires Java 11+, but Java {effective} was found."
+            )
 
     @staticmethod
     def _ensure_package() -> None:
@@ -99,7 +103,17 @@ class OpenDataLoaderEngine(Engine):
             markdown = md_path.read_text(encoding="utf-8")
             assets: list[EngineAsset] = []
             for asset_path in output_root.rglob("*"):
-                if asset_path.is_file() and asset_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
-                    assets.append(EngineAsset(filename=asset_path.name, data=asset_path.read_bytes(), subdir="images"))
+                if asset_path.is_file() and asset_path.suffix.lower() in {
+                    ".png",
+                    ".jpg",
+                    ".jpeg",
+                    ".gif",
+                    ".webp",
+                }:
+                    assets.append(
+                        EngineAsset(
+                            filename=asset_path.name, data=asset_path.read_bytes(), subdir="images"
+                        )
+                    )
 
         return EngineResponse(markdown=markdown, model=self.model, assets=assets)

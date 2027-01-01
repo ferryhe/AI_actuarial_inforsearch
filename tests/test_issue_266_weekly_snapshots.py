@@ -17,7 +17,6 @@ from ai_actuarial.api.app import create_app
 from ai_actuarial.api.route_inventory import _iter_routes
 from ai_actuarial.api.services import weekly_updates
 from ai_actuarial.sqlite_schema import (
-    CURRENT_SQLITE_SCHEMA_VERSION,
     SchemaMigrationError,
     apply_schema,
     schema_plan,
@@ -219,7 +218,7 @@ def test_independent_count_preview_pagination_and_empty_period(tmp_path: Path) -
     _seed_files(db_path, 12_345)
     statements: list[str] = []
     storage = Storage(postgres_url_for_path(str(db_path)))
-    stop_recording = record_sql(storage._conn, statements)
+    record_sql(storage._conn, statements)
     try:
         generated = weekly_updates.generate_weekly_update_summary(
             db_path=postgres_url_for_path(str(db_path)),

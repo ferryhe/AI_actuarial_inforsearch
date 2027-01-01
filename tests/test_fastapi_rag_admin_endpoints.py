@@ -2465,7 +2465,7 @@ def test_ready_manifest_public_projection_and_rollback_are_safe_and_cas_guarded(
         assert forbidden not in serialized_projection
 
     rollback_url = (
-        "/api/rag/knowledge-bases/kb-publication-controls/" "agentic-ready-manifest/rollback"
+        "/api/rag/knowledge-bases/kb-publication-controls/agentic-ready-manifest/rollback"
     )
     expected_slots = (
         second_publication["publication_id"],
@@ -3590,8 +3590,7 @@ def test_public_rollback_accepts_canonical_legacy_publication_profiles(
     try:
         with storage.transaction(immediate=True):
             storage._conn.execute(
-                "UPDATE agentic_ready_publications SET profile = ? "
-                "WHERE publication_id IN (?, ?)",
+                "UPDATE agentic_ready_publications SET profile = ? WHERE publication_id IN (?, ?)",
                 (" General ", first["publication_id"], second["publication_id"]),
             )
     finally:
@@ -4824,8 +4823,10 @@ def test_recorded_publication_preflight_precedes_structure_validation(
     monkeypatch.setattr(
         rag_admin_service,
         "_is_link_or_reparse",
-        lambda path: (unsafe_artifact == "doc_catalog.jsonl" and Path(path) == catalog_path)
-        or original_link_check(path),
+        lambda path: (
+            (unsafe_artifact == "doc_catalog.jsonl" and Path(path) == catalog_path)
+            or original_link_check(path)
+        ),
     )
     result = rag_admin_service._validate_recorded_ready_publication(
         {
@@ -5047,14 +5048,14 @@ def test_fastapi_rag_admin_duplicate_reports_concurrent_active_cas_loss(
             storage = Storage(postgres_url_for_path(str(tmp_path / "index.db")))
             try:
                 winner_output_dir = Path(str(publication["output_dir"])).with_name(
-                    f'{Path(str(publication["output_dir"])).name}-concurrent'
+                    f"{Path(str(publication['output_dir'])).name}-concurrent"
                 )
                 shutil.copytree(str(publication["output_dir"]), winner_output_dir)
                 winner = storage.record_agentic_ready_publication(
                     kb_id=str(publication["kb_id"]),
                     index_version_id=publication["index_version_id"],
                     source_version_kind=str(publication["source_version_kind"]),
-                    source_version_id=f'{publication["source_version_id"]}:concurrent',
+                    source_version_id=f"{publication['source_version_id']}:concurrent",
                     profile=str(publication["profile"]),
                     profile_version=str(publication["profile_version"]),
                     status="validated",
@@ -5892,14 +5893,14 @@ def test_fastapi_rag_admin_corrupt_replacement_cas_loss_is_not_reported_as_repla
             candidate = self.get_agentic_ready_publication(publication_id)
             assert candidate is not None
             winner_output_dir = Path(str(candidate["output_dir"])).with_name(
-                f'{Path(str(candidate["output_dir"])).name}-concurrent'
+                f"{Path(str(candidate['output_dir'])).name}-concurrent"
             )
             shutil.copytree(str(candidate["output_dir"]), winner_output_dir)
             winner = self.record_agentic_ready_publication(
                 kb_id=str(candidate["kb_id"]),
                 index_version_id=candidate["index_version_id"],
                 source_version_kind=str(candidate["source_version_kind"]),
-                source_version_id=f'{candidate["source_version_id"]}:concurrent',
+                source_version_id=f"{candidate['source_version_id']}:concurrent",
                 profile=str(candidate["profile"]),
                 profile_version=str(candidate["profile_version"]),
                 status="validated",

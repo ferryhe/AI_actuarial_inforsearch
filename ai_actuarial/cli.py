@@ -1051,7 +1051,7 @@ def cmd_embedding_coverage(args: argparse.Namespace) -> int:
 
 
 def cmd_kb_binding(args: argparse.Namespace) -> int:
-    path = "/api/rag/knowledge-bases/" f"{urllib.parse.quote(args.kb_id, safe='')}/bindings"
+    path = f"/api/rag/knowledge-bases/{urllib.parse.quote(args.kb_id, safe='')}/bindings"
     payload = None
     method = "GET"
     if args.binding_cmd == "set":

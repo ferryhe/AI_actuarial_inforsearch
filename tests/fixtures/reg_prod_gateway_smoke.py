@@ -324,7 +324,7 @@ def main():
     for server in (auth, market):
         Thread(target=server.serve_forever, daemon=True).start()
     site = f"""
-        import {ROOT / 'Caddyfile.reg-prod'}
+        import {ROOT / "Caddyfile.reg-prod"}
         handle /api/* {{
             COMPRESSION
             reverse_proxy 127.0.0.1:18091

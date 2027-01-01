@@ -892,9 +892,9 @@ def test_effective_prompt_change_invalidates_the_complete_fingerprint(
     finally:
         storage.close()
 
-    config["ai_config"]["weekly_explanation"][
-        "prompt"
-    ] = "Changed bilingual structured prompt with a different effective configuration."
+    config["ai_config"]["weekly_explanation"]["prompt"] = (
+        "Changed bilingual structured prompt with a different effective configuration."
+    )
     config_path.write_text(
         yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8"
     )

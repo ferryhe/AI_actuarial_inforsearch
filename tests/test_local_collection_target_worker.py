@@ -916,8 +916,10 @@ def test_worker_main_accepts_valid_source_batch_above_interpretation_stream_cap(
     monkeypatch.setattr(
         worker,
         "apply_batch",
-        lambda value: received.append(value)
-        or {"target": "china", "failures": [], "ready_status": "succeeded"},
+        lambda value: (
+            received.append(value)
+            or {"target": "china", "failures": [], "ready_status": "succeeded"}
+        ),
     )
 
     assert worker.main() == 0
@@ -1836,10 +1838,10 @@ def test_metadata_backfill_is_exact_metadata_only_and_idempotent(
         "overseas",
         [cleanup_record],
         dry_run=False,
-        ready_builder=lambda _runtime, _storage, kb, urls: ready_calls.append(
-            (kb.kb_id, list(urls))
-        )
-        or {"index_version_id": "index-after-backfill"},
+        ready_builder=lambda _runtime, _storage, kb, urls: (
+            ready_calls.append((kb.kb_id, list(urls)))
+            or {"index_version_id": "index-after-backfill"}
+        ),
     )
     assert cleanup_result["failures"] == [], cleanup_result["failures"]
     assert cleanup_result["cleanup_status"] == "succeeded", cleanup_result
@@ -2094,10 +2096,9 @@ def test_cleanup_ready_failure_keeps_index_only_retry_state(tmp_path: Path, monk
         "overseas",
         [record],
         dry_run=False,
-        ready_builder=lambda _runtime, _storage, kb, urls: ready_calls.append(
-            (kb.kb_id, list(urls))
-        )
-        or {"index_version_id": "index-retry"},
+        ready_builder=lambda _runtime, _storage, kb, urls: (
+            ready_calls.append((kb.kb_id, list(urls))) or {"index_version_id": "index-retry"}
+        ),
     )
     assert retried["cleanup_status"] == "succeeded"
     assert retried["ready_status"] == "succeeded"

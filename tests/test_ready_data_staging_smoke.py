@@ -1086,8 +1086,7 @@ def test_unproven_legacy_candidate_is_not_claimed_for_automatic_publish(
     storage = Storage(postgres_url_for_path(str(db_path)))
     try:
         storage._conn.execute(
-            "UPDATE agentic_ready_publications SET smoke_result_json = ? "
-            "WHERE publication_id = ?",
+            "UPDATE agentic_ready_publications SET smoke_result_json = ? WHERE publication_id = ?",
             (stored_smoke_json, built["candidate_publication"]["publication_id"]),
         )
         storage._conn.commit()

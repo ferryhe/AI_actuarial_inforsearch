@@ -162,8 +162,7 @@ class QueryRouter:
             top_score = sorted_kbs[0][1]["score"]
             selected_kbs = [top_kb_id]
             logger.info(
-                f"No KB met threshold, defaulting to top KB '{top_kb_name}' "
-                f"(score={top_score:.2f})"
+                f"No KB met threshold, defaulting to top KB '{top_kb_name}' (score={top_score:.2f})"
             )
 
         # If top 2-3 scores are close (within 0.2), select multiple
@@ -234,7 +233,7 @@ class QueryRouter:
         }
 
         logger.info(
-            f"Query analysis: intent={intent}, complexity={complexity}, " f"categories={categories}"
+            f"Query analysis: intent={intent}, complexity={complexity}, categories={categories}"
         )
 
         return analysis
@@ -319,7 +318,7 @@ class QueryRouter:
 
         # Also extract multi-word phrases (bigrams, trigrams)
         bigrams = [
-            f"{words[i]} {words[i+1]}"
+            f"{words[i]} {words[i + 1]}"
             for i in range(len(words) - 1)
             if words[i] not in stopwords or words[i + 1] not in stopwords
         ]

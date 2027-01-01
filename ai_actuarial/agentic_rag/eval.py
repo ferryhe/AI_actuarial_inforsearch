@@ -879,13 +879,13 @@ def main():
             print(json.dumps(_agentic_report_payload(agentic_report), indent=2, ensure_ascii=False))
         else:
             print(
-                f"\n{'='*60}\n"
+                f"\n{'=' * 60}\n"
                 f"Agentic Eval Report: {agentic_report.passed}/{agentic_report.total_cases} passed\n"
                 f"Evidence hit rate: {agentic_report.evidence_hit_rate:.1%}\n"
                 f"Citation coverage: {agentic_report.citation_coverage_rate:.1%}\n"
                 f"No-evidence refusal rate: {agentic_report.no_evidence_refusal_rate:.1%}\n"
                 f"Unsupported answer rate: {agentic_report.unsupported_answer_rate:.1%}\n"
-                f"{'='*60}"
+                f"{'=' * 60}"
             )
         sys.exit(0 if agentic_report.failed == 0 else 1)
 
@@ -926,11 +926,11 @@ def main():
         )
     else:
         print(
-            f"\n{'='*60}\n"
+            f"\n{'=' * 60}\n"
             f"Eval Report: {report.passed}/{report.total_cases} passed\n"
             f"Doc hit rate:   {report.doc_hit_rate:.1%}\n"
             f"Category hit rate: {report.category_hit_rate:.1%}\n"
-            f"{'='*60}"
+            f"{'=' * 60}"
         )
 
     sys.exit(0 if report.failed == 0 else 1)

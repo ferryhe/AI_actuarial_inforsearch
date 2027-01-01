@@ -6,15 +6,13 @@ Tests ChatbotConfig, prompts, QueryRouter, and ConversationManager
 with mocked external dependencies.
 """
 
-import json
 import os
 import sys
 import tempfile
 import types
 import unittest
 from datetime import datetime, timezone
-from pathlib import Path
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from tests.postgres_helpers import postgres_url_for_path
 
@@ -25,14 +23,11 @@ if "schedule" not in sys.modules:
 from ai_actuarial.chatbot.config import ChatbotConfig
 from ai_actuarial.chatbot.conversation import ConversationManager
 from ai_actuarial.chatbot.exceptions import (
-    ChatbotException,
     ConversationException,
-    InvalidKBException,
 )
 from ai_actuarial.chatbot.llm import LLMClient
 from ai_actuarial.chatbot.prompts import (
     BASE_INSTRUCTIONS,
-    MODE_PROMPTS,
     build_full_prompt,
     format_context_prompt,
     format_user_query,
@@ -564,7 +559,7 @@ class TestConversationManager(unittest.TestCase):
 
         citations = [{"filename": "test.pdf", "kb_id": "test_kb", "similarity_score": 0.9}]
 
-        msg_id = self.manager.add_message(
+        self.manager.add_message(
             conversation_id=conv_id, role="assistant", content="Response...", citations=citations
         )
 

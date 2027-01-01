@@ -699,7 +699,9 @@ class _BudgetCrawler(Crawler):
         kind = (
             "robots"
             if self._reading_robots
-            else "redirect" if self._next_redirect == url else self.catalog_request_kind
+            else "redirect"
+            if self._next_redirect == url
+            else self.catalog_request_kind
         )
         self._next_redirect = None
         self.request_counts[kind] = self.request_counts.get(kind, 0) + 1
@@ -1392,7 +1394,9 @@ def _initial_frontier(site: Site) -> list[dict[str, Any]]:
             "kind": (
                 "sitemap"
                 if "sitemap" in seed.lower()
-                else "document" if _looks_document(seed) else "page"
+                else "document"
+                if _looks_document(seed)
+                else "page"
             ),
             "depth": 0,
             "referrer": seed,
@@ -2086,7 +2090,9 @@ def _enqueue_caa_results(
         rows = (
             payload
             if isinstance(payload, list)
-            else payload.get("rows") or [] if isinstance(payload, dict) else []
+            else payload.get("rows") or []
+            if isinstance(payload, dict)
+            else []
         )
         for row in rows:
             if not isinstance(row, dict):
@@ -6590,7 +6596,7 @@ def _sync_source_portals(
         for item in list(pending_captures)
     ]
     blocked_ai_resources = False
-    for observation in ([] if only_key else capture_order):
+    for observation in [] if only_key else capture_order:
         if blocked_ai_resources and is_complete_ai_resources(observation):
             continue
         portal = SOURCE_PORTALS_BY_KEY.get(str(observation.get("portal_key") or ""))
@@ -6633,7 +6639,7 @@ def _sync_source_portals(
     page_progress: list[tuple[int, tuple[str, str] | None, bool, list[str], bool]] = []
     remaining_dates = 32
     cursors = state.setdefault("source_portal_projection_date_cursors", {})
-    for page_version in ([] if only_key else list(pending_versions)[:32]):
+    for page_version in [] if only_key else list(pending_versions)[:32]:
         if remaining_dates == 0:
             break
         after = tuple(cursors[str(page_version)]) if str(page_version) in cursors else None
@@ -7662,7 +7668,9 @@ def _write_receipt(
                 "count": (
                     (count + old_count)
                     if count is not None and old_count is not None
-                    else count if count is not None else old_count
+                    else count
+                    if count is not None
+                    else old_count
                 ),
             }
             if "pending_count" not in value and "pending_count" in previous:
@@ -7677,7 +7685,9 @@ def _write_receipt(
                 value[name] = (
                     (current + prior)
                     if current is not None and prior is not None
-                    else current if current is not None else prior
+                    else current
+                    if current is not None
+                    else prior
                 )
         merged[stage] = value
     merged_telemetry = (
@@ -7702,7 +7712,9 @@ def _write_receipt(
     run_status = (
         "failed"
         if failed and all(value.get("status") == "failed" for value in failed)
-        else "partial" if failed or any(value == "unknown" for value in statuses) else "succeeded"
+        else "partial"
+        if failed or any(value == "unknown" for value in statuses)
+        else "succeeded"
     )
     receipt_reason = reason if run_status != "succeeded" else None
     if run_status != "succeeded" and not (
@@ -8913,7 +8925,9 @@ def _queue_source_catalog_runs(state, directory, runs):
                             if target in pending_targets
                             or target in pending_assignments
                             or run.get("material_events_error")
-                            else "complete" if "material_events" in run else "not_recorded"
+                            else "complete"
+                            if "material_events" in run
+                            else "not_recorded"
                         )
                         for target in targets
                     },

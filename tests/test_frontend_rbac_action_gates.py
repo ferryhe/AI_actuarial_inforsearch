@@ -38,8 +38,9 @@ def test_plain_kb_create_does_not_require_task_diagnostics():
 
     assert "if (!kbForm.embedding_identity_key) return;" not in src
     plain_create = src[
-        src.index('data-testid="button-submit-kb"')
-        - 700 : src.index('data-testid="button-submit-kb"')
+        src.index('data-testid="button-submit-kb"') - 700 : src.index(
+            'data-testid="button-submit-kb"'
+        )
     ]
     assert "|| !kbForm.embedding_identity_key" not in plain_create
 

@@ -131,7 +131,7 @@ def _enforce_registered_ready_source_gate(
             raise AgenticRagError("Knowledge base not found", status_code=404)
         if registered_gc_quarantine:
             raise AgenticRagError(
-                "registered output_dir is not the current serving ready_data for " "kb_id/profile",
+                "registered output_dir is not the current serving ready_data for kb_id/profile",
                 status_code=409,
             )
         for registered_kb_id, registered_profile in sorted(identities):
@@ -151,8 +151,7 @@ def _enforce_registered_ready_source_gate(
                 current_output = _registered_path(manifest["output_dir"])
             if current_output is None or candidate != current_output:
                 raise AgenticRagError(
-                    "registered output_dir is not the current serving ready_data for "
-                    "kb_id/profile",
+                    "registered output_dir is not the current serving ready_data for kb_id/profile",
                     status_code=409,
                 )
             source_state = storage.get_agentic_ready_source_state(

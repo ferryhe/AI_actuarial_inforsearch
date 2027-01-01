@@ -694,7 +694,7 @@ def _serve(db, root, url, raw, receipt, time, markdown, *, version=True):
     storage = Storage(db, data_root=root)
     try:
         root.mkdir(parents=True, exist_ok=True)
-        path = root / f'{receipt["raw_sha256"]}.original'
+        path = root / f"{receipt['raw_sha256']}.original"
         path.write_bytes(raw)
         previous = storage.get_file_with_catalog(url)
         storage.upsert_file(
@@ -2592,7 +2592,7 @@ def test_site_binding_retries_missing_original_and_reports_only_local_conflict(
     earlier = "2026-05-15T12:00:00Z"
     _serve(site_db, site, PAGE, page, intro, "2026-12-01T13:00:00Z", "Introduction")
     _serve(site_db, site, PDF, raw, body, earlier, "Body", version=False)
-    path = site / f'{body["raw_sha256"]}.original'
+    path = site / f"{body['raw_sha256']}.original"
     path.unlink()
     materials.observe_report_page(
         root,
@@ -2775,7 +2775,7 @@ def test_sync_reports_existing_unverifiable_original_only_on_its_site(
             "Local old Markdown",
             version=site == "overseas",
         )
-    missing = sites["china"][0] / f'{body["raw_sha256"]}.original'
+    missing = sites["china"][0] / f"{body['raw_sha256']}.original"
     missing.unlink()
     worker_results = {}
 
@@ -2864,7 +2864,7 @@ def test_sync_reports_existing_unverifiable_original_only_on_its_site(
             assert bound == site_dates[site]
             local = storage.get_file_with_catalog(PDF)
             assert local["url"] == PDF and local["sha256"] == body["raw_sha256"]
-            assert (site_root / f'{body["raw_sha256"]}.original').read_bytes() == pdf
+            assert (site_root / f"{body['raw_sha256']}.original").read_bytes() == pdf
 
 
 @pytest.mark.parametrize(
@@ -2988,7 +2988,7 @@ def test_sync_distinguishes_unrecognized_legacy_versions_on_each_site(
             elif mode == "proven_other":
                 assert total == 2 and exact is not None and exact[0] == older["content_version_id"]
                 assert any(
-                    row["material_key"] == f'hub:{older["content_version_id"]}' for row in rows
+                    row["material_key"] == f"hub:{older['content_version_id']}" for row in rows
                 )
             else:
                 assert total == 1 and exact is not None and exact[0] == body["content_version_id"]
@@ -3599,7 +3599,7 @@ def test_existing_indexes_cite_read_only_and_refuse_ambiguous_historical_version
                 )
                 assert "original_version" not in altered["metadata"]
                 classic.metadata[0][field] = original
-            raw_path = site / f'{body["raw_sha256"]}.original'
+            raw_path = site / f"{body['raw_sha256']}.original"
             raw_path.write_bytes(_pdf(b"not the exact original"))
             assert all("original_version" not in item for item in standard_refs(legacy=True))
             raw_path.write_bytes(raw_body)
@@ -4599,7 +4599,7 @@ def _soa_rule_page(
         f'<html lang="en"><head><link rel="canonical" href="{page}"></head><body>'
         '<main class="soa-individualcontent-main"><article class="soa-individualcontent-article">'
         f"<h1>{TITLE}</h1><p>{paragraphs[0]}</p><p>{paragraphs[1]}</p>"
-        f'{ordinary.replace("PDF_ROOT", pdf_root)}'
+        f"{ordinary.replace('PDF_ROOT', pdf_root)}"
         '<aside class="soa-individualcontent-aside"><div class="soa-individualcontent-sidecard">'
         '<h4>Download Materials</h4><div class="soa-individualcontent-downloads" role="list">'
         f"{''.join(cards)}</div></div></aside>{after_cards}</article></main></body></html>"
@@ -4813,7 +4813,7 @@ def test_soa_historical_rule_preview_and_failure_leave_existing_evidence_pending
 
     raw, page, _ = _soa_rule_page(
         ordinary=(
-            f'<a href="{PDF}">{TITLE}</a>' f'<h2>References</h2><a href="{PDF}">Related report</a>'
+            f'<a href="{PDF}">{TITLE}</a><h2>References</h2><a href="{PDF}">Related report</a>'
         )
     )
     rule = materials.SOA_DOWNLOAD_CARD_RULE

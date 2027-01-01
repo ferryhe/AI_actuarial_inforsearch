@@ -8,7 +8,6 @@ import pytest
 
 from ai_actuarial.shared_auth import AI_CHAT_QUOTA, GROUP_PERMISSIONS
 from ai_actuarial.storage import Storage
-from tests.postgres_helpers import postgres_url_for_path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))

@@ -5,10 +5,7 @@ Tests for dynamic LLM model discovery.
 import os
 import sys
 import threading
-import time
 from unittest.mock import MagicMock, Mock, patch
-
-import pytest
 
 from ai_actuarial.llm_models import (
     DEFAULT_MODELS,
@@ -49,7 +46,6 @@ class TestModelCache:
                 side_effect=lambda provider, **kwargs: DEFAULT_MODELS.get(provider, []),
             ),
         ):
-
             models = cache.get_models()
 
             assert "openai" in models
@@ -75,7 +71,6 @@ class TestModelCache:
                 side_effect=lambda provider, **kwargs: DEFAULT_MODELS.get(provider, []),
             ),
         ):
-
             models = cache.get_models(provider="openai")
 
             assert "openai" in models
@@ -112,7 +107,6 @@ class TestModelCache:
                 side_effect=lambda provider, **kwargs: DEFAULT_MODELS.get(provider, []),
             ),
         ):
-
             threads = [threading.Thread(target=get_models) for _ in range(5)]
             for t in threads:
                 t.start()
@@ -148,7 +142,6 @@ class TestOpenAIModelFetching:
             patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
             patch.dict(sys.modules, {"openai": mock_openai}),
         ):
-
             models = cache._fetch_openai_models()
 
             assert len(models) > 0
@@ -183,7 +176,6 @@ class TestOpenAIModelFetching:
             patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
             patch.dict(sys.modules, {"openai": mock_openai}),
         ):
-
             models = cache._fetch_openai_models()
 
         model_map = {m["name"]: m for m in models}
@@ -249,7 +241,6 @@ class TestOpenAIModelFetching:
             patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
             patch.dict(sys.modules, {"openai": mock_openai}),
         ):
-
             models = cache._fetch_openai_models()
 
             # Should return defaults on error
@@ -280,7 +271,6 @@ class TestMistralModelFetching:
             patch.dict(os.environ, {"MISTRAL_API_KEY": "test-key"}),
             patch.dict(sys.modules, {"mistralai": mock_mistral}),
         ):
-
             models = cache._fetch_mistral_models()
 
             assert len(models) > 0
@@ -309,7 +299,6 @@ class TestMistralModelFetching:
             patch.dict(os.environ, {"MISTRAL_API_KEY": "test-key"}),
             patch.dict(sys.modules, {"mistralai": mock_mistral}),
         ):
-
             models = cache._fetch_mistral_models()
 
         model_map = {m["name"]: m for m in models}
@@ -377,7 +366,6 @@ class TestSiliconFlowModelFetching:
             patch.dict(os.environ, {"SILICONFLOW_API_KEY": "test-key"}),
             patch.dict(sys.modules, {"openai": mock_openai}),
         ):
-
             models = cache._fetch_siliconflow_models()
 
             assert len(models) > 0
@@ -412,7 +400,6 @@ class TestSiliconFlowModelFetching:
             patch.dict(os.environ, {"SILICONFLOW_API_KEY": "test-key"}),
             patch.dict(sys.modules, {"openai": mock_openai}),
         ):
-
             models = cache._fetch_siliconflow_models()
 
         model_map = {m["name"]: m for m in models}

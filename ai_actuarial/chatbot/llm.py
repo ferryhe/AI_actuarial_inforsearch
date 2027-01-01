@@ -479,7 +479,7 @@ class LLMClient:
                     wait_time = self._calculate_backoff(attempt)
                     logger.warning(
                         f"Rate limit exceeded. Retrying in {wait_time:.1f}s "
-                        f"(attempt {attempt+1}/{self.config.max_retries})"
+                        f"(attempt {attempt + 1}/{self.config.max_retries})"
                     )
                     time.sleep(wait_time)
                 else:
@@ -497,7 +497,7 @@ class LLMClient:
                     wait_time = self._calculate_backoff(attempt)
                     logger.warning(
                         f"API timeout. Retrying in {wait_time:.1f}s "
-                        f"(attempt {attempt+1}/{self.config.max_retries})"
+                        f"(attempt {attempt + 1}/{self.config.max_retries})"
                     )
                     time.sleep(wait_time)
                 else:
@@ -538,7 +538,7 @@ class LLMClient:
                     wait_time = self._calculate_backoff(attempt)
                     logger.warning(
                         f"API error. Retrying in {wait_time:.1f}s "
-                        f"(attempt {attempt+1}/{self.config.max_retries})"
+                        f"(attempt {attempt + 1}/{self.config.max_retries})"
                     )
                     time.sleep(wait_time)
                 else:

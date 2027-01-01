@@ -27,8 +27,7 @@ class EngineResponse:
 class Engine(Protocol):
     name: str
 
-    def convert(self, path: Path) -> EngineResponse:
-        ...
+    def convert(self, path: Path) -> EngineResponse: ...
 
 
 T = TypeVar("T")
@@ -57,5 +56,6 @@ class RetryableRequestMixin:
                 time.sleep(delay)
                 delay *= 2
         assert last_exc is not None
-        raise RuntimeError(f"Operation '{operation}' failed after {self.retry_attempts} attempts") from last_exc
-
+        raise RuntimeError(
+            f"Operation '{operation}' failed after {self.retry_attempts} attempts"
+        ) from last_exc

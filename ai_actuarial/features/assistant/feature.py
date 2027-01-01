@@ -1348,7 +1348,9 @@ class AssistantFeature:
         answer = runtime.answer or (
             errors[runtime.error_code][int(not zh)]
             if runtime.error_code in errors
-            else "请补充更多细节或稍后重试。" if zh else "Please add more detail or retry later."
+            else "请补充更多细节或稍后重试。"
+            if zh
+            else "Please add more detail or retry later."
         )
         routing = 1 if runtime.model_attempts else 0
         return FeatureResponse(

@@ -17,7 +17,6 @@ from ai_actuarial.chatbot import exceptions
 from ai_actuarial.chatbot.config import ChatbotConfig
 from ai_actuarial.chatbot.conversation import ConversationManager
 from ai_actuarial.chatbot.llm import LLMClient
-from ai_actuarial.chatbot.prompts import build_full_prompt
 from ai_actuarial.chatbot.retrieval import RAGRetriever
 from ai_actuarial.chatbot.router import QueryRouter
 from ai_actuarial.rag.knowledge_base import KnowledgeBase
