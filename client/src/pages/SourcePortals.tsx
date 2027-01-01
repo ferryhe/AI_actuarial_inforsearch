@@ -14,6 +14,7 @@ interface IntakeEntry {
   title: string;
   title_zh?: string;
   title_en?: string;
+  available?: boolean;
   timing: IntakeTiming;
   published_on: string | null;
   since_baseline: boolean;
@@ -73,6 +74,10 @@ function localized(lang: string, zh: string, en: string) {
   return lang === "zh" ? zh : en;
 }
 
+function intakeTitle(entry: IntakeEntry, lang: string) {
+  return (lang === "zh" ? entry.title_zh : entry.title_en) || entry.title;
+}
+
 function observationDescription(update: PortalUpdate, lang: string) {
   if (lang === "zh") {
     return update.description_zh
@@ -94,11 +99,12 @@ function formatDate(value: string, lang: string) {
   }).format(new Date(Date.UTC(year, month - 1, day)));
 }
 
-function PortalObservation({ update }: { update: PortalUpdate }) {
+function PortalObservation({ update, intake = [] }: { update: PortalUpdate; intake?: IntakeEntry[] }) {
   const { lang, t } = useTranslation();
   const description = observationDescription(update, lang);
   const discovery = update.ai_discovery;
   const materials = discovery?.materials ?? [];
+  const collected = new Map(intake.filter((entry) => entry.available).map((entry) => [entry.url, entry]));
   const publicText = (discovery ? description.split("\n").slice(1).join("\n") : description).trim();
   const firstLine = publicText.split("\n", 1)[0];
   const preview = firstLine.length > 160 ? `${firstLine.slice(0, 160).trimEnd()}…` : firstLine;
@@ -117,11 +123,21 @@ function PortalObservation({ update }: { update: PortalUpdate }) {
           </summary>
           {materials.length > 0 && (
             <ul className="ml-4 list-disc space-y-1 pb-1 pl-4">
-              {materials.map((material) => (
-                <li key={material.url} className="[overflow-wrap:anywhere]">
-                  <a href={material.url} className="text-primary underline underline-offset-2">{material.title}</a>
-                </li>
-              ))}
+              {materials.map((material) => {
+                const entry = collected.get(material.url);
+                const className = "text-primary underline underline-offset-2";
+                return (
+                  <li key={material.url} className="[overflow-wrap:anywhere]">
+                    {entry ? (
+                      <Link href={buildFileDetailPath(entry.url, dailyHref(update.acquired_on))} className={className}>
+                        {intakeTitle(entry, lang)}
+                      </Link>
+                    ) : (
+                      <a href={material.url} className={className}>{material.title}</a>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
           {hasFullSummary && <p className="whitespace-pre-line">{publicText}</p>}
@@ -232,7 +248,7 @@ function SourceDailyCollection({ portals }: { portals: SourcePortal[] }) {
               {!update.manual_intake && (
                 <p className="mt-1 text-sm text-muted-foreground">{t("source_portals.catalog_checked")}</p>
               )}
-              <PortalObservation update={update} />
+              <PortalObservation update={update} intake={entries} />
               {intake && !entries.length ? (
                 <p className="mt-2 text-sm text-muted-foreground">{t("source_portals.no_intake")}</p>
               ) : null}
@@ -248,7 +264,7 @@ function SourceDailyCollection({ portals }: { portals: SourcePortal[] }) {
                         {items.map((entry) => (
                           <li key={entry.url} className="[overflow-wrap:anywhere]">
                             <Link className="text-primary underline underline-offset-2" href={buildFileDetailPath(entry.url, dailyHref(day))}>
-                              {(lang === "zh" ? entry.title_zh : entry.title_en) || entry.title}
+                              {intakeTitle(entry, lang)}
                             </Link>
                             {entry.published_on && <span className="ml-2 text-xs text-muted-foreground">{entry.published_on}</span>}
                             {entry.since_baseline && <span className="ml-2 text-xs text-muted-foreground">{t("source_portals.after_baseline")}</span>}
