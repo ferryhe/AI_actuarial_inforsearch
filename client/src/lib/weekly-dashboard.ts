@@ -336,6 +336,7 @@ export function formatWeeklyShortDate(value: string | null | undefined, lang: st
   return formatDateTime(value, lang, {
     month: "short",
     day: "numeric",
+    timeZone: value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? "UTC" : undefined,
   });
 }
 
