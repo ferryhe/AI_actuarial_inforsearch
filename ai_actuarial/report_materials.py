@@ -66,6 +66,8 @@ _ARCH_LINK_PROSE = re.compile(r"\b(?!or\b|and\b)\w+", re.I)
 _SOA_REPORT_FILE = re.compile(
     r"/globalassets/assets/files/resources/research-report/.+\.(pdf|xlsx|xlsm|xltx|mp4)", re.I
 )
+_CIA_HOSTS = {"www.cia-ica.ca", "cia-ica.ca"}
+_CIA_DOWNLOAD = "/app/themes/wicket/custom/dl_file.php"
 
 
 def _url(value, *, base=None):
@@ -210,6 +212,71 @@ def _australian_report_cta(page_url, label):
         and page.netloc in {"actuaries.asn.au", "www.actuaries.asn.au"}
         and re.fullmatch(r"/research-analysis/thought-leadership/[a-z0-9-]+/?", page.path)
     )
+
+
+def _cia_publication_cta(page_url, target_url, label, language):
+    page = urlsplit(page_url)
+    prefix = {"en": "/publications/", "fr": "/fr/publications/"}.get(language)
+    return bool(
+        prefix
+        and page.scheme == "https"
+        and page.netloc in _CIA_HOSTS
+        and re.fullmatch(rf"{prefix}[a-z0-9-]+/?", page.path)
+        and cia_report_request_url(target_url)
+        and label.casefold()
+        == {"en": "download publication", "fr": "télécharger la publication"}[language]
+    )
+
+
+def cia_report_request_url(url):
+    if not isinstance(url, str):
+        return None
+    parts = urlsplit(url)
+    if (
+        parts.scheme == "https"
+        and parts.netloc in _CIA_HOSTS
+        and parts.path == _CIA_DOWNLOAD
+        and re.fullmatch(r"(?:fid=\d+&p=\d+|p=\d+&fid=\d+)", parts.query)
+    ):
+        return url
+
+
+def _report_attachment_url(url):
+    if cia_report_request_url(url):
+        parts = urlsplit(url)
+        # Each pair was downloaded in both orders and matched to the exact archived PDF.
+        equivalent = {
+            "p=839041&fid=839042": "fid=839042&p=839041",
+            "p=839044&fid=839045": "fid=839045&p=839044",
+        }.get(parts.query)
+        if equivalent:
+            return parts._replace(query=equivalent).geturl()
+    return url
+
+
+def _report_capture_url(url, normalize_url):
+    if not normalize_url or cia_report_request_url(url):
+        return _report_attachment_url(url)
+    return normalize_url(url)
+
+
+def _report_attachment_fetches(fetches):
+    fetches = {
+        cia_report_request_url(capture.get("request_url")) or requested: capture
+        for requested, capture in fetches.items()
+    }
+    updated = dict(fetches)
+    for requested, capture in fetches.items():
+        equivalent = _report_attachment_url(requested)
+        if requested == equivalent:
+            continue
+        other = fetches.get(equivalent)
+        if other is None:
+            updated[equivalent] = capture
+        elif any(capture.get(field) != other.get(field) for field in ("status", "sha256")):
+            unresolved = {"status": "source_recheck_required", "provenance": "cia_query_conflict"}
+            updated[requested] = updated[equivalent] = unresolved
+    return updated
 
 
 def _soa_report_page(page_url, *, expanded=False):
@@ -510,8 +577,12 @@ def parse_report_links(
                 for parent in el.iterancestors("div")
             )
         )
-        anchor_language = _attachment_language(el, label)
-        publisher_primary = publisher_cta and _australian_report_pdf(target)
+        cia_primary = (
+            el.tag == "a" and valid_page and _cia_publication_cta(page_url, target, label, language)
+        )
+        anchor_language = _attachment_language(el, label) or (language if cia_primary else "")
+        pdf_declared = pdf_declared or cia_primary
+        publisher_primary = cia_primary or (publisher_cta and _australian_report_pdf(target))
         if soa_title and not card.get("download_restriction"):
             publisher_primary = _soa_title_variant(title, soa_title) and not _attachment_role(
                 {"anchor": label, "section": section, "language": anchor_language or language},
@@ -961,6 +1032,24 @@ def _version(cursor, source):
     return {**dict(row), "url": url, "sha256": digest} if row else None
 
 
+def _require_current_report_links(cursor, links):
+    expected = {
+        (link["page_version_id"], link["page_url"], link["page_sha256"]) for link in links
+    } | {(link["target_version_id"], link["resolved_url"], link["target_sha256"]) for link in links}
+    cursor.execute(
+        "SELECT DISTINCT ON (url_identity_sha256) content_version_id, url_value_json, raw_sha256 "
+        "FROM content_versions WHERE url_identity_sha256 = ANY(%s) "
+        "ORDER BY url_identity_sha256, content_version_id DESC",
+        (sorted({hashlib.sha256(url.encode()).hexdigest() for _, url, _ in expected}),),
+    )
+    current = {
+        (version, json.loads(url), sha.strip() if sha else None)
+        for version, url, sha in cursor.fetchall()
+    }
+    if expected != current:
+        raise ValueError("reviewed report source or target is no longer current; preview again")
+
+
 def _read_raw(root, record):
     if not record or record["availability"] != "present":
         return None, "unavailable"
@@ -1018,7 +1107,7 @@ def _pdf_cover(reader, *, raw_title=False):
     return title, lines
 
 
-def _pdf_title_proof(reader, expected, *, cover_title=None):
+def _pdf_title_proof(reader, expected, *, cover_title=None, require_cover=False):
     cover = _pdf_cover(reader)
     if cover is None:
         return False
@@ -1029,7 +1118,7 @@ def _pdf_title_proof(reader, expected, *, cover_title=None):
         return True
     cover_lines = list(map(_title, lines))
     if not cover_lines:
-        return cover_title is None and title == expected
+        return not require_cover and cover_title is None and title == expected
     # A title may span a few cover lines. A later mention in ordinary prose is not title evidence.
     for end, cover in enumerate(_cover_title_prefixes(lines), start=1):
         if cover == expected:
@@ -1064,10 +1153,6 @@ def _primary_anchor(link, title):
 
 def _attachment_role(link, page_language):
     label = f"{link['anchor']} {link['section']}".lower()
-    if (page_language and link["language"] and link["language"] != page_language) or re.search(
-        r"translat(?:ion|ed)|chinese|español|traduction|译[文本]|中文版", label
-    ):
-        return "translation"
     if re.search(r"proceedings|compilation|collected papers|chapter|合订|论文集|分篇", label):
         return "compilation_part"
     if re.search(r"related|references?|further reading|相关|参考", label):
@@ -1082,6 +1167,10 @@ def _attachment_role(link, page_language):
         r"\b(?:appendix|supplement|data table|spreadsheet)\b|附录|补充材料", label
     ):
         return "attachment"
+    if (page_language and link["language"] and link["language"] != page_language) or re.search(
+        r"translat(?:ion|ed)|chinese|español|traduction|译[文本]|中文版", label
+    ):
+        return "translation"
 
 
 def report_download_candidate(link, page_language):
@@ -1140,6 +1229,10 @@ def _soa_report_cover_matches(reader, page_title, card_title):
 
 def _role(link, page_title, page_language, valid_page, pdf):
     if role := _attachment_role(link, page_language):
+        if role == "translation" and (
+            not page_language or not link["language"] or link["language"] == page_language
+        ):
+            return "unclassified"
         return role
     expected = _title(page_title)
     if (
@@ -1181,6 +1274,198 @@ def _public_member(cursor, version_id):
 def _member(cursor, version_id):
     cursor.execute("SELECT * FROM report_material_members WHERE version_id = %s", (version_id,))
     return cursor.fetchone()
+
+
+def _report_main_text(raw):
+    doc = _report_document(raw)
+    regions = _report_regions(doc) if doc is not None else []
+    text = []
+    for region in regions:
+        for node in region.xpath(".//script|.//style|.//template|.//nav|.//aside|.//footer"):
+            if node.getparent() is not None:
+                node.drop_tree()
+        text.append(_text(" ".join(region.itertext())))
+    return tuple(part for part in text if part)
+
+
+def _report_link_shape(links, language):
+    return {
+        (
+            _report_attachment_url(link["target_url"]),
+            link["anchor"],
+            link["language"],
+            _attachment_role(link, language),
+            link["declared_document"],
+            bool(link.get("publisher_primary")),
+        )
+        for link in links
+    }
+
+
+def _reviewed_translation_pair(evidence):
+    return (
+        evidence.get("translation_pair_reviewed") is True
+        or evidence["reason"] == "operator_verified_source_and_pdf_cover"
+        or bool(
+            evidence.get("reviewed_document")
+            and hub._HASH_RE.fullmatch(evidence.get("official_page_sha256") or "")
+            and evidence.get("official_page_checked_at")
+            and evidence.get("official_pdf_checked_at")
+            and evidence.get("observed_sha256") == evidence["target_sha256"]
+        )
+    )
+
+
+def _revalidate_report_pairs(
+    cursor, root, page, raw, title, language, anchors, fetches, capture_finished, normalize, rules
+):
+    url, version = page["url"], page["version_id"]
+    url_hash = hashlib.sha256(url.encode()).hexdigest()
+    fresh = any(
+        fetch.get("status") == "fetched" and fetch.get("sha256") for fetch in fetches.values()
+    )
+    prior = None
+    if page["multiple_versions"]:
+        cursor.execute(
+            "SELECT p.content_version_id AS version_id, p.raw_sha256 AS sha256, "
+            "b.cas_relpath, b.byte_size, b.availability FROM content_versions p "
+            "JOIN content_blobs b ON b.sha256 = p.blob_sha256 "
+            "WHERE p.url_identity_sha256 = %s AND p.url_value_json::jsonb = %s "
+            "AND p.content_version_id < %s AND NOT EXISTS ("
+            "SELECT 1 FROM content_versions newer WHERE newer.url_identity_sha256 = p.url_identity_sha256 "
+            "AND newer.content_version_id > %s) AND EXISTS ("
+            "SELECT 1 FROM report_attachment_evidence e WHERE e.page_version_id = p.content_version_id "
+            "AND e.payload->>'status' = 'confirmed' AND e.payload->>'role' IN ('primary','translation') "
+            "AND e.payload->>'actual_type' = 'pdf') ORDER BY p.content_version_id DESC LIMIT 1",
+            (url_hash, Json(url), version, version),
+        )
+        prior = cursor.fetchone()
+    if not (prior or fresh):
+        return fetches, {}
+    reusable = False
+    previous_raw, _ = _read_raw(root, prior)
+    if previous_raw is not None and capture_finished:
+        errors = []
+        old_title, old_language, old_valid, old_anchors = parse_report_links(
+            previous_raw, url, normalize_url=normalize, report_rules=rules, rule_errors=errors
+        )
+        main = _report_main_text(raw)
+        reusable = (
+            not errors
+            and old_valid
+            and (title, language) == (old_title, old_language)
+            and bool(main)
+            and main == _report_main_text(previous_raw)
+            and _report_link_shape(anchors, language) == _report_link_shape(old_anchors, language)
+        )
+    cursor.execute(
+        "SELECT e.evidence_key, e.payload, e.page_version_id, t.content_version_id AS target_id, "
+        "NOT EXISTS (SELECT 1 FROM content_versions newer "
+        "WHERE newer.url_identity_sha256 = t.url_identity_sha256 "
+        "AND newer.content_version_id > t.content_version_id) AS current "
+        "FROM content_versions p JOIN report_attachment_evidence e "
+        "ON e.page_version_id = p.content_version_id AND p.raw_sha256 = e.payload->>'page_sha256' "
+        "JOIN content_versions t "
+        "ON t.content_version_id = e.target_version_id "
+        "AND t.url_value_json::jsonb #>> '{}' = e.payload->>'resolved_url' "
+        "AND t.raw_sha256 = e.payload->>'target_sha256' "
+        "WHERE p.url_identity_sha256 = %s AND (p.content_version_id < %s OR "
+        "(%s AND p.content_version_id = %s)) "
+        "AND e.payload->>'page_url' = %s AND e.payload->>'page_language' = %s "
+        "AND e.payload->>'status' = 'confirmed' AND e.payload->>'role' IN ('primary','translation') "
+        "AND e.payload->>'actual_type' = 'pdf' ORDER BY p.content_version_id DESC, e.evidence_key",
+        (url_hash, version, fresh, version, url, language),
+    )
+    pairs = {}
+    prior_actions = set()
+    prior_translations = {}
+    current_primary = False
+    for row in cursor.fetchall():
+        previous = row["payload"]
+        key = _report_attachment_url(previous["target_url"]), previous["role"]
+        pairs.setdefault(key, {}).setdefault((row["target_id"], row["page_version_id"]), row)
+        prior_actions.add((previous["role"], previous["anchor"], previous["language"]))
+        if previous["role"] == "primary" and row["page_version_id"] == version:
+            current_primary = True
+        translated_language = previous["language"]
+        if (
+            previous["role"] == "translation"
+            and translated_language
+            and translated_language != language
+        ):
+            exact_pairs = prior_translations.setdefault(translated_language, {})
+            if row["current"]:
+                identity = key[0], previous["resolved_url"], previous["target_sha256"]
+                current, reviewed = exact_pairs.get(identity, (False, False))
+                exact_pairs[identity] = (
+                    current or row["page_version_id"] == version,
+                    reviewed or _reviewed_translation_pair(previous),
+                )
+    if not pairs:
+        return fetches, prior_translations
+    updated = dict(fetches)
+    for anchor in anchors:
+        target = anchor["target_url"]
+        role = _attachment_role(anchor, language) or (
+            "primary" if report_primary_candidate(anchor, title, language) else None
+        )
+        matching = pairs.get((_report_attachment_url(target), role), {})
+        capture_key = target if target in updated else _report_capture_url(target, normalize)
+        capture = updated.get(capture_key)
+        if capture and capture.get("status") == "fetched" and capture.get("sha256"):
+            if role == "primary" and current_primary:
+                # Keep exact pending versions under the existing primary assignment check.
+                continue
+            same_action = (role, anchor["anchor"], anchor["language"]) in prior_actions
+            if (matching or same_action) and not any(
+                row["current"]
+                and row["payload"]["target_sha256"] == capture["sha256"]
+                and row["payload"]["resolved_url"] == capture.get("url")
+                for row in matching.values()
+            ):
+                updated[capture_key] = {
+                    **capture,
+                    "status": "source_recheck_required",
+                    "observed_sha256": capture["sha256"],
+                    "sha256": None,
+                }
+            continue
+        if not reusable:
+            continue
+        matching_snapshot = [
+            row for row in matching.values() if row["page_version_id"] == prior["version_id"]
+        ]
+        if len(matching_snapshot) != 1:
+            continue
+        [row] = matching_snapshot
+        if capture and not (
+            capture.get("status") == "source_recheck_required"
+            and capture.get("observed_sha256") == row["payload"]["target_sha256"]
+            and capture.get("url") == row["payload"]["resolved_url"]
+        ):
+            continue
+        if row["current"]:
+            previous = row["payload"]
+            request_url = (
+                previous.get("request_url")
+                or previous.get("response_url")
+                or previous["resolved_url"]
+            )
+            if cia_report_request_url(target) and (
+                _report_attachment_url(request_url) != _report_attachment_url(target)
+            ):
+                continue
+            updated[capture_key] = {
+                "status": "fetched",
+                "url": previous["resolved_url"],
+                "response_url": previous.get("response_url"),
+                "sha256": previous["target_sha256"],
+                "observed_sha256": previous["target_sha256"],
+                "provenance": "revalidated_report_pair",
+                "previous_evidence_key": row["evidence_key"].strip(),
+                **({"request_url": request_url} if cia_report_request_url(target) else {}),
+            }
+    return updated, prior_translations
 
 
 def _introduction_core(raw, url):
@@ -1687,13 +1972,10 @@ def _candidate_links(
     *,
     soa_cover_raw=None,
     linked_pdfs=None,
+    prior_translations=None,
 ):
-    candidates = {
-        anchor["target_url"]: (
-            normalize_url(anchor["target_url"]) if normalize_url else anchor["target_url"]
-        )
-        for anchor in anchors
-    }
+    normalize = normalize_url or _report_attachment_url
+    candidates = {anchor["target_url"]: normalize(anchor["target_url"]) for anchor in anchors}
     urls = list(set(candidates.values()))
     cursor.execute(
         "SELECT url_value_json::jsonb #>> '{}' AS url, EXISTS ("
@@ -1712,7 +1994,9 @@ def _candidate_links(
     for anchor in anchors:
         requested = anchor["target_url"]
         target_url = candidates[requested]
-        capture_url = target_url
+        capture_url = (
+            requested if requested in fetches else _report_capture_url(requested, normalize_url)
+        )
         if (
             soa_cover_raw is not None
             and not anchor.get("soa_report_card")
@@ -1808,11 +2092,29 @@ def _candidate_links(
             status, reason = "unavailable", "declared_pdf_mismatch"
         elif language_conflict:
             status, reason = "pending", "language_conflict"
+        elif (
+            fetch
+            and fetch.get("previous_evidence_key")
+            and role != "translation"
+            and (not pdf or not (cover := _pdf_cover(pdf)) or not cover[1])
+        ):
+            status, reason = "pending", "pdf_cover_unproven"
         elif target and kind not in {"html", "unavailable"}:
             if role == "unclassified":
                 status, reason = "pending", "role_unproven"
             else:
                 status, reason = "confirmed", "verified_source_and_target"
+                prior_pairs = (prior_translations or {}).get(link_language)
+                if role == "translation" and prior_pairs is not None:
+                    identity = _report_attachment_url(requested), target["url"], target["sha256"]
+                    pairing = prior_pairs.get(identity)
+                    if pairing is None or not (
+                        any(pairing)
+                        or (pdf and _pdf_title_proof(pdf, _title(title), require_cover=True))
+                    ):
+                        status, reason = "pending", "source_recheck_required"
+                        fetch = {**fetch, "actual_type": kind, "observed_sha256": target["sha256"]}
+                        target = None
         if rule_failed:
             status = "pending"
             reason = (fetch or {}).get("rejection_reason") or "rule_evidence_unavailable"
@@ -1848,6 +2150,11 @@ def _candidate_links(
                 "target_sha256": target["sha256"] if target else None,
                 "resolved_url": fetch.get("url") if fetch else None,
                 "response_url": (fetch or {}).get("response_url"),
+                **(
+                    {"request_url": cia_report_request_url(fetch.get("request_url")) or capture_url}
+                    if fetch and cia_report_request_url(requested)
+                    else {}
+                ),
                 "actual_type": kind if target else (fetch or {}).get("actual_type", "unavailable"),
                 "observed_sha256": (fetch or {}).get("observed_sha256"),
                 **({"original_format": original_format} if original_format else {}),
@@ -1863,6 +2170,11 @@ def _candidate_links(
                 ),
                 "provenance": (fetch or {}).get("provenance")
                 or ("normal_discovery" if fetch else None),
+                **(
+                    {"previous_evidence_key": fetch["previous_evidence_key"]}
+                    if fetch and fetch.get("previous_evidence_key")
+                    else {}
+                ),
             }
         )
     soa_cover_proven = bool(cover_pdfs) and _apply_soa_ordinary_cover(
@@ -1884,6 +2196,7 @@ def observe_report_page(
     apply=False,
     normalize_url=None,
     report_rules=None,
+    reviewed_links=None,
 ):
     """Inspect an archived page; apply only exact observed target evidence."""
     rules = _report_rule_modes(report_rules)
@@ -1891,13 +2204,18 @@ def observe_report_page(
         live = apply = False
     if rules.get(SOA_ORDINARY_COVER_RULE) == "observe":
         rules = {**rules, SOA_ORDINARY_COVER_RULE: "enabled"}
+    fetches = _report_attachment_fetches(fetches)
     connection = hub._connect(database_url)
     try:
+        if reviewed_links is not None:
+            connection.set_session(isolation_level="READ COMMITTED")
         with connection.cursor(cursor_factory=DictCursor) as cursor:
             hub._require_current_schema(cursor, hub._validate_schema(schema))
             page = _version(cursor, source)
             raw, check = _read_raw(root, page)
             if raw is None or _kind(raw) != "html":
+                if reviewed_links is not None:
+                    raise ValueError("reviewed report original is no longer verifiable")
                 return {
                     "changed": False,
                     "links": [],
@@ -1911,6 +2229,27 @@ def observe_report_page(
                 report_rules=rules,
                 rule_errors=rule_errors,
             )
+            prior_translations = None
+            if (
+                live
+                and valid_page
+                and language
+                and (page["multiple_versions"] or fetches)
+                and not rule_errors
+            ):
+                fetches, prior_translations = _revalidate_report_pairs(
+                    cursor,
+                    root,
+                    page,
+                    raw,
+                    title,
+                    language,
+                    anchors,
+                    fetches,
+                    capture_finished,
+                    normalize_url,
+                    rules,
+                )
             arch_preview = {}
             if (
                 valid_page
@@ -1953,6 +2292,7 @@ def observe_report_page(
                     positions,
                     soa_cover_raw=raw if cover_page and valid else None,
                     linked_pdfs=linked_pdfs,
+                    prior_translations=prior_translations,
                 )
                 return links, positions, cover_proven, linked_pdfs
 
@@ -1998,6 +2338,8 @@ def observe_report_page(
                 )
 
             if not evidence:
+                if reviewed_links is not None:
+                    raise ValueError("reviewed report relationships are no longer present")
                 return {
                     "changed": False,
                     "links": [],
@@ -2141,6 +2483,10 @@ def observe_report_page(
                 if standalone or pair
                 else (None, False)
             )
+            if reviewed_links is not None:
+                # Hold the archive head stable through the reviewed evidence write.
+                cursor.execute("LOCK TABLE content_versions IN SHARE MODE")
+                _require_current_report_links(cursor, reviewed_links)
             members, aliases = [], []
             confirmed = None
             if pair and not earlier_unverified:
@@ -2161,6 +2507,13 @@ def observe_report_page(
                     members.append(_public_member(cursor, page_id))
                     aliases = _put_aliases(cursor, material_id, page_id)
             for link in evidence:
+                if (
+                    confirmed is not None
+                    and link["role"] == "translation"
+                    and link["status"] == "confirmed"
+                    and link["target_version_id"] == confirmed
+                ):
+                    link.update(status="pending", reason="translation_matches_primary")
                 if (
                     missing_historical
                     and awaiting_primary
@@ -2196,14 +2549,21 @@ def observe_report_page(
                     ),
                     **({"rule_errors": rule_errors} if rule_errors else {}),
                 }
+            if reviewed_links is not None:
+                confirmed_links = [link for link in evidence if link["status"] == "confirmed"]
+                if confirmed_links != reviewed_links:
+                    raise ValueError("report relationships changed since review; preview again")
             suggestions = find_suggestions() if confirmed is None else []
             added = []
             for link in evidence:
                 if (
                     link["position"] in unavailable_positions
                     or link["reason"] == "rule_evidence_unavailable"
+                    or (reviewed_links is not None and link["status"] != "confirmed")
                 ):
                     continue
+                if reviewed_links is not None and link["role"] == "translation":
+                    link = {**link, "translation_pair_reviewed": True}
                 key = hashlib.sha256(
                     json.dumps(link, ensure_ascii=False, sort_keys=True).encode()
                 ).hexdigest()
@@ -2374,6 +2734,120 @@ def material_projection_page(after, *, database_url=None, schema=hub.HUB_SCHEMA,
         connection.close()
 
 
+def material_relationship_inventory(
+    *, database_url=None, schema=hub.HUB_SCHEMA, after=0, through=None, limit=100, versions=None
+):
+    """Compare exact current versions with confirmed archived edges in version order."""
+    if not 1 <= limit <= 1000 or after < 0 or (through is not None and through < after):
+        raise ValueError("invalid report relationship inventory cursor or limit")
+    with closing(hub._connect(database_url)) as connection:
+        connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
+        with connection.cursor(cursor_factory=DictCursor) as cursor:
+            hub._require_current_schema(cursor, hub._validate_schema(schema))
+            if through is None:
+                cursor.execute("SELECT COALESCE(MAX(content_version_id), 0) FROM content_versions")
+                through = cursor.fetchone()[0]
+            cursor.execute(
+                """
+                WITH touched_urls AS (
+                    SELECT url_identity_sha256 FROM content_versions
+                    WHERE content_version_id = ANY(%s)
+                ), known_sources AS (
+                    SELECT DISTINCT page.url_identity_sha256
+                    FROM report_attachment_evidence e
+                    JOIN content_versions page ON page.content_version_id = e.page_version_id
+                    LEFT JOIN content_versions target ON target.content_version_id = e.target_version_id
+                    WHERE page.content_version_id <= %s AND e.payload->>'status' = 'confirmed'
+                      AND (NOT %s OR page.url_identity_sha256 IN (SELECT * FROM touched_urls)
+                           OR target.url_identity_sha256 IN (SELECT * FROM touched_urls))
+                )
+                SELECT source.version_id, source.url, source.sha256
+                FROM known_sources known
+                JOIN LATERAL (
+                    SELECT content_version_id AS version_id, url_value_json::jsonb #>> '{}' AS url,
+                           raw_sha256 AS sha256
+                    FROM content_versions WHERE url_identity_sha256 = known.url_identity_sha256
+                      AND content_version_id <= %s
+                    ORDER BY content_version_id DESC LIMIT 1
+                ) source ON TRUE
+                WHERE source.version_id > %s ORDER BY source.version_id LIMIT %s
+                """,
+                (list(versions or ()), through, versions is not None, through, after, limit + 1),
+            )
+            sources = {
+                row["version_id"]: {
+                    "version_id": row["version_id"],
+                    "url": row["url"],
+                    "sha256": row["sha256"].strip(),
+                    "current": [],
+                    "historical": [],
+                }
+                for row in cursor.fetchmany(limit)
+            }
+            has_more = cursor.fetchone() is not None
+            if sources:
+                cursor.execute(
+                    """
+                    SELECT current_page.content_version_id AS current_id, e.page_version_id,
+                           e.evidence_key, e.payload, newest.version_id AS current_target_id
+                    FROM content_versions current_page
+                    JOIN content_versions page ON page.url_identity_sha256 = current_page.url_identity_sha256
+                        AND page.content_version_id <= current_page.content_version_id
+                    JOIN report_attachment_evidence e ON e.page_version_id = page.content_version_id
+                    LEFT JOIN content_versions target ON target.content_version_id = e.target_version_id
+                    LEFT JOIN LATERAL (
+                        SELECT content_version_id AS version_id FROM content_versions
+                        WHERE url_identity_sha256 = target.url_identity_sha256 AND content_version_id <= %s
+                        ORDER BY content_version_id DESC LIMIT 1
+                    ) newest ON TRUE
+                    WHERE current_page.content_version_id = ANY(%s)
+                      AND (page.content_version_id = current_page.content_version_id
+                           OR e.payload->>'status' = 'confirmed')
+                    ORDER BY current_id, e.page_version_id, e.target_version_id, e.evidence_key
+                    """,
+                    (through, list(sources)),
+                )
+                for row in cursor.fetchall():
+                    current = row["page_version_id"] == row["current_id"]
+                    sources[row["current_id"]]["current" if current else "historical"].append(
+                        {
+                            **row["payload"],
+                            "evidence_key": row["evidence_key"].strip(),
+                            "current_target_version_id": row["current_target_id"],
+                        }
+                    )
+    for source in sources.values():
+        confirmed = {
+            (edge["target_version_id"], edge["role"]): edge
+            for edge in source["current"]
+            if edge["status"] == "confirmed"
+        }
+        history = {(edge["target_version_id"], edge["role"]): edge for edge in source["historical"]}
+        source["changes"] = [
+            {"reason": "missing_current", "evidence": edge}
+            for key, edge in history.items()
+            if key not in confirmed
+        ] + [
+            {
+                "reason": (
+                    "target_replaced"
+                    if edge["current_target_version_id"] != edge["target_version_id"]
+                    else "confirmed_current"
+                ),
+                "evidence": edge,
+            }
+            for key, edge in confirmed.items()
+            if key not in history or edge["current_target_version_id"] != edge["target_version_id"]
+        ]
+    return {
+        "schema_version": 1,
+        "sources": list(sources.values()),
+        "next_after_version": next(reversed(sources), after),
+        "through_version": through,
+        "has_more": has_more,
+    }
+
+
 def _historical_fetches(evidence):
     if evidence is None:
         return {}
@@ -2433,6 +2907,8 @@ def backfill_materials(
     evidence=None,
     apply=False,
     report_rules=None,
+    version_ids=(),
+    expected_preview=None,
 ):
     """Read a stable bounded archive page; preview is the default."""
     rules = dict(_report_rule_modes(report_rules))
@@ -2443,17 +2919,56 @@ def backfill_materials(
         rules.setdefault(SOA_ARCH_ENTRY_RULE, "enabled")
     if after < 0 or not 1 <= limit <= 1000:
         raise ValueError("after-version must be nonnegative and limit must be 1–1000")
+    if version_ids and (
+        after
+        or len(version_ids) > 100
+        or any(type(version) is not int or version < 1 for version in version_ids)
+    ):
+        raise ValueError("select up to 100 positive version IDs without an after-version cursor")
+    if expected_preview is not None and not (apply and version_ids):
+        raise ValueError("expected preview requires apply and selected version IDs")
+    reviewed = None
+    if version_ids and apply:
+        if expected_preview is None or evidence is None:
+            raise ValueError(
+                "applying selected relationships requires an evidence file and reviewed preview"
+            )
+        preview = backfill_materials(
+            root,
+            database_url=database_url,
+            schema=schema,
+            evidence=evidence,
+            report_rules=report_rules,
+            version_ids=version_ids,
+        )
+        if preview != expected_preview:
+            raise ValueError("report relationship preview changed; review again before applying")
+        reviewed = {}
+        for link in preview["matched"]:
+            reviewed.setdefault(link["page_version_id"], []).append(link)
     proof = _historical_fetches(evidence)
     proof_versions = {}
     connection = hub._connect(database_url)
     try:
         with connection.cursor() as cursor:
             hub._require_current_schema(cursor, hub._validate_schema(schema))
-            cursor.execute(
-                "SELECT content_version_id, url_value_json, raw_sha256 FROM content_versions "
-                "WHERE content_version_id > %s ORDER BY content_version_id LIMIT %s",
-                (after, limit + 1),
-            )
+            if reviewed:
+                _require_current_report_links(
+                    cursor, [link for group in reviewed.values() for link in group]
+                )
+            if version_ids:
+                cursor.execute(
+                    "SELECT content_version_id, url_value_json, raw_sha256 FROM content_versions "
+                    "WHERE content_version_id = ANY(%s) ORDER BY content_version_id",
+                    (list(version_ids),),
+                )
+                limit = len(version_ids)
+            else:
+                cursor.execute(
+                    "SELECT content_version_id, url_value_json, raw_sha256 FROM content_versions "
+                    "WHERE content_version_id > %s ORDER BY content_version_id LIMIT %s",
+                    (after, limit + 1),
+                )
             versions = cursor.fetchall()
             if proof:
                 cursor.execute(
@@ -2477,6 +2992,14 @@ def backfill_materials(
         "missing": [],
         "pending": [],
         "unavailable_pages": [],
+        **(
+            {
+                "selected_versions": sorted(set(version_ids)),
+                "unmatched_versions": sorted(set(version_ids) - {row[0] for row in versions}),
+            }
+            if version_ids
+            else {}
+        ),
     }
     for version_id, encoded_url, sha in versions[:limit]:
         output["next_after_version"] = version_id
@@ -2485,14 +3008,16 @@ def backfill_materials(
             continue
         source = (url, sha)
         source_proof = proof.get(source, {})
+        approved = reviewed.get(version_id) if reviewed is not None else None
         result = observe_report_page(
             root,
             {"url": url, "sha256": sha},
             source_proof,
             database_url=database_url,
             schema=schema,
-            apply=apply,
+            apply=apply and (reviewed is None or approved is not None),
             report_rules=rules,
+            reviewed_links=approved,
         )
         if result.get("linked_pdf_suggestions"):
             output.setdefault("linked_pdf_suggestions", []).extend(result["linked_pdf_suggestions"])
@@ -2514,8 +3039,12 @@ def backfill_materials(
         for link in result["links"]:
             status = {"confirmed": "matched", "missing": "missing"}.get(link["status"], "pending")
             output[status].append(link)
-        observed_targets = {link["target_url"] for link in result["links"]}
-        for requested in sorted(source_proof.keys() - observed_targets):
+        observed_targets = {_report_attachment_url(link["target_url"]) for link in result["links"]}
+        for requested in sorted(
+            requested
+            for requested in source_proof
+            if _report_attachment_url(requested) not in observed_targets
+        ):
             reason = (
                 "source_anchor_unmatched" if page_status == "verified" else f"source_{page_status}"
             )

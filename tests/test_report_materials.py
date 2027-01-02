@@ -67,6 +67,499 @@ def _source(url, receipt):
 
 
 @pytest.mark.parametrize(
+    ("locale", "label", "pdf_language", "confirmed", "capture_alias"),
+    [
+        ("en", "Download publication", "en", True, False),
+        ("en", "Download publication", "en", True, True),
+        ("fr", "Télécharger la publication", "fr", True, False),
+        ("en", "Télécharger la publication", "en", False, False),
+        ("fr", "Download publication", "fr", False, False),
+        ("en", "Download publication", "fr", False, False),
+    ],
+)
+def test_cia_publication_button_requires_matching_language_and_cover(
+    tmp_path, locale, label, pdf_language, confirmed, capture_alias
+):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    prefix = "/fr" if locale == "fr" else ""
+    page = f"https://www.cia-ica.ca{prefix}/publications/226093e/"
+    endpoint = "https://www.cia-ica.ca/app/themes/wicket/custom/dl_file.php"
+    link = endpoint + "?p=839041&fid=839042"
+    archived = endpoint + "?fid=839042&p=839041"
+    requested, captured = (archived, link) if capture_alias else (link, archived)
+    db = _database(tmp_path, "cia-publication")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    source = _ingest(
+        db,
+        tmp_path,
+        page,
+        _page(url=page, links=[(requested, label)]).replace(
+            b'lang="en"', f'lang="{locale}"'.encode()
+        ),
+        content_type="text/html",
+    )
+    target = _ingest(db, tmp_path, archived, _cover(TITLE, TITLE, language=pdf_language))
+    result = materials.observe_report_page(
+        tmp_path,
+        _source(page, source),
+        {captured: {"status": "fetched", **_source(archived, target)}},
+        **opts,
+        live=True,
+    )
+    [relation] = result["links"]
+    assert (relation["status"] == "confirmed" and relation["role"] == "primary") is confirmed
+    assert relation["target_url"] == requested
+
+
+@pytest.mark.parametrize(
+    ("language", "fid", "publication", "exact", "confirmed"),
+    [
+        ("en", 839042, 839041, False, True),
+        ("fr", 839045, 839044, False, True),
+        ("fr", 840377, 840374, False, False),
+        ("fr", 840377, 840374, True, True),
+    ],
+)
+def test_cia_live_relation_checks_the_exact_request_or_proven_query_equivalence(
+    tmp_path, language, fid, publication, exact, confirmed
+):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.local_collection_runtime import _canonical_url
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _cover
+
+    section = "/publications" if language == "en" else "/fr/publications"
+    page_url = f"https://www.cia-ica.ca{section}/226093/"
+    label = "Download publication" if language == "en" else "Télécharger la publication"
+    requested = (
+        f"https://www.cia-ica.ca/app/themes/wicket/custom/dl_file.php?p={publication}&fid={fid}"
+    )
+    archived = _canonical_url(requested)
+    html = _page(url=page_url, links=[(requested, label)]).replace(
+        b'lang="en"', f'lang="{language}"'.encode()
+    )
+    raw = _cover(TITLE, TITLE, language=language)
+    root, site = tmp_path / "hub", tmp_path / "site"
+    db = _database(root, "cia-request-proof")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    page = _ingest(db, root, page_url, html, content_type="text/html")
+    target = _ingest(db, root, archived, raw)
+    capture = {
+        "status": "fetched",
+        **_source(archived, target),
+        "response_url": requested if exact else archived,
+        **({"request_url": requested} if exact else {}),
+    }
+    result = materials.observe_report_page(
+        root,
+        _source(page_url, page),
+        {archived: capture},
+        **opts,
+        live=True,
+        normalize_url=_canonical_url,
+    )
+    [relation] = result["links"]
+    assert relation["target_url"] == requested
+    assert (relation["status"] == "confirmed") is confirmed
+    if exact:
+        assert relation["request_url"] == requested
+    database = postgres_url_for_path(site / "db")
+    _serve(database, site, page_url, html, page, "2026-12-01T00:00:00Z", "Intro")
+    _serve(database, site, archived, raw, target, "2026-12-01T00:00:00Z", "PDF")
+    apply_material_projection(
+        {
+            "schema_version": 1,
+            "target": "china",
+            "events": materials.material_projection_page(0, **opts),
+        },
+        storage_factory=lambda: Storage(database, data_root=site),
+    )
+    for url, other in [(page_url, archived), (archived, page_url)]:
+        detail = get_file_detail(db_path=database, url=url)
+        assert {item["url"] for item in detail.get("material_links", []) if item["url"]} == (
+            {other} if confirmed else set()
+        )
+
+
+def test_collector_downloads_the_exact_unaliased_cia_cta_within_the_existing_budget(
+    tmp_path, monkeypatch
+):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    page_url = "https://www.cia-ica.ca/fr/publications/226093f/"
+    requested = "https://www.cia-ica.ca/app/themes/wicket/custom/dl_file.php?p=840374&fid=840377"
+    archived = runtime._canonical_url(requested)
+    html = _page(url=page_url, links=[(requested, "Télécharger la publication")]).replace(
+        b'lang="en"', b'lang="fr"'
+    )
+    html = html.replace(
+        b"</main>",
+        b"<p>Verified research introduction. " + b"Study details. " * 12 + b"</p></main>",
+    )
+    raw = _cover(TITLE, TITLE, language="fr")
+    sent = []
+
+    class Source:
+        def begin_site(self, budget):
+            self.site_budget = budget
+            self.site_attempts = 0
+
+        def _request(self, url, **kwargs):
+            sent.append(url)
+            self.site_attempts += 1
+            return html, {"content-type": "text/html"}, url
+
+        def _download_file(self, url, directory, **kwargs):
+            sent.append(url)
+            self.site_attempts += 1
+            staging = tmp_path / "cia-request.part"
+            staging.write_bytes(raw)
+            return (
+                staging,
+                {"content-type": "application/pdf"},
+                url,
+                hashlib.sha256(raw).hexdigest(),
+                len(raw),
+            )
+
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", tmp_path / "state.json")
+    state, site_state = {"articles": {}}, {}
+    captured = runtime._capture(
+        runtime.SITES["cia-research-publications"],
+        state,
+        Source(),
+        tmp_path,
+        site_state,
+        initial_frontier=[{"url": page_url, "kind": "page", "depth": 1}],
+        request_limit=2,
+    )
+    assert sent == [page_url, requested]
+    assert captured["request_count"] == 2
+    assert {row["url"] for row in captured["downloads"]} == {page_url, archived}
+
+    db = _database(tmp_path, "cia-exact-capture")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    page = _ingest(db, tmp_path, page_url, html, content_type="text/html")
+    target = _ingest(db, tmp_path, archived, raw)
+    monkeypatch.setattr(
+        runtime,
+        "observe_report_page",
+        lambda *args, **kwargs: materials.observe_report_page(*args, **(kwargs | opts)),
+    )
+    runtime._persist_report_observations(
+        state, {"data_root": tmp_path}, db, "cia-research-publications"
+    )
+    [event] = materials.material_projection_page(0, **opts)
+    [link] = event["links"]
+    assert (link["status"], link["page_version_id"], link["target_version_id"]) == (
+        "confirmed",
+        page["content_version_id"],
+        target["content_version_id"],
+    )
+    assert (link["target_url"], link["request_url"], link["resolved_url"]) == (
+        requested,
+        requested,
+        archived,
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "template",
+        "body",
+        "withdrawal",
+        "replacement",
+        "edited_with_replacements",
+        "edited_after_partial_history",
+        "replacement_without_intro_edit",
+        "new_url",
+        "network_failure",
+        "mismatch",
+        "unpaired_same",
+        "unpaired_conflict",
+    ],
+)
+def test_current_intro_revalidates_only_unchanged_archived_pairs(tmp_path, change):
+    from ai_actuarial import report_materials as materials
+    from tests.test_publication_dates import _cover
+
+    db = _database(tmp_path, "intro-reverify")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    translation_url = "https://www.soa.org/research/primer-zh.pdf"
+    links = [(PDF, TITLE), (translation_url, "Chinese translation")]
+    raw = _page(links=links).replace(
+        b"</main>", b'<a href="mailto:?body=old">Share</a><p>Research summary.</p></main>'
+    )
+    old = _ingest(db, tmp_path, PAGE, raw, content_type="text/html")
+    body = _ingest(db, tmp_path, PDF, _cover(TITLE, TITLE))
+    translation = _ingest(db, tmp_path, translation_url, _cover(TITLE, TITLE, language="zh"))
+    initial = materials.observe_report_page(
+        tmp_path,
+        _source(PAGE, old),
+        {
+            PDF: {"status": "fetched", **_source(PDF, body)},
+            translation_url: {"status": "fetched", **_source(translation_url, translation)},
+        },
+        **opts,
+        live=True,
+    )
+    assert {(row["role"], row["status"]) for row in initial["links"]} == {
+        ("primary", "confirmed"),
+        ("translation", "confirmed"),
+    }
+    [original_event] = materials.material_projection_page(0, **opts)
+    changed = raw.replace(b"<main>", b'<main class="new-theme">').replace(b"body=old", b"body=new")
+    fetches = {}
+    if change == "body":
+        changed = changed.replace(b"Research summary.", b"Revised analysis.")
+    elif change == "withdrawal":
+        changed = changed.replace(
+            f'<a href="{translation_url}">Chinese translation</a>'.encode(), b""
+        )
+    elif change == "replacement":
+        target = _ingest(db, tmp_path, PDF, _cover(TITLE, TITLE, "Revised report"))
+        fetches[PDF] = {"status": "fetched", **_source(PDF, target)}
+    elif change in {"edited_with_replacements", "edited_after_partial_history"}:
+        if change == "edited_after_partial_history":
+            intermediate = _ingest(
+                db,
+                tmp_path,
+                PAGE,
+                raw.replace(b"body=old", b"body=middle"),
+                content_type="text/html",
+            )
+            previous = materials.observe_report_page(
+                tmp_path,
+                _source(PAGE, intermediate),
+                {
+                    PDF: {"status": "fetched", **_source(PDF, body)},
+                    translation_url: {"status": "retrieval_failed"},
+                },
+                **opts,
+                live=True,
+            )
+            assert [row["role"] for row in previous["links"] if row["status"] == "confirmed"] == [
+                "primary"
+            ]
+        changed = changed.replace(b"Research summary.", b"Revised analysis.")
+        target = _ingest(db, tmp_path, PDF, _cover(TITLE, TITLE, "Revised report"))
+        wrong_translation = _ingest(
+            db,
+            tmp_path,
+            translation_url,
+            _cover("Unrelated paper", "Unrelated paper", language="zh"),
+        )
+        fetches = {
+            PDF: {"status": "fetched", **_source(PDF, target)},
+            translation_url: {"status": "fetched", **_source(translation_url, wrong_translation)},
+        }
+    elif change == "replacement_without_intro_edit":
+        changed = raw
+        wrong_translation = _ingest(
+            db,
+            tmp_path,
+            translation_url,
+            _cover("Unrelated paper", "Unrelated paper", language="zh"),
+        )
+        fetches = {
+            PDF: {"status": "fetched", **_source(PDF, body)},
+            translation_url: {"status": "fetched", **_source(translation_url, wrong_translation)},
+        }
+    elif change == "new_url":
+        new_url = PDF.replace(".pdf", "-new.pdf")
+        changed = changed.replace(PDF.encode(), new_url.encode())
+        target = _ingest(db, tmp_path, new_url, _cover(TITLE, TITLE, "Replacement"))
+        fetches[new_url] = {"status": "fetched", **_source(new_url, target)}
+    elif change == "network_failure":
+        fetches[PDF] = {"status": "retrieval_failed"}
+    elif change == "mismatch":
+        fetches[PDF] = {"status": "fetched", "url": PDF, "sha256": "c" * 64}
+    elif change.startswith("unpaired"):
+        fetches[PDF] = {
+            "status": "source_recheck_required",
+            "url": PDF,
+            "observed_sha256": body["raw_sha256"] if change == "unpaired_same" else "c" * 64,
+        }
+    current = _ingest(db, tmp_path, PAGE, changed, content_type="text/html")
+    result = materials.observe_report_page(
+        tmp_path, _source(PAGE, current), fetches, **opts, live=True
+    )
+    confirmed = {row["role"]: row for row in result["links"] if row["status"] == "confirmed"}
+    if change in {"template", "unpaired_same"}:
+        assert set(confirmed) == {"primary", "translation"}
+        assert confirmed["primary"]["target_version_id"] == body["content_version_id"]
+        assert confirmed["translation"]["target_version_id"] == translation["content_version_id"]
+        assert all(
+            row["page_version_id"] == current["content_version_id"] for row in confirmed.values()
+        )
+    elif change == "replacement_without_intro_edit":
+        assert current["content_version_id"] == old["content_version_id"]
+        assert set(confirmed) == {"primary"}
+        replacement = next(row for row in result["links"] if row["target_url"] == translation_url)
+        assert replacement["reason"] == "source_recheck_required"
+        assert replacement["target_version_id"] is None
+    else:
+        assert "primary" not in confirmed
+        if change in {"edited_with_replacements", "edited_after_partial_history"}:
+            assert not confirmed
+            assert {row["reason"] for row in result["links"]} == {"source_recheck_required"}
+    assert materials.material_projection_page(0, **opts)[0] == original_event
+    assert not materials.observe_report_page(
+        tmp_path, _source(PAGE, current), fetches, **opts, live=True
+    )["changed"]
+
+
+def test_relationship_inventory_cursor_and_exact_reviewed_backfill(tmp_path):
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "reviewed-materials")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    raw = _page(links=[(PDF, TITLE)])
+    old = _ingest(db, tmp_path, PAGE, raw)
+    body = _ingest(db, tmp_path, PDF, _pdf(b"archived"))
+    paired = {PDF: {"status": "fetched", **_source(PDF, body)}}
+    materials.observe_report_page(tmp_path, _source(PAGE, old), paired, **opts, live=True)
+    current = _ingest(db, tmp_path, PAGE, raw.replace(b"<main>", b'<main class="current">'))
+
+    another = PAGE.replace("primer", "another")
+    another_pdf = PDF.replace("primer", "another")
+    extra = _ingest(db, tmp_path, another, _page(url=another, links=[(another_pdf, TITLE)]))
+    extra_body = _ingest(db, tmp_path, another_pdf, _pdf(b"another"))
+    materials.observe_report_page(
+        tmp_path,
+        _source(another, extra),
+        {another_pdf: {"status": "fetched", **_source(another_pdf, extra_body)}},
+        **opts,
+        live=True,
+    )
+    first = materials.material_relationship_inventory(**opts, limit=1)
+    assert first["has_more"]
+    [active] = first["sources"]
+    assert active["version_id"] == current["content_version_id"]
+    assert [change["reason"] for change in active["changes"]] == ["missing_current"]
+    assert active["historical"][0]["page_version_id"] == old["content_version_id"]
+    newest = _ingest(
+        db,
+        tmp_path,
+        another,
+        _page(url=another, links=[(another_pdf, TITLE)]).replace(b"<main>", b'<main id="new">'),
+    )
+    rest = materials.material_relationship_inventory(
+        **opts, after=first["next_after_version"], through=first["through_version"], limit=1
+    )
+    assert [row["version_id"] for row in rest["sources"]] == [extra["content_version_id"]]
+    assert not rest["has_more"]
+    assert (
+        materials.material_relationship_inventory(**opts)["next_after_version"]
+        == newest["content_version_id"]
+    )
+
+    evidence = {
+        "schema_version": 1,
+        "pages": [
+            {
+                **_source(PAGE, current),
+                "targets": [
+                    {
+                        "target_url": PDF,
+                        "resolved_url": PDF,
+                        "sha256": body["raw_sha256"],
+                        "provenance": "reviewed paired response and cover",
+                    }
+                ],
+            }
+        ],
+    }
+    version = current["content_version_id"]
+    args = {**opts, "version_ids": [version], "evidence": evidence}
+    preview = materials.backfill_materials(tmp_path, **args)
+    assert [row["page_version_id"] for row in preview["matched"]] == [version]
+    assert preview["pages_changed"] == 0
+    with pytest.raises(ValueError, match="requires an evidence file and reviewed preview"):
+        materials.backfill_materials(tmp_path, **args, apply=True)
+    with pytest.raises(ValueError, match="preview changed"):
+        materials.backfill_materials(tmp_path, **args, apply=True, expected_preview={})
+    applied = materials.backfill_materials(tmp_path, **args, apply=True, expected_preview=preview)
+    assert applied["pages_changed"] == 1
+    repeated = materials.backfill_materials(tmp_path, **args, apply=True, expected_preview=preview)
+    assert repeated["pages_changed"] == 0
+    assert not materials.material_relationship_inventory(**opts, versions=[version])["sources"][0][
+        "changes"
+    ]
+
+
+@pytest.mark.parametrize("replacement_side", ["source", "target", "while_applying"])
+def test_reviewed_active_backfill_rejects_superseded_versions(
+    tmp_path, monkeypatch, replacement_side
+):
+    from ai_actuarial import report_materials as materials
+
+    db = _database(tmp_path, "stale-reviewed-pair")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    _ingest(db, tmp_path, PAGE, _page(links=[(PDF, TITLE)]).replace(b"<main>", b'<main id="old">'))
+    source = _ingest(db, tmp_path, PAGE, _page(links=[(PDF, TITLE)]))
+    _ingest(db, tmp_path, PDF, _pdf(b"previous"))
+    target = _ingest(db, tmp_path, PDF, _pdf(b"reviewed"))
+    evidence = {
+        "schema_version": 1,
+        "pages": [
+            {
+                **_source(PAGE, source),
+                "targets": [
+                    {
+                        "target_url": PDF,
+                        "resolved_url": PDF,
+                        "sha256": target["raw_sha256"],
+                        "provenance": "verified paired response",
+                    }
+                ],
+            }
+        ],
+    }
+    args = {**opts, "version_ids": [source["content_version_id"]], "evidence": evidence}
+    preview = materials.backfill_materials(tmp_path, **args)
+    assert [row["target_version_id"] for row in preview["matched"]] == [
+        target["content_version_id"]
+    ]
+    if replacement_side == "source":
+        _ingest(
+            db, tmp_path, PAGE, _page(links=[(PDF, TITLE)]).replace(b"<main>", b'<main id="new">')
+        )
+    elif replacement_side == "target":
+        _ingest(db, tmp_path, PDF, _pdf(b"after review"))
+    else:
+        observe = materials.observe_report_page
+
+        def replace_after_recheck(*args, **kwargs):
+            if kwargs.get("reviewed_links"):
+                _ingest(db, tmp_path, PDF, _pdf(b"after the second preview"))
+            return observe(*args, **kwargs)
+
+        monkeypatch.setattr(materials, "observe_report_page", replace_after_recheck)
+    with pytest.raises(ValueError, match="preview changed|no longer current"):
+        materials.backfill_materials(tmp_path, **args, apply=True, expected_preview=preview)
+    assert not materials.material_projection_page(0, **opts)
+    archived = materials.backfill_materials(tmp_path, **args)
+    assert [row["target_version_id"] for row in archived["matched"]] == [
+        target["content_version_id"]
+    ]
+
+
+@pytest.mark.parametrize(
     ("case", "observed"),
     [
         ("word", "docx"),
@@ -1428,6 +1921,492 @@ def test_details_keep_both_roles_for_the_same_label_and_target(tmp_path):
             (role, peer, "confirmed"),
             ("related", peer, "confirmed"),
         }
+
+
+@pytest.mark.parametrize(
+    "translation_proof",
+    ["cover", "separately_reviewed", "unrelated_cover", "unrelated_cover_paired"],
+)
+def test_three_way_navigation_uses_current_intro_and_independent_translation(
+    tmp_path, translation_proof
+):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _cover
+
+    db = _database(tmp_path, "hub-db")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site = tmp_path / "hub", tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    chinese = PDF.replace(".pdf", "-zh.pdf")
+    links = [(PDF, TITLE), (chinese, "Chinese translation")]
+    old_raw = _page(links=links)
+    raw = old_raw.replace(b"<main>", b'<main class="replacement">')
+    translated_title = {
+        "cover": TITLE,
+        "separately_reviewed": "Localized report title",
+        "unrelated_cover": "Unrelated pension tax law statistics",
+        "unrelated_cover_paired": "Unrelated pension tax law statistics",
+    }[translation_proof]
+    primary = _cover(TITLE, TITLE)
+    translated = _cover(translated_title, translated_title, language="zh")
+    intro = _ingest(db, root, PAGE, old_raw)
+    body = _ingest(db, root, PDF, primary)
+    translation = _ingest(db, root, chinese, translated)
+    materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {
+            PDF: {"status": "fetched", **_source(PDF, body)},
+            chinese: {"status": "fetched", **_source(chinese, translation)},
+        },
+        **opts,
+        live=True,
+    )
+    if translation_proof == "separately_reviewed":
+        evidence = {
+            "schema_version": 1,
+            "pages": [
+                {
+                    **_source(PAGE, intro),
+                    "targets": [
+                        {
+                            "target_url": url,
+                            "resolved_url": url,
+                            "sha256": receipt["raw_sha256"],
+                            "provenance": "publisher page, paired response and localized cover reviewed",
+                        }
+                        for url, receipt in [(PDF, body), (chinese, translation)]
+                    ],
+                }
+            ],
+        }
+        args = {**opts, "version_ids": [intro["content_version_id"]], "evidence": evidence}
+        preview = materials.backfill_materials(root, **args)
+        assert (
+            materials.backfill_materials(root, **args, apply=True, expected_preview=preview)[
+                "pages_changed"
+            ]
+            == 1
+        )
+        assert (
+            materials.backfill_materials(root, **args, apply=True, expected_preview=preview)[
+                "pages_changed"
+            ]
+            == 0
+        )
+    current = _ingest(db, root, PAGE, raw)
+    fresh = (
+        {
+            PDF: {"status": "fetched", **_source(PDF, body)},
+            chinese: {"status": "fetched", **_source(chinese, translation)},
+        }
+        if translation_proof == "unrelated_cover_paired"
+        else {}
+    )
+    revalidation = materials.observe_report_page(
+        root, _source(PAGE, current), fresh, **opts, live=True
+    )
+    translation_reused = translation_proof in {"cover", "separately_reviewed"}
+    [current_translation] = [row for row in revalidation["links"] if row["target_url"] == chinese]
+    assert (current_translation["status"] == "confirmed") is translation_reused
+    old = materials.read_report_artifact(
+        root, intro["content_version_id"], intro["raw_sha256"], **opts
+    )
+    assert any(
+        link["status"] == "confirmed" and link["role"] == "translation" for link in old["links"]
+    )
+    timestamp = "2026-12-01T12:00:00Z"
+    _serve(site_db, site, PAGE, raw, current, timestamp, "Current introduction")
+    _serve(site_db, site, PDF, primary, body, timestamp, "Original English body")
+    _serve(site_db, site, chinese, translated, translation, timestamp, "Independent translation")
+    pairs = [
+        {
+            "page_version_id": current["content_version_id"],
+            "page_url": PAGE,
+            "page_sha256": current["raw_sha256"],
+            "target_version_id": body["content_version_id"],
+            "target_url": PDF,
+            "target_sha256": body["raw_sha256"],
+            "role": "primary",
+        },
+        {
+            "page_version_id": current["content_version_id"],
+            "page_url": PAGE,
+            "page_sha256": current["raw_sha256"],
+            "target_version_id": translation["content_version_id"],
+            "target_url": chinese,
+            "target_sha256": translation["raw_sha256"],
+            "role": "translation",
+        },
+    ]
+    result = apply_material_projection(
+        {
+            "schema_version": 1,
+            "target": "china",
+            "events": materials.material_projection_page(0, **opts),
+            "quality_pairs": pairs,
+        },
+        storage_factory=lambda: Storage(site_db, data_root=site),
+    )
+    readback, translated_readback = result["quality_readback"]
+    assert readback["forward"] == readback["reverse"] == "confirmed"
+    assert (
+        translated_readback["forward"]
+        == translated_readback["reverse"]
+        == ("confirmed" if translation_reused else "missing")
+    )
+
+    def visible(url):
+        return {
+            (link["role"], link["url"], link["language"])
+            for link in get_file_detail(db_path=site_db, url=url).get("material_links", [])
+            if link["status"] == "confirmed"
+        }
+
+    linked_translation = {("translation", chinese, "zh")} if translation_reused else set()
+    assert visible(PAGE) == {("primary", PDF, "en")} | linked_translation
+    assert visible(PDF) == {("introduction", PAGE, "en")} | linked_translation
+    assert visible(chinese) == (
+        {("introduction", PAGE, "en"), ("primary", PDF, "en")} if translation_reused else set()
+    )
+    grouped = list_files(db_path=site_db, query=parse_file_list_query({"view": "materials"}))
+    assert {row["url"] for row in grouped["files"]} == {PDF, chinese}
+
+    replacement_raw = b"<html>Replaced original</html>"
+    replacement = _ingest(db, root, PAGE, replacement_raw)
+    _serve(site_db, site, PAGE, replacement_raw, replacement, timestamp, "New page")
+    assert visible(PDF) == visible(chinese) == set()
+    result = apply_material_projection(
+        {"schema_version": 1, "target": "china", "events": [], "quality_pairs": pairs},
+        storage_factory=lambda: Storage(site_db, data_root=site),
+    )
+    readback = result["quality_readback"][0]
+    assert readback["target"] == "confirmed" and readback["reverse"] == "unavailable"
+
+
+@pytest.mark.parametrize("changed_cta", ["Read the Chinese translation", "Translated report"])
+def test_collector_keeps_a_renamed_and_repointed_translation_pending_on_both_sites(
+    tmp_path, monkeypatch, changed_cta
+):
+    from ai_actuarial import local_collection_runtime as runtime
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _cover
+
+    db = _database(tmp_path, "replacement-translation")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root = tmp_path / "hub"
+    monkeypatch.setattr(runtime, "_ACTIVE_STATE_PATH", None)
+    monkeypatch.setattr(
+        runtime,
+        "observe_report_page",
+        lambda *args, **kwargs: materials.observe_report_page(*args, **(kwargs | opts)),
+    )
+    chinese = PDF.replace(".pdf", "-zh.pdf")
+    replacement_url = PDF.replace(".pdf", "-replacement.pdf")
+    french_url = PDF.replace(".pdf", "-fr.pdf")
+    primary = _cover(TITLE, TITLE)
+    unrelated = _cover("Unrelated paper", "Unrelated paper", language="zh")
+    french = _cover("Translated primer", "Translated primer", language="fr")
+    original = _ingest(
+        db, root, PAGE, _page(links=[(PDF, TITLE), (chinese, "Chinese translation")])
+    )
+    body = _ingest(db, root, PDF, primary)
+    translation = _ingest(
+        db, root, chinese, _cover("Chinese primer", "Chinese primer", language="zh")
+    )
+    state = {"report_capture_rounds": {}}
+
+    def capture(round_id, page, targets):
+        state["report_capture_rounds"][round_id] = {
+            "site": "soa",
+            "finished": True,
+            "pages": {"page": {**_source(PAGE, page), "capture_order": 1}},
+            "fetches": {
+                url: {"status": "fetched", **_source(url, row), "capture_order": 2}
+                for url, row in targets
+            },
+        }
+        runtime._persist_report_observations(state, {"data_root": root}, db, "soa")
+
+    capture("old", original, [(PDF, body), (chinese, translation)])
+    raw = _page(
+        links=[(PDF, TITLE), (replacement_url, changed_cta), (french_url, "French translation")]
+    )
+    intro = _ingest(db, root, PAGE, raw)
+    replacement = _ingest(db, root, replacement_url, unrelated)
+    france = _ingest(db, root, french_url, french)
+    capture("new", intro, [(PDF, body), (replacement_url, replacement), (french_url, france)])
+    events = materials.material_projection_page(0, **opts)
+    [pending] = [row for row in events[-1]["links"] if row["target_url"] == replacement_url]
+    assert pending["status"] == "pending"
+    assert pending["reason"] == "source_recheck_required"
+    assert pending["observed_sha256"] == replacement["raw_sha256"]
+    [retry] = state["report_capture_rounds"]["new"]["waiting"].values()
+    assert retry["targets"] == [replacement_url]
+
+    for target in ("china", "overseas"):
+        site = tmp_path / target
+        database = postgres_url_for_path(site / "db")
+        for url, original_bytes, receipt in [
+            (PAGE, raw, intro),
+            (PDF, primary, body),
+            (replacement_url, unrelated, replacement),
+            (french_url, french, france),
+        ]:
+            _serve(database, site, url, original_bytes, receipt, "2026-12-01T00:00:00Z", "# Text")
+        apply_material_projection(
+            {"schema_version": 1, "target": target, "events": events},
+            storage_factory=lambda: Storage(database, data_root=site),
+        )
+
+        def visible(url):
+            detail = get_file_detail(db_path=database, url=url)
+            return {
+                (link["role"], link["url"], link["language"])
+                for link in detail.get("material_links", [])
+                if link["url"]
+            }
+
+        assert visible(PAGE) == {("primary", PDF, "en"), ("translation", french_url, "fr")}
+        assert visible(PDF) == {("introduction", PAGE, "en"), ("translation", french_url, "fr")}
+        assert not visible(replacement_url)
+        assert visible(french_url) == {("introduction", PAGE, "en"), ("primary", PDF, "en")}
+
+
+def test_reader_keeps_foreign_references_and_same_language_duplicates_out_of_translations(tmp_path):
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _cover
+
+    db = _database(tmp_path, "foreign-auxiliary-links")
+    opts = {"database_url": db, "schema": _schema(db)}
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    root, site = tmp_path / "hub", tmp_path / "site"
+    site_db = postgres_url_for_path(site / "db")
+    french_url = PDF.replace(".pdf", "-fr.pdf")
+    auxiliary = (
+        f'<p><a href="{french_url}" hreflang="fr">Related report</a></p>'
+        f'<p><a href="{french_url}" hreflang="fr">Appendix</a></p>'
+    ).encode()
+    page = _page(links=[(PDF, TITLE), (PDF, "Translation")]).replace(
+        b"</main>", auxiliary + b"</main>"
+    )
+    english = _cover(TITLE, TITLE)
+    french = _cover("Distinct report", "Distinct report", language="fr")
+    intro = _ingest(db, root, PAGE, page)
+    main = _ingest(db, root, PDF, english)
+    appendix = _ingest(db, root, french_url, french)
+    materials.observe_report_page(
+        root,
+        _source(PAGE, intro),
+        {
+            PDF: {"status": "fetched", **_source(PDF, main)},
+            french_url: {"status": "fetched", **_source(french_url, appendix)},
+        },
+        **opts,
+        live=True,
+    )
+    for url, raw, receipt in [
+        (PAGE, page, intro),
+        (PDF, english, main),
+        (french_url, french, appendix),
+    ]:
+        _serve(site_db, site, url, raw, receipt, "2026-12-01T00:00:00Z", "# Text")
+    events = materials.material_projection_page(0, **opts)
+    apply_material_projection(
+        {
+            "schema_version": 1,
+            "target": "china",
+            "events": events,
+        },
+        storage_factory=lambda: Storage(site_db, data_root=site),
+    )
+    expected = {
+        ("primary", PDF, "en"),
+        ("related", french_url, "fr"),
+        ("attachment", french_url, "fr"),
+    }
+    links = get_file_detail(db_path=site_db, url=PAGE)["material_links"]
+    assert {(row["role"], row["url"], row["language"]) for row in links if row["url"]} == expected
+
+    [verified] = [row for row in events[0]["links"] if row["role"] == "primary"]
+    legacy = {**verified, "evidence_key": "f" * 64, "role": "translation", "language": "fr"}
+    result = apply_material_projection(
+        {
+            "schema_version": 1,
+            "target": "china",
+            "events": [{"revision": 2, "members": [], "aliases": [], "links": [legacy]}],
+            "quality_pairs": [
+                {
+                    **{
+                        key: verified[key]
+                        for key in (
+                            "page_version_id",
+                            "page_url",
+                            "page_sha256",
+                            "target_version_id",
+                            "target_sha256",
+                        )
+                    },
+                    "target_url": PDF,
+                    "role": "translation",
+                }
+            ],
+        },
+        storage_factory=lambda: Storage(site_db, data_root=site),
+    )
+    [readback] = result["quality_readback"]
+    assert readback["roles"] == ["primary", "translation"]
+    assert readback["forward"] == readback["reverse"] == "missing"
+    links = get_file_detail(db_path=site_db, url=PAGE)["material_links"]
+    assert {(row["role"], row["url"], row["language"]) for row in links if row["url"]} == expected
+
+
+def test_legacy_same_language_translation_stays_open_until_both_native_readers_verify_it(
+    tmp_path, monkeypatch
+):
+    from contextlib import closing
+
+    from psycopg2.extras import Json
+
+    from ai_actuarial import collection_quality
+    from ai_actuarial import report_materials as materials
+    from ai_actuarial.api.services.read import get_file_detail
+    from ai_actuarial.report_material_site import apply_material_projection
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+    from tests.test_publication_dates import _cover
+
+    db = _database(tmp_path, "legacy-same-language")
+    opts = {"database_url": db, "schema": _schema(db)}
+    root = tmp_path / "hub"
+    hub.apply_content_hub_schema(db, schema=opts["schema"])
+    monkeypatch.setattr(
+        collection_quality,
+        "material_relationship_inventory",
+        lambda **kwargs: materials.material_relationship_inventory(**(kwargs | opts)),
+    )
+    translated_url = PDF.replace(".pdf", "-zh.pdf")
+    html = _page(links=[(translated_url, "Translation")])
+    raw = _cover("Chinese edition", "Chinese edition", language="")
+    page = _ingest(db, root, PAGE, html)
+    translation = _ingest(db, root, translated_url, raw)
+    [edge] = materials.observe_report_page(
+        root,
+        _source(PAGE, page),
+        {translated_url: {"status": "fetched", **_source(translated_url, translation)}},
+        **opts,
+    )["links"]
+    # The old generic CTA inherited the page language and wrote a confirmed translation.
+    legacy = {
+        **edge,
+        "evidence_key": "a" * 64,
+        "role": "translation",
+        "status": "confirmed",
+        "reason": "verified_source_and_target",
+    }
+    assert legacy["language"] == legacy["page_language"] == "en"
+    with closing(hub._connect(db)) as connection, connection:
+        with connection.cursor() as cursor:
+            hub._require_current_schema(cursor, opts["schema"])
+            cursor.execute(
+                "INSERT INTO report_attachment_evidence "
+                "(evidence_key, page_version_id, target_version_id, anchor_position, payload) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (
+                    legacy["evidence_key"],
+                    legacy["page_version_id"],
+                    legacy["target_version_id"],
+                    legacy["position"],
+                    Json(legacy),
+                ),
+            )
+    state = {}
+    candidates, truncated = collection_quality.relationship_quality_candidates(
+        state, "soa", [page["content_version_id"]], db
+    )
+    assert len(candidates) == 1 and not truncated
+    pairs = [candidates[0]["pair"]]
+    sites = {site: tmp_path / site for site in ("china", "overseas")}
+    databases = {site: postgres_url_for_path(directory / "db") for site, directory in sites.items()}
+    for site, database in databases.items():
+        _serve(database, sites[site], PAGE, html, page, "2026-12-01T00:00:00Z", "Intro")
+        _serve(
+            database, sites[site], translated_url, raw, translation, "2026-12-01T00:00:00Z", "译文"
+        )
+
+    def project(site, events):
+        return apply_material_projection(
+            {"schema_version": 1, "target": site, "events": events, "quality_pairs": pairs},
+            storage_factory=lambda: Storage(databases[site], data_root=sites[site]),
+        )
+
+    def visible(site, url):
+        monkeypatch.setenv("DATA_DIR", str(sites[site]))
+        return {
+            link["url"]
+            for link in get_file_detail(db_path=databases[site], url=url).get("material_links", [])
+            if link["url"]
+        }
+
+    old = [{"revision": 1, "members": [], "aliases": [], "links": [legacy]}]
+    initial = {site: project(site, old) for site in sites}
+    for site in sites:
+        assert not visible(site, PAGE)
+        assert not visible(site, translated_url)
+        [readback] = initial[site]["quality_readback"]
+        assert readback["source"] == readback["target"] == "confirmed"
+        assert readback["forward"] == readback["reverse"] == "missing"
+        assert readback["role_issue"] == "wrong_translation_role"
+    first = collection_quality.finish_relationship_quality(
+        state, "soa", "2026-12-30", candidates, initial
+    )
+    assert {(row["reason"], row["status"]) for row in first["cases"]} == {
+        ("wrong_translation_role", "open"),
+        ("broken_reverse", "open"),
+    }
+
+    # A reviewed language correction for the exact original leaves the earlier receipt intact.
+    reviewed = {
+        **legacy,
+        "evidence_key": "b" * 64,
+        "language": "zh",
+        "reason": "operator_verified_source_and_pdf_cover",
+    }
+    update = [{"revision": 2, "members": [], "aliases": [], "links": [reviewed]}]
+    after_china = {"china": project("china", update), "overseas": project("overseas", [])}
+    halfway = collection_quality.finish_relationship_quality(
+        state, "soa", "2026-12-31", candidates, after_china
+    )
+    assert {row["reason"] for row in halfway["cases"] if row["status"] == "open"} == {
+        "wrong_translation_role",
+        "broken_reverse",
+        "two_site_drift",
+    }
+    after_both = {"china": project("china", []), "overseas": project("overseas", update)}
+    finished = collection_quality.finish_relationship_quality(
+        state, "soa", "2027-01-01", candidates, after_both
+    )
+    assert {row["status"] for row in finished["cases"]} == {"recovered"}
+    for site in sites:
+        assert visible(site, PAGE) == {translated_url}
+        assert visible(site, translated_url) == {PAGE}
+        [readback] = after_both[site]["quality_readback"]
+        assert readback["forward"] == readback["reverse"] == "confirmed"
+        assert "role_issue" not in readback
 
 
 def test_split_and_nested_body_regions_preserve_only_content_anchors(tmp_path):

@@ -27,6 +27,192 @@ from tests.test_publication_dates import TITLE, _cover, _html, _write_original
 from tests.test_report_materials import _database, _schema
 
 
+def test_daily_relationship_quality_uses_exact_receipts_and_keeps_unknown_until_recovery(tmp_path):
+    pair = {
+        "page_version_id": 27,
+        "page_url": "https://www.soa.org/research/report/",
+        "page_sha256": "a" * 64,
+        "target_version_id": 13,
+        "target_url": "https://www.soa.org/research/report-zh.pdf",
+        "target_sha256": "b" * 64,
+        "role": "translation",
+    }
+    confirmed = {
+        "page_version_id": 27,
+        "target_version_id": 13,
+        "role": "translation",
+        "roles": ["translation"],
+        "source": "confirmed",
+        "target": "confirmed",
+        "forward": "confirmed",
+        "reverse": "confirmed",
+    }
+    wrong = {**confirmed, "roles": ["primary"], "forward": "missing", "reverse": "missing"}
+    state = {}
+    flow = runtime._load_flow_module()
+    receipts = tmp_path / "receipts"
+
+    def check(day_text, observations, reasons=()):
+        quality = collection_quality.finish_relationship_quality(
+            state,
+            "soa",
+            day_text,
+            [{"pair": pair, "reasons": reasons, "previous_page_version_id": 17}],
+            observations,
+        )
+        original_quality = {"status": "checked", "checked_count": 1, "cases": []}
+        original_quality["relationships"] = quality
+        receipt = runtime._write_receipt(
+            receipts,
+            day_text,
+            "soa",
+            {"downloaded": runtime._receipt_stage("succeeded", count=1)},
+            [],
+            None,
+            quality=original_quality,
+        )
+        assert (
+            flow.read_receipts(receipts)[(day_text, "soa")]["collection_quality"]
+            == original_quality
+        )
+        day = dt.date.fromisoformat(day_text)
+        output = flow._normalize_runtime_output(
+            {
+                "schema_version": 1,
+                "date_local": day_text,
+                "runs": [receipt, {"site_id": "cas", "error": "site run interrupted"}],
+                "collection_quality": {"schema_version": 1, "sites": {"soa": original_quality}},
+            },
+            day,
+            tmp_path,
+        )
+        report = flow.make_report(day, flow.read_receipts(receipts), runtime_output=output)
+        missing = flow.make_report(day, {}, runtime_output=output)
+        assert missing["collection_quality"]["relationships"]["status"] == "unknown"
+        assert not missing["collection_quality"]["relationships"]["cases"]
+        return quality, report
+
+    initial, report = check(
+        "2026-12-28",
+        {"china": {"quality_readback": [wrong]}, "overseas": {"quality_readback": [confirmed]}},
+        ["missing_current"],
+    )
+    expected = {"missing_current", "broken_reverse", "wrong_translation_role", "two_site_drift"}
+    assert {row["reason"] for row in initial["cases"]} == expected
+    assert report["collection_quality"]["relationships"]["unknown_sites"] == ["cas"]
+    assert report["collection_quality"]["relationships"]["open_count"] == 4
+    assert "Reverse link unavailable" in flow.render_markdown(report, "en")
+    waiting, _ = check(
+        "2026-12-29", {"china": {"quality_readback": [confirmed]}, "overseas": {"error": "outage"}}
+    )
+    unresolved = [row for row in waiting["cases"] if row["status"] == "open"]
+    assert {row["reason"] for row in unresolved} == expected - {"missing_current"}
+    assert waiting["status"] == "partial" and waiting["unknown_count"] == 1
+    recovered, report = check(
+        "2026-12-30",
+        {target: {"quality_readback": [confirmed]} for target in ("china", "overseas")},
+    )
+    assert {row["status"] for row in recovered["cases"]} == {"recovered"}
+    assert not state["relationship_quality_pending"]
+    assert report["collection_quality"]["relationships"]["recovered_count"] == 4
+    assert "Recovery confirmed" in flow.render_markdown(report, "en")
+
+    broken = {
+        **confirmed,
+        "source": "unavailable",
+        "forward": "unavailable",
+        "reverse": "unavailable",
+    }
+    opened, _ = check(
+        "2026-12-31", {target: {"quality_readback": [broken]} for target in ("china", "overseas")}
+    )
+    assert {(row["reason"], row["status"]) for row in opened["cases"]} == {
+        ("broken_reverse", "open")
+    }
+    unavailable = {**broken, "target": "unavailable"}
+    pending, report = check(
+        "2027-01-01",
+        {target: {"quality_readback": [unavailable]} for target in ("china", "overseas")},
+    )
+    assert not any(row["status"] == "recovered" for row in pending["cases"])
+    assert pending["pending_retries"] == 1
+    assert report["collection_quality"]["relationships"]["recovered_count"] == 0
+    assert "Reverse link unavailable" in flow.render_markdown(report, "en")
+    recovered, report = check(
+        "2027-01-02",
+        {target: {"quality_readback": [confirmed]} for target in ("china", "overseas")},
+    )
+    assert {(row["reason"], row["status"]) for row in recovered["cases"]} == {
+        ("broken_reverse", "recovered")
+    }
+    assert report["collection_quality"]["relationships"]["recovered_count"] == 1
+    overlapping = {**confirmed, "roles": ["primary", "translation"]}
+    conflict, _ = check(
+        "2027-01-03",
+        {target: {"quality_readback": [overlapping]} for target in ("china", "overseas")},
+    )
+    assert {(row["reason"], row["status"]) for row in conflict["cases"]} == {
+        ("wrong_translation_role", "open")
+    }
+
+
+def test_daily_quality_keeps_each_earlier_translation_when_newer_history_only_confirms_primary(
+    monkeypatch,
+):
+    page_url = "https://www.soa.org/resources/research-reports/2025/ai-member-survey-summer-2025/"
+    root = "https://www.soa.org/globalassets/assets/files/resources/research-report/2025/"
+    translation_url = root + "2025-11-ait-172-ai-quarter-survey-report-chinese.pdf"
+    primary = {
+        "page_version_id": 49590,
+        "role": "primary",
+        "target_version_id": 49466,
+        "current_target_version_id": 49466,
+        "resolved_url": root + "2025-11-ait-172-ai-quarter-survey-report.pdf",
+        "target_sha256": "a" * 64,
+    }
+    translation = {
+        "page_version_id": 49590,
+        "role": "translation",
+        "target_version_id": 49468,
+        "current_target_version_id": 49468,
+        "resolved_url": translation_url,
+        "target_url": translation_url,
+        "target_sha256": "b" * 64,
+    }
+    monkeypatch.setattr(
+        collection_quality,
+        "material_relationship_inventory",
+        lambda **kwargs: {
+            "sources": [
+                {
+                    "version_id": 52843,
+                    "url": page_url,
+                    "sha256": "c" * 64,
+                    "historical": [primary, translation, {**primary, "page_version_id": 51591}],
+                    "current": [
+                        {
+                            "status": "pending",
+                            "role": "unclassified",
+                            "target_url": translation_url,
+                            "reason": "language_conflict",
+                        }
+                    ],
+                }
+            ],
+            "has_more": False,
+        },
+    )
+    rows, truncated = collection_quality.relationship_quality_candidates({}, "soa", [52843], None)
+    assert not truncated
+    assert {
+        row["pair"]["target_version_id"]: (row["previous_page_version_id"], row["reasons"])
+        for row in rows
+    } == {
+        49466: (51591, ["missing_current"]),
+        49468: (49590, ["missing_current", "wrong_translation_role"]),
+    }
+
+
 @pytest.mark.parametrize("fail_after_binding", [False, True, "withdrawn"])
 def test_derivative_preview_apply_partial_ready_and_repeat(
     tmp_path, monkeypatch, fail_after_binding

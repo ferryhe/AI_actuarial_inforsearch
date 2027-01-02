@@ -906,9 +906,12 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
   const effectiveMarkdownSource = markdown?.markdown_source || file.markdown_source || "";
   const effectiveMarkdownUpdatedAt = markdown?.markdown_updated_at || file.markdown_updated_at || "";
   const markdownContent = markdown?.markdown_content || "";
-  const reportLinks = (file.material_links ?? []).flatMap(({ role, url, label, external }) =>
-    url && ["primary", "introduction", "attachment"].includes(role) ? [{ role, url, label, external }] : [],
+  const reportLinks = (file.material_links ?? []).flatMap(({ role, url, label, language, external }) =>
+    url && ["primary", "introduction", "attachment", "translation"].includes(role)
+      ? [{ role, url, label, language, external }]
+      : [],
   );
+  const reportLanguages = reportLinks.length ? new Intl.DisplayNames([lang], { type: "language" }) : null;
   const candidateInterpretation = !isDeleted && interpretation?.identity === interpretationIdentity
     ? interpretation.item : null;
   const currentInterpretation = candidateInterpretation && (
@@ -1054,11 +1057,17 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
       {reportLinks.length > 0 && (
         <section aria-label={t("fv.report_links")} className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-border bg-card px-4 py-2" data-testid="report-material-links">
           {reportLinks.map((relation, index) => {
-            const label = relation.role === "primary"
+            const action = relation.role === "primary"
               ? t("fv.report_body")
               : relation.role === "introduction"
                 ? t("fv.report_intro")
-                : relation.label || t("fv.report_attachment");
+                : relation.role === "translation"
+                  ? t("fv.report_translation")
+                  : relation.label || t("fv.report_attachment");
+            const language = /^[a-z]{2,3}$/i.test(relation.language)
+              ? reportLanguages?.of(relation.language)
+              : undefined;
+            const label = language ? t("fv.report_link_language", { action, language }) : action;
             const key = `${relation.role}-${relation.url}-${index}`;
             if (relation.external) {
               return <a key={key} href={relation.url} target="_blank" rel="noopener noreferrer" className="inline-flex min-h-[44px] items-center text-sm font-medium text-primary underline">{label}</a>;
