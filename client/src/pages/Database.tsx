@@ -29,7 +29,7 @@ import { useAuth } from "@/context/AuthContext";
 import { apiGet, apiPost } from "@/lib/api";
 import { categoryDisplayName } from "@/lib/category-labels";
 import { localizedCatalogMetadata } from "@/lib/bilingual-metadata";
-import { formatPublicationDate } from "@/lib/date-format";
+import { formatPublicationDate, type PublicationReference } from "@/lib/date-format";
 import {
   buildDatabaseLocation,
   buildFilesParams,
@@ -62,6 +62,7 @@ interface FileItem {
   material_key?: string;
   material_first_seen?: string | null;
   publication_date?: string | null;
+  publication_reference?: PublicationReference | null;
   last_seen: string;
   category: string | null;
   keywords: unknown;
@@ -971,13 +972,18 @@ function ScopedDatabasePage({ readerScope }: { readerScope: number }) {
             const isDeleted = !!file.deleted_at;
             const isSelected = selectedUrls.includes(file.url);
             const displayName = getCanonicalDisplayName({ ...file, title: metadata.title }, t("dashboard.untitled_material"));
-            const dateValue = dateField === "publication_date" ? file.publication_date
+            const estimate = dateField === "publication_date" && !file.publication_date ? file.publication_reference : null;
+            const dateValue = dateField === "publication_date" ? file.publication_date || estimate?.value
               : dateField === "last_seen" ? file.last_seen
               : "material_first_seen" in file ? file.material_first_seen : file.first_seen;
             const displayDate = dateValue
               ? dateField === "publication_date" ? formatPublicationDate(dateValue, lang) : formatDate(dateValue, lang)
               : t(dateField === "publication_date" ? "db.publication_date_unknown" : "db.date_unknown");
-            const dateContent = dateValue ? <time dateTime={dateValue} title={dateValue}>{displayDate}</time> : displayDate;
+            const dateContent = dateValue ? (
+              <><time dateTime={dateValue} title={dateValue}>{displayDate}</time>{estimate && (
+                <span className="ml-1 rounded border px-1 text-xs">{t("db.publication_estimated")}</span>
+              )}</>
+            ) : displayDate;
             const categoryText = normalizePublicCategory(metadata.category)
               .split(";")
               .map((name) => categoryDisplayName(name.trim(), lang))

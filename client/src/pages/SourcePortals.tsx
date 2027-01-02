@@ -4,6 +4,7 @@ import { ArrowLeft, ArrowRight, Compass, ExternalLink, Search } from "lucide-rea
 import { useTranslation } from "@/components/Layout";
 import { apiGet, formatApiErrorDetail } from "@/lib/api";
 import { DATABASE_PAGE_SIZE } from "@/lib/database-query";
+import type { PublicationReference } from "@/lib/date-format";
 import { buildFileDetailPath } from "@/lib/navigation";
 
 type IntakeTiming = "new" | "backfill" | "other";
@@ -17,6 +18,7 @@ interface IntakeEntry {
   available?: boolean;
   timing: IntakeTiming;
   published_on: string | null;
+  publication_reference?: PublicationReference;
   since_baseline: boolean;
 }
 
@@ -269,7 +271,12 @@ function SourceDailyCollection({ portals }: { portals: SourcePortal[] }) {
                             <Link className="text-primary underline underline-offset-2" href={buildFileDetailPath(entry.url, dailyHref(day))}>
                               {intakeTitle(entry, lang)}
                             </Link>
-                            {entry.published_on && <span className="ml-2 text-xs text-muted-foreground">{entry.published_on}</span>}
+                            {(entry.published_on || entry.publication_reference) && (
+                              <span className="ml-2 text-xs text-muted-foreground">
+                                {entry.published_on || entry.publication_reference?.value}
+                                {!entry.published_on && <span className="ml-1 rounded border px-1">{t("db.publication_estimated")}</span>}
+                              </span>
+                            )}
                             {entry.since_baseline && <span className="ml-2 text-xs text-muted-foreground">{t("source_portals.after_baseline")}</span>}
                           </li>
                         ))}

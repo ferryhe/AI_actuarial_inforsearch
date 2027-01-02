@@ -150,6 +150,8 @@ test("covers Issue 333 content-first behavior", async () => {
 
   assert.equal(formatWeeklyShortDate("2026-09-03T15:16:17+00:00", "en"), "Sep 3");
   assert.equal(formatWeeklyShortDate("2026-09-03T15:16:17+00:00", "zh"), "9月3日");
+  assert.equal(formatWeeklyShortDate("2026-12-21", "en"), "Dec 21");
+  assert.equal(formatWeeklyShortDate("2026-12-21", "zh"), "12月21日");
   assert.equal(normalizePublicCategory(" ; "), "");
   assert.equal(normalizePublicCategory(" ; Risk & Capital ; AI "), "; Risk & Capital ; AI");
   assert.deepEqual(normalizePublicKeywords([" alpha ", "", 3]), ["alpha"]);

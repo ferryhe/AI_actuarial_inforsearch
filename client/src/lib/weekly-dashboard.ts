@@ -52,6 +52,7 @@ export interface WeeklySnapshotFile {
   original_filename?: string | null;
   first_seen: string;
   published_time?: string | null;
+  publication_reference?: import("./date-format").PublicationReference | null;
   category?: string | null;
   keywords?: unknown;
   summary?: string | null;
@@ -335,6 +336,7 @@ export function formatWeeklyShortDate(value: string | null | undefined, lang: st
   return formatDateTime(value, lang, {
     month: "short",
     day: "numeric",
+    timeZone: value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? "UTC" : undefined,
   });
 }
 

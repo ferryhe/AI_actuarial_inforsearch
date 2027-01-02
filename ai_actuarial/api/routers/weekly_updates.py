@@ -56,6 +56,7 @@ class WeeklySnapshotFileModel(BaseModel):
     bilingual_metadata: dict[str, Any] | None = None
     _safe_metadata = field_validator("bilingual_metadata")(public_metadata)
     published_time: str | None = None
+    publication_reference: dict[str, Any] | None = None
     intake_timing: Literal["new", "backfill", "other"] | None = None
     file_available: bool | None = None
 

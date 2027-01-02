@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from ai_actuarial.api.services.weekly_updates import (
     _verified_publication_timing,
     current_utc_iso_week_period,
+    display_publication_timing,
     eastern_intake_day,
     publication_timing,
     weekly_intake,
@@ -67,6 +68,7 @@ FILE_LIST_FIELDS: tuple[str, ...] = PUBLIC_FILE_LIST_FIELDS + SENSITIVE_FILE_FIE
 
 PUBLIC_FILE_DETAIL_FIELDS: tuple[str, ...] = PUBLIC_FILE_LIST_FIELDS + (
     "publication_date",
+    "publication_reference",
     "has_local_original",
     "catalog_status",
     "catalog_version",
@@ -388,6 +390,11 @@ def _source_intake_updates(
                 "first_seen": first_seen,
                 "timing": timing,
                 "published_on": published_on,
+                **(
+                    {"publication_reference": row["publication_reference"]}
+                    if row.get("publication_reference") and not published_on
+                    else {}
+                ),
                 "available": row.get("file_available", True),
                 **titles,
             }
@@ -395,7 +402,11 @@ def _source_intake_updates(
     for days in by_key.values():
         for update in days.values():
             update["files"].sort(
-                key=lambda row: (row["timing"] == "new", row["published_on"] or ""), reverse=True
+                key=lambda row: (
+                    row["timing"] == "new",
+                    row["published_on"] or row.get("publication_reference", {}).get("value", ""),
+                ),
+                reverse=True,
             )
     return {
         key: sorted(days.values(), key=lambda update: update["acquired_on"], reverse=True)
@@ -467,7 +478,7 @@ def source_portal_daily_intake(*, db_path: str, day: date) -> dict[str, Any]:
                 )
                 if published_on and published_on > acquired_on[: len(published_on)]:
                     timing, published_on = "other", None
-                yield row, timing, published_on
+                yield row, display_publication_timing(row, timing, published_on), published_on
 
         automated = keys - {"arxiv"}
         groups = _source_intake_updates(storage, automated, rows=daily_rows()) if automated else {}
@@ -620,16 +631,14 @@ def get_file_detail(
             from ai_actuarial.api.services.files_write import has_local_original
             from ai_actuarial.publication_date_site import (
                 public_date_decision,
+                publication_references,
                 site_file_date_projection,
             )
             from ai_actuarial.report_material_site import site_material_links
 
             file_data["has_local_original"] = has_local_original(file_data)
-            dates = (
-                site_file_date_projection(storage, file_data)
-                if storage._conn.table_exists("original_date_events")
-                else None
-            )
+            has_dates = storage._conn.table_exists("original_date_events")
+            dates = site_file_date_projection(storage, file_data) if has_dates else None
             if dates:
                 file_data["date_evidence"] = (
                     dates
@@ -641,6 +650,11 @@ def get_file_detail(
                 ].get("value")
             else:
                 file_data["publication_date"] = reviewed_catalog_publication_date(file_data)
+            if has_dates and file_data["has_local_original"] and not file_data["publication_date"]:
+                key = (file_data["url"], file_data["sha256"])
+                file_data["publication_reference"] = publication_references(storage, {key[0]}).get(
+                    key
+                )
             links = site_material_links(
                 storage, file_data, allow_material_markdown=allow_material_markdown
             )
@@ -717,7 +731,12 @@ def list_files(
 
     projected = project_database_files(files, include_sensitive=include_sensitive)
     for row, original in zip(projected, files):
-        for field in ("material_key", "material_first_seen", "publication_date"):
+        for field in (
+            "material_key",
+            "material_first_seen",
+            "publication_date",
+            "publication_reference",
+        ):
             if field in original:
                 row[field] = original[field]
         if dates := original.get("date_evidence"):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from itertools import batched
 from typing import Any, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
@@ -201,6 +202,15 @@ def _verified_publication_timing(row, value):
     return "other", value
 
 
+def display_publication_timing(row, timing, published_time):
+    reference = row.get("publication_reference")
+    if published_time is None and reference:
+        candidate, _ = _verified_publication_timing(row, reference["value"])
+        if candidate == "new":
+            return "new"
+    return timing
+
+
 _FROZEN_MEMBER_DATES = "weekly_original_dates_v1"
 
 
@@ -380,12 +390,15 @@ def shadow_weekly_dates(storage, snapshot_id, *, bindings=None):
 
 
 def weekly_publications(
-    storage: Storage, snapshot: Mapping[str, Any]
+    storage: Storage, snapshot: Mapping[str, Any], *, display=False
 ) -> tuple[list[dict[str, Any]], int]:
     """Return recently published intake and the count of historical backfills."""
     published = []
     backfill_count = 0
-    for row, timing, published_time in weekly_intake(storage, snapshot):
+    rows = (
+        _weekly_display_intake(storage, snapshot) if display else weekly_intake(storage, snapshot)
+    )
+    for row, timing, published_time in rows:
         if timing == "new":
             row.pop("source_site")
             row.pop("source_page_url")
@@ -395,11 +408,53 @@ def weekly_publications(
             backfill_count += 1
     published.sort(
         key=lambda row: (
-            -date.fromisoformat(row["published_time"]).toordinal(),
+            -date.fromisoformat(
+                row["published_time"] or row["publication_reference"]["value"]
+            ).toordinal(),
             row["url"],
         )
     )
     return published, backfill_count
+
+
+def _weekly_display_intake(storage, snapshot, **query):
+    from ai_actuarial.publication_date_site import (
+        _frozen_weekly_matches,
+        publication_references,
+        weekly_member_date,
+    )
+
+    rows = weekly_intake(storage, snapshot, **query)
+    if not storage._conn.table_exists("original_date_events"):
+        yield from rows
+        return
+    frozen = (snapshot.get("metadata") or {}).get(_FROZEN_MEMBER_DATES)
+    for members in batched(rows, 500):
+        references = publication_references(
+            storage, {row["url"] for row, _, value in members if not value}
+        )
+        by_url = {}
+        for (url, sha256), reference in references.items():
+            by_url.setdefault(url, []).append((reference["version_id"], sha256))
+        for row, timing, published_time in members:
+            url = row["url"]
+            if published_time is None and url in by_url:
+                if isinstance(frozen, dict):
+                    member = frozen.get(url) or {}
+                    matches = _frozen_weekly_matches(frozen, url, by_url[url])
+                    digest = (
+                        matches[0][1]
+                        if len(matches) == 1
+                        and member.get("snapshot_first_seen") == row["first_seen"]
+                        else None
+                    )
+                else:
+                    identity, _, _ = weekly_member_date(storage, row, snapshot=snapshot)
+                    digest = identity["sha256"] if identity else None
+                if reference := references.get((url, digest)):
+                    row["publication_reference"] = reference
+                    timing = display_publication_timing(row, timing, published_time)
+            yield row, timing, published_time
 
 
 def _format_summary_markdown(
@@ -597,7 +652,7 @@ def get_weekly_update_summary_files(
             snapshot = storage.get_weekly_snapshot(snapshot_id=snapshot_id)
             if snapshot is None:
                 raise WeeklySnapshotNotFoundError(snapshot_id)
-            published, backfill_count = weekly_publications(storage, snapshot)
+            published, backfill_count = weekly_publications(storage, snapshot, display=True)
             total = len(published)
             files = published[query["offset"] : query["offset"] + query["limit"]]
             material = (snapshot.get("metadata") or {}).get("collection_material_intake_v1") or {}
@@ -624,7 +679,9 @@ def get_weekly_update_summary_files(
                     "intake_timing": timing,
                     "file_available": row["file_available"],
                 }
-                for row, timing, published_time in weekly_intake(storage, snapshot, **query)
+                for row, timing, published_time in _weekly_display_intake(
+                    storage, snapshot, **query
+                )
             ]
         else:
             try:
