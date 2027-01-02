@@ -237,9 +237,8 @@ def capture(cursor, schema, url, source, raw, markdown):
         _require(cursor, [(url, row["sha256"])], ["convert"], "local", entry["source_language"])
 
 
-def require_derivative(cursor, schema, version_id, identity=None):
+def require_derivative(cursor, schema, version_id, identity=None, *, catalog_target=None):
     """Bind the preview and each Hub write to the stored original, not a supplied URL."""
-    _lock(cursor, schema)
     cursor.execute(
         "SELECT url_value_json,raw_sha256 FROM content_versions WHERE content_version_id=%s",
         (version_id,),
@@ -250,12 +249,19 @@ def require_derivative(cursor, schema, version_id, identity=None):
     url, sha = content_hub._load_json(row[0]), row[1]
     if identity and (url, sha) != (identity["url"], identity["raw_sha256"]):
         raise ValueError("derivative original identity mismatch")
-    if entry := _entry(cursor, url):
-        _require(cursor, [(url, sha)], ["convert"], "local", entry["source_language"])
-        for language in ("zh", "en"):
-            _require(cursor, [(url, sha)], ["title", "create_summary"], "local", language)
-        return True
-    return False
+    if not _entry(cursor, url):
+        return False
+    _lock(cursor, schema)
+    inputs = [(url, sha)]
+    actions = ["title", "create_summary"]
+    if catalog_target is None:
+        entry = _entry(cursor, url)
+        _require(cursor, inputs, ["convert"], "local", entry["source_language"])
+    else:
+        actions.append("infer")
+    for language in ("zh", "en"):
+        _require(cursor, inputs, actions, catalog_target or "local", language)
+    return True
 
 
 class Hub:

@@ -2821,6 +2821,7 @@ def save_live_enrichment(
     schema: str = HUB_SCHEMA,
     _legacy_copy_proof: dict[str, Any] | None = None,
     _derivative_before: dict[str, Any] | None = None,
+    _catalog_target: str = "local",
 ) -> dict[str, Any]:
     """Store complete version/hash-bound bilingual metadata and article annotations."""
     schema = _validate_schema(schema)
@@ -2850,10 +2851,14 @@ def save_live_enrichment(
     try:
         with connection.cursor() as cursor:
             _require_current_schema(cursor, schema)
-            if _derivative_before is not None:
-                from .rights_hub import require_derivative
+            from .rights_hub import require_derivative
 
-                require_derivative(cursor, schema, content_version_id)
+            require_derivative(
+                cursor,
+                schema,
+                content_version_id,
+                catalog_target=None if _derivative_before is not None else _catalog_target,
+            )
             cursor.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                 (f"content_hub:live_enrichment:{schema}:{content_version_id}",),

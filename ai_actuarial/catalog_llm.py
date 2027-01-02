@@ -320,7 +320,7 @@ def confirm_category_for_summary(
         require(
             storage,
             [(file_url, source_sha256)],
-            ["send_text"],
+            ["send_text", "infer"],
             catalog_summary=summary,
             target=runtime.provider,
             base_url=runtime.base_url or "",

@@ -250,7 +250,7 @@ def test_mixed_batch_retains_raw_and_never_models_incomplete_or_restricted(
             data["channels"].append(
                 {
                     "target": "codex-cli",
-                    "actions": ["send_text", "create_summary", "title"],
+                    "actions": ["send_text", "create_summary", "title", "infer"],
                     "language": lang,
                     "audience": "internal",
                     "basis_ref": "simulation",
@@ -276,6 +276,80 @@ def test_mixed_batch_retains_raw_and_never_models_incomplete_or_restricted(
         )
         assert stored["blob_available"] is True
         assert bool(stored.get("markdown")) == (url == good)
+
+
+def test_inference_stop_precedes_first_model_call(ledger, tmp_path, monkeypatch):
+    data = entry(PDF)
+    data["channels"] += [
+        dict(
+            target="codex-cli",
+            actions=["title", "create_summary", "send_text", "infer"],
+            language=lang,
+            audience="internal",
+            basis_ref="simulated",
+        )
+        for lang in ("zh", "en")
+    ]
+    ledger.register(data)
+    ledger.stop(PDF, "explicit_deny", "no inference", {"action": "infer", "language": "en"})
+    runtime, state, config = run_local(ledger, tmp_path, monkeypatch, [(PDF, pdf("AI analysis"))])
+    calls = []
+    monkeypatch.setattr(runtime, "_run_model", lambda *a, **kw: calls.append(1))
+    result = runtime._process_articles("iaa", state, config, ledger.database_url, preview=False)
+    assert not calls
+    assert result["rights_review"][0]["action"] == "infer"
+
+
+def test_enrichment_transaction_rechecks_exact_original(ledger, tmp_path):
+    captured(ledger)
+    version = content_hub.ingest_live_article(
+        canonical_url=PAGE,
+        source_site="iaa",
+        source_page_url=PAGE,
+        title="AI",
+        raw_bytes=HTML,
+        markdown="AI analysis",
+        content_type="text/html",
+        data_root=tmp_path,
+        database_url=ledger.database_url,
+        schema=ledger.schema,
+    )
+    package = dict(title="AI", summary="AI analysis", category="AI", keywords=["AI"])
+
+    def save(**options):
+        return content_hub.save_live_enrichment(
+            **{
+                k: version[k]
+                for k in ("content_version_id", "markdown_text_variant_id", "markdown_sha256")
+            },
+            primary_category="AI",
+            bilingual_metadata={"zh": package, "en": package},
+            categories=[{"key": "AI", "evidence": ["AI analysis"]}],
+            date_facts={
+                "publication_date": None,
+                "revision_date": None,
+                "document_version_date": None,
+            },
+            date_review_status="complete",
+            date_review_reason=None,
+            date_review_unresolved=[],
+            recipe="test",
+            run_id="test",
+            database_url=ledger.database_url,
+            schema=ledger.schema,
+            **options,
+        )
+
+    with pytest.raises(rh.RightsPending, match="codex-cli"):
+        save(_catalog_target="codex-cli")
+    revision = ledger.stop(PAGE, "withdrawal", "before write")
+    with pytest.raises(rh.RightsPending):
+        save()
+    with ledger.transaction() as cursor:
+        cursor.execute("SELECT COUNT(*) FROM article_enrichment_annotations")
+        assert cursor.fetchone()[0] == 0
+    ledger.release(revision, PAGE, {}, "editor", "authority", "approved again")
+    assert save()["success"]
 
 
 def test_original_denied_at_entry_never_writes_cas(ledger, tmp_path):
@@ -353,6 +427,20 @@ def test_per_target_observation_fresh_anchor_and_exact_reuse(ledger, tmp_path, m
         assert rights_site.require(storage, original, ["convert"])
         with pytest.raises(rh.RightsPending):
             rights_site.require(storage, original, ["convert"], expected_site="china")
+
+
+def test_invalid_policy_cannot_reuse_an_issued_automatic_decision(ledger, monkeypatch, tmp_path):
+    row = captured(ledger)
+    issued = check(ledger, row)
+    assert issued["execute"] and issued["input_components"]
+    name = "rights_policy_v2.json"
+    (tmp_path / name).write_bytes((rights.ROOT / name).read_bytes() + b" ")
+    read_policy = rights.policy
+    monkeypatch.setattr(rights, "policy", lambda: read_policy(tmp_path))
+    blocked = check(ledger, row)
+    assert not blocked["execute"] and blocked["result"] == "pending"
+    _approve_summary(ledger, row)
+    assert check(ledger, row)["execute"]
 
 
 def test_unknown_policy_preserves_only_exact_explicit_approval(ledger, monkeypatch):
@@ -716,9 +804,10 @@ def test_native_catalog_translation_embedding_and_manual_decisions(ledger, tmp_p
             for index, item in enumerate((bad, row))
         ]
         monkeypatch.setattr(storage, "iter_files", lambda **kw: items)
+        (tmp_path / "1.txt").write_bytes(HTML)
         opened = []
 
-        def extract(path):
+        def extract(path, **kwargs):
             opened.append(str(path))
             return "Insurance models require reliable actuarial evidence. " * 4
 
@@ -1145,7 +1234,7 @@ def test_catalog_destination_is_checked_not_only_provider(ledger, tmp_path, monk
                 ("china", ["convert", "title", "create_summary"], "local catalog"),
                 (
                     "openai",
-                    ["send_text", "create_summary"],
+                    ["send_text", "create_summary", "infer"],
                     "only https://approved-model.example/v1",
                 ),
             )
@@ -1163,7 +1252,7 @@ def test_catalog_destination_is_checked_not_only_provider(ledger, tmp_path, monk
         storage_factory=lambda: Storage(db),
     )
     source_file = tmp_path / "synthetic.txt"
-    source_file.write_text("Synthetic insurance research.", encoding="utf-8")
+    source_file.write_bytes(HTML)
     calls = []
 
     def dispatch(*_args, **values):
@@ -1173,7 +1262,7 @@ def test_catalog_destination_is_checked_not_only_provider(ledger, tmp_path, monk
     monkeypatch.setattr(catalog_llm, "catalog_with_openai", dispatch)
 
     def catalog(endpoint):
-        catalog_incremental._process_single_row(
+        return catalog_incremental._process_single_row(
             {
                 "url": PAGE,
                 "sha256": row["sha256"],
@@ -1194,6 +1283,28 @@ def test_catalog_destination_is_checked_not_only_provider(ledger, tmp_path, monk
     assert not calls
     catalog("https://approved-model.example/v1")
     assert calls == ["https://approved-model.example/v1"]
+    source_file.write_bytes(HTML.replace(b"Complete", b"Replaced"))
+    assert catalog("https://approved-model.example/v1")[2] == "error:rights_review"
+    assert len(calls) == 1
+    source_file.write_bytes(HTML)
+    ledger.stop(
+        PAGE,
+        "explicit_deny",
+        "model cannot infer",
+        {"target": "openai", "language": "en", "action": "infer"},
+    )
+    rights_site.apply_projection(
+        {
+            "schema_version": 1,
+            "target": "china",
+            "events": rh.projection_page(
+                0, database_url=ledger.database_url, schema=ledger.schema, target="china"
+            ),
+        },
+        storage_factory=lambda: Storage(db),
+    )
+    assert catalog("https://approved-model.example/v1")[2] == "error:rights_review"
+    assert len(calls) == 1
 
 
 def _approve_summary(ledger, row):
@@ -1213,6 +1324,205 @@ def _approve_summary(ledger, row):
             "recheck_on": "license or original change",
         },
     )
+
+
+@pytest.fixture
+def projected_catalog(ledger, tmp_path, monkeypatch, request):
+    from ai_actuarial import rights_site
+    from ai_actuarial.storage import Storage
+    from tests.postgres_helpers import postgres_url_for_path
+
+    url = getattr(request, "param", PAGE)
+    raw = HTML if url == PAGE else pdf("Insurance research")
+    registration = entry(url)
+    registration["channels"] += [
+        dict(grant, target="china", actions=[*grant["actions"], "ocr"])
+        for grant in registration["channels"]
+    ]
+    row = captured(ledger, registration, raw)
+    db = postgres_url_for_path(tmp_path / "native.db")
+    monkeypatch.setattr(rights_site, "Hub", lambda: ledger)
+    rights_site.apply_projection(
+        {
+            "schema_version": 1,
+            "target": "china",
+            "events": rh.projection_page(
+                0, database_url=ledger.database_url, schema=ledger.schema, target="china"
+            ),
+        },
+        storage_factory=lambda: Storage(db),
+    )
+    path = tmp_path / ("article.html" if url == PAGE else "article.pdf")
+    path.write_bytes(raw)
+    with closing(Storage(db)) as storage:
+        storage.upsert_file(
+            url,
+            row["sha256"],
+            "Insurance",
+            "iaa",
+            None,
+            path.name,
+            str(path),
+            len(raw),
+            "text/html" if url == PAGE else "application/pdf",
+            None,
+            None,
+            None,
+        )
+    return db, path, row["sha256"]
+
+
+@pytest.mark.parametrize("mode", ["--legacy", "--legacy-incremental", ""])
+def test_catalog_cli_keeps_changed_original_pending(
+    projected_catalog, tmp_path, monkeypatch, mode, caplog
+):
+    from ai_actuarial import catalog, cli
+    from ai_actuarial.storage import Storage
+
+    db, path, sha = projected_catalog
+    path.write_bytes(HTML.replace(b"Complete", b"Replaced"))
+    good = tmp_path / "legacy.txt"
+    good.write_bytes(b"Insurance risk research.")
+    with closing(Storage(db)) as storage:
+        storage.upsert_file(
+            "https://example.test/legacy",
+            hashlib.sha256(good.read_bytes()).hexdigest(),
+            "Legacy",
+            "iaa",
+            None,
+            "legacy.txt",
+            str(good),
+            good.stat().st_size,
+            "text/plain",
+            None,
+            None,
+            None,
+        )
+    opened = []
+
+    def extract(current, **kw):
+        opened.append(current)
+        return "Insurance risk and pricing models. " * 8
+
+    monkeypatch.setattr(catalog, "extract_text", extract)
+    monkeypatch.setattr(cli, "_load_config", lambda _: {})
+    monkeypatch.setattr(cli, "resolve_database_config", lambda _: db)
+    monkeypatch.setattr(cli, "resolve_data_root", lambda _: tmp_path)
+    args = cli.build_parser().parse_args(["catalog", *mode.split()])
+    status = cli.cmd_catalog(args)
+    assert opened == [good]
+    assert status != 0 and "rights_review" in caplog.text
+    path.write_bytes(HTML)
+    args.retry_errors = True
+    assert cli.cmd_catalog(args) == 0
+    assert opened.count(path) == 1
+
+
+def test_weekly_input_accepts_exact_native_catalog_sha(projected_catalog):
+    from ai_actuarial import rights_site
+    from ai_actuarial.publication_date_site import weekly_original_fingerprint
+    from ai_actuarial.storage import Storage
+
+    db, _, sha = projected_catalog
+    with closing(Storage(db)) as storage:
+        storage.upsert_catalog_item(
+            {"url": PAGE, "sha256": sha, "category": "AI", "summary": "Insurance"}
+        )
+        members = [{"url": PAGE, "first_seen": "t"}]
+        snapshot = {
+            "metadata": {
+                "weekly_original_dates_v1": {
+                    PAGE: {
+                        "original_fingerprint": weekly_original_fingerprint(sha),
+                        "snapshot_first_seen": "t",
+                    }
+                }
+            }
+        }
+        assert rights_site.weekly_inputs(storage, snapshot, members) == [(PAGE, sha)]
+        storage._conn.execute(
+            "UPDATE catalog_items SET file_sha256=? WHERE file_url=?", ("a" * 64, PAGE)
+        )
+        with pytest.raises(rh.RightsPending):
+            rights_site.weekly_inputs(storage, snapshot, members)
+
+
+@pytest.mark.parametrize("projected_catalog", [PDF], indirect=True)
+def test_local_ocr_requires_ocr_without_sending(projected_catalog, ledger, monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_actuarial import rights_site, task_runtime
+    from ai_actuarial.storage import Storage
+
+    db, path, sha = projected_catalog
+    task = task_runtime.NativeTaskRuntime.__new__(task_runtime.NativeTaskRuntime)
+    calls = []
+    monkeypatch.setattr(task_runtime, "apply_ocr_runtime_environment", lambda *a: None)
+    monkeypatch.setattr(
+        task_runtime, "_convert_document_path", lambda path, **kw: calls.append(kw["engine"])
+    )
+    with closing(Storage(db)) as storage:
+
+        def local(engine):
+            return SimpleNamespace(
+                provider="local", engine=engine, model=engine, api_key=None, base_url=None
+            )
+
+        def convert(engine):
+            return task._convert_markdown_candidate_chain(
+                path,
+                file_url=PDF,
+                source_sha256=sha,
+                storage=storage,
+                config={},
+                md_config={},
+                explicit_runtime=local(engine) if engine else None,
+            )
+
+        convert("marker")
+        raw = path.read_bytes()
+        path.write_bytes(pdf("Different article"))
+        with pytest.raises(rh.RightsPending, match="ocr.*original changed"):
+            convert("marker")
+        path.write_bytes(raw)
+        ledger.stop(PDF, "explicit_deny", "cannot OCR", {"action": "ocr"})
+        rights_site.apply_projection(
+            {
+                "schema_version": 1,
+                "target": "china",
+                "events": rh.projection_page(
+                    0, database_url=ledger.database_url, schema=ledger.schema, target="china"
+                ),
+            },
+            storage_factory=lambda: Storage(db),
+        )
+        with pytest.raises(rh.RightsPending, match="ocr"):
+            convert("marker")
+        monkeypatch.setattr(
+            task_runtime, "resolve_ocr_runtime", lambda **kw: local(kw["engine_override"])
+        )
+        monkeypatch.setattr(task_runtime, "candidate_chain_for_path", lambda *a, **k: ["marker"])
+        with pytest.raises(rh.RightsPending, match="ocr"):
+            convert(None)
+        monkeypatch.setattr(
+            task_runtime, "candidate_chain_for_path", lambda *a, **k: ["marker", "local"]
+        )
+        convert(None)
+        assert calls == ["marker", "local"]
+
+
+def test_catalog_cli_reports_permission_hold(
+    projected_catalog, ledger, tmp_path, monkeypatch, caplog
+):
+    from ai_actuarial import cli
+
+    db, _, _ = projected_catalog
+    ledger.stop(PAGE, "withdrawal", "new hold")
+    monkeypatch.setattr(cli, "_load_config", lambda _: {})
+    monkeypatch.setattr(cli, "resolve_database_config", lambda _: db)
+    monkeypatch.setattr(cli, "resolve_data_root", lambda _: tmp_path)
+    args = cli.build_parser().parse_args(["catalog", "--legacy"])
+    assert cli.cmd_catalog(args) != 0 and "rights_review" in caplog.text
 
 
 def test_independent_and_automatic_inputs_use_their_own_decisions(ledger):
@@ -1285,7 +1595,7 @@ def test_catalog_never_dispatches_a_previous_denied_original(ledger, tmp_path, m
             for lang in ("zh", "en")
             for target, actions in (
                 ("china", ["title", "create_summary", "create_analysis", "embed"]),
-                ("openai", ["send_text", "create_summary", "ocr", "send_file"]),
+                ("openai", ["send_text", "create_summary", "infer", "ocr", "send_file"]),
             )
         ]
     )
@@ -1657,7 +1967,7 @@ def test_recategory_does_not_send_summary_from_denied_old_edition(ledger, tmp_pa
             "base_url": endpoint,
             "language": "zh",
             "audience": "internal",
-            "actions": ["send_text"],
+            "actions": ["send_text", "infer"],
             "basis_ref": "synthetic",
         }
     )
@@ -2016,7 +2326,18 @@ def test_native_delivery_probe_is_read_only_and_recomputes_saved_metadata(
     from tests.test_local_collection_target_worker import _item
 
     earlier, raw = pdf("Earlier body"), pdf("Synthetic body only")
-    captured(ledger, entry(PDF), earlier)
+    approved = entry(PDF)
+    approved["channels"] += [
+        dict(
+            target="overseas", actions=actions, language=lang, audience=audience, basis_ref="probe"
+        )
+        for lang in ("zh", "en")
+        for audience, actions in (
+            ("internal", ["send_file", "send_text", "save"]),
+            ("public", ["publish_summary", "title", "source_link"]),
+        )
+    ]
+    captured(ledger, approved, earlier)
     ledger.inspect(PDF, raw)
     data = tmp_path / "data"
     db = postgres_url_for_path(tmp_path / "probe.db")
@@ -2112,6 +2433,7 @@ def test_native_delivery_probe_is_read_only_and_recomputes_saved_metadata(
         assert ack["ready_status"] != "succeeded"
         assert probe("china")["acknowledgements"] == []
         metadata = storage.get_file_with_catalog(PDF)["bilingual_metadata"]
+        original_metadata = json.dumps(metadata)
         metadata["en"]["summary"] = "Revised locally"
         storage._conn.execute(
             "UPDATE catalog_items SET bilingual_metadata_json=? WHERE file_url=?",
@@ -2119,6 +2441,27 @@ def test_native_delivery_probe_is_read_only_and_recomputes_saved_metadata(
         )
         mismatched = probe()
         assert not mismatched["acknowledgements"] and not mismatched["absent"]
+        storage._conn.execute(
+            "UPDATE catalog_items SET bilingual_metadata_json=? WHERE file_url=?",
+            (original_metadata, PDF),
+        )
+        assert probe()["acknowledgements"]
+        ledger.stop(
+            PDF, "explicit_deny", "stop English", {"language": "en", "action": "publish_summary"}
+        )
+        assert not probe()["acknowledgements"]
+        rights_site.apply_projection(
+            {
+                "schema_version": 1,
+                "target": "overseas",
+                "events": rh.projection_page(
+                    0, database_url=ledger.database_url, schema=ledger.schema, target="overseas"
+                ),
+            },
+            storage_factory=lambda: Storage(db, data_root=data),
+        )
+        blocked = probe()
+        assert not blocked["acknowledgements"] and not blocked["absent"]
 
 
 def _native_crawler(tmp_path, monkeypatch, ledger, responses):

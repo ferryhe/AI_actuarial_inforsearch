@@ -1,5 +1,6 @@
 """Ordered private identity readback. A site cursor is never permission to execute."""
 
+import hashlib
 import os
 from contextlib import closing
 
@@ -180,6 +181,22 @@ def require(
         raise RightsPending(actions[0], site, "current control readback unavailable") from exc
 
 
+def require_original(storage, url, sha, path, actions, **channel):
+    """A registered file path can be reused or replaced after the database row was read."""
+    if not require(storage, [(url, sha)], actions, **channel):
+        return False
+    try:
+        with path.open("rb") as handle:
+            current = hashlib.file_digest(handle, "sha256").hexdigest()
+    except OSError as exc:
+        raise RightsPending(
+            actions[0], channel.get("target", "local"), "original unavailable"
+        ) from exc
+    if current != sha:
+        raise RightsPending(actions[0], channel.get("target", "local"), "original changed")
+    return True
+
+
 def require_markdown(connection, url, sha, actions, *, markdown_sha256=None, **channel):
     """A newer file or catalog metadata alone cannot authorize previously cached text."""
     from .report_material_site import has_bound_hub_original
@@ -230,8 +247,6 @@ def acquisition(storage, url, actions=(), *, raw=None, redirect_from=None):
 
 def page_content_inputs(storage, requested, final, raw, *, collect=True):
     """Check the original response before even metadata extraction can convert the page."""
-    import hashlib
-
     urls = dict.fromkeys((requested, final))
     if not collect:
         # Managed discovery may follow links without preparing an article.
@@ -282,11 +297,13 @@ def embedding_inputs(storage, sources):
 
 def weekly_inputs(storage, snapshot, members):
     urls = [row["url"] for row in members]
-    if not _managed(storage._conn, [(url, None) for url in urls]):
+    connection = getattr(storage, "_conn", storage)
+    if not _managed(connection, [(url, None) for url in urls]):
         return []
-    versions = storage._conn.execute(
+    versions = connection.execute(
         "SELECT f.url,f.sha256 FROM files f JOIN catalog_items c ON f.url=c.file_url "
-        "AND f.sha256=c.file_sha256 WHERE f.url=ANY(?) AND f.deleted_at IS NULL",
+        "AND f.sha256=COALESCE(NULLIF(c.file_sha256,''), c.sha256) "
+        "WHERE f.url=ANY(?) AND f.deleted_at IS NULL",
         (urls,),
     ).fetchall()
     return frozen_inputs(snapshot, members, versions)

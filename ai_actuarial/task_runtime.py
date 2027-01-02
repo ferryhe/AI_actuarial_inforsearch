@@ -2510,6 +2510,8 @@ class NativeTaskRuntime:
                         file_url,
                         "Converted markdown could not be saved.",
                     )
+            except RightsPending:
+                record_failure("rights_review", file_url, "Conversion permissions need review.")
             except Exception:  # noqa: BLE001
                 record_failure(
                     "conversion_failed",
@@ -2557,25 +2559,31 @@ class NativeTaskRuntime:
         file_url: str | None = None,
         source_sha256: str | None = None,
     ) -> Any:
-        from .rights_site import require
+        from .rights_site import RightsPending, require_original
 
         def check(candidate):
-            if file_url and candidate.provider != "local":
-                managed = require(
+            if not file_url:
+                return
+            if candidate.provider != "local":
+                require_original(
                     storage,
-                    [(file_url, source_sha256)],
+                    file_url,
+                    source_sha256,
+                    local_path,
                     ["ocr", "send_file"],
                     target=candidate.provider,
                     base_url=candidate.base_url or "",
                 )
-                if managed:
-                    from .rights_site import RightsPending
+                return
+            suffix = local_path.suffix.lower()
+            uses_ocr = candidate.engine == "marker" or suffix in {".png", ".jpg", ".jpeg"}
+            if candidate.engine == "docling" and suffix == ".pdf":
+                from doc_to_md.engines.docling import DoclingEngine
 
-                    with local_path.open("rb") as handle:
-                        if hashlib.file_digest(handle, "sha256").hexdigest() != source_sha256:
-                            raise RightsPending(
-                                "send_file", candidate.provider, "original changed before OCR"
-                            )
+                uses_ocr = DoclingEngine._full_pdf_pipeline_dependencies_available()
+            require_original(
+                storage, file_url, source_sha256, local_path, ["ocr" if uses_ocr else "convert"]
+            )
 
         if explicit_runtime is not None:
             check(explicit_runtime)
@@ -2594,6 +2602,7 @@ class NativeTaskRuntime:
             raise RuntimeError(f"No auto conversion candidates configured for {local_path.name}")
 
         last_exc: Exception | None = None
+        pending = None
         for candidate in candidates:
             tool_cfg = (md_config.get("tools") or {}).get(candidate) or {}
             candidate_model = tool_cfg.get("model") if isinstance(tool_cfg, dict) else None
@@ -2620,10 +2629,14 @@ class NativeTaskRuntime:
                     base_url=runtime.base_url,
                 )
                 return output, runtime.provider
+            except RightsPending as exc:
+                pending = exc
             except Exception as exc:  # noqa: BLE001 - auto mode tries fallbacks
                 last_exc = exc
                 continue
 
+        if pending:
+            raise pending
         raise RuntimeError("Markdown conversion failed") from last_exc
 
     def _run_chunk_generation(

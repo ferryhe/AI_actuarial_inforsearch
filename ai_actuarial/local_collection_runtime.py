@@ -4599,9 +4599,11 @@ def _prepare_article_version(
         ):
             article["rights_retested"] = {**article.pop("rights_issue"), "status": "retested"}
 
-    def require_catalog(*, send=False):
+    def require_catalog(*, send=False, reuse=False):
         if entry:
             actions = ["title", "create_summary"]
+            if not reuse:
+                actions.append("infer")
             if send:
                 actions.append("send_text")
             for lang in ("zh", "en"):
@@ -4859,6 +4861,7 @@ def _prepare_article_version(
             recipe=RECIPE,
             run_id=f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{existing['content_version_id']}",
             database_url=hub,
+            _catalog_target="codex-cli",
         )
         if not saved.get("success"):
             raise RuntimeErrorSafe(
@@ -4869,7 +4872,7 @@ def _prepare_article_version(
             raise RuntimeErrorSafe("Hub enrichment version/hash readback failed")
         newly_enriched = True
     if not newly_enriched:
-        require_catalog()
+        require_catalog(reuse=True)
     annotation = existing["annotation"]
     categories = annotation.get("categories") or []
     category_keys = [item.get("key") for item in categories if isinstance(item, dict)]
@@ -10730,7 +10733,8 @@ def _run_site(
     else:
         exact_site = site
     crawler = _new_crawler(data_root)
-    if ledger := _runtime_rights(config, hub):
+    ledger = config.get("_rights_hub") if observe_only else _runtime_rights(config, hub)
+    if ledger:
         crawler.rights_hub = ledger
         crawler.rights_site = site
     if not exact_url and day >= flow.CATALOG_START:

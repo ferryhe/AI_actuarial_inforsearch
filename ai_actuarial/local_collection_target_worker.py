@@ -3722,6 +3722,29 @@ def _pending_derivative_identities(storage, urls):
     return {(url, sha) for url, sha in rows}
 
 
+def _require_article_delivery(storage, item, target):
+    from ai_actuarial.rights_site import require
+
+    inputs = [(item["url"], item["raw_sha256"])]
+    for lang in ("zh", "en"):
+        require(
+            storage,
+            inputs,
+            ["save"],
+            language=lang,
+            expected_site=target,
+            expected_revision=item.get("rights_revision"),
+        )
+        require(
+            storage,
+            inputs,
+            ["title", "source_link", "publish_summary"],
+            audience="public",
+            language=lang,
+            expected_site=target,
+        )
+
+
 def apply_batch(
     payload: dict[str, Any],
     *,
@@ -3846,24 +3869,7 @@ def apply_batch(
         metadata_ready_pending = False
         for item in items:
             try:
-                for lang in ("zh", "en"):
-                    inputs = [(item["url"], item["raw_sha256"])]
-                    require(
-                        storage,
-                        inputs,
-                        ["save"],
-                        language=lang,
-                        expected_site=target,
-                        expected_revision=item.get("rights_revision"),
-                    )
-                    require(
-                        storage,
-                        inputs,
-                        ["title", "source_link", "publish_summary"],
-                        audience="public",
-                        language=lang,
-                        expected_site=target,
-                    )
+                _require_article_delivery(storage, item, target)
             except Exception as exc:
                 failures.append({"url": item["url"], "error": str(exc)})
                 continue
@@ -5370,6 +5376,7 @@ def read_article_delivery(payload, *, storage_factory=None):
 
     from ai_actuarial.report_material_site import _site_raw_available, has_bound_hub_original
     from ai_actuarial.rights_capture import digest
+    from ai_actuarial.rights_site import RightsPending
     from ai_actuarial.storage import Storage
 
     target = payload.get("target")
@@ -5445,7 +5452,8 @@ def read_article_delivery(payload, *, storage_factory=None):
                     )
                     for kb in kb_ids
                 )
-            except (KeyError, TypeError, ValueError, OSError):
+                _require_article_delivery(storage, item, target)
+            except (KeyError, TypeError, ValueError, OSError, RightsPending):
                 continue
             result["acknowledgements"].append(
                 {

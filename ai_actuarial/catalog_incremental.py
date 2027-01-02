@@ -23,8 +23,8 @@ from .bilingual_metadata import is_complete_bilingual_metadata, with_shared_cate
 from .catalog import (
     CatalogItem,
     categorize,
+    extract_catalog_source,
     extract_keywords,
-    extract_text,
     is_ai_related,
     summarize,
     write_catalog_md,
@@ -598,12 +598,13 @@ def _process_single_row(
             if not text.strip():
                 raise RuntimeError("missing markdown content")
         else:
-            require(connection, inputs, actions)
             resolved_path = _resolve_path(local_path)
             if not resolved_path.exists():
                 failure_code = "file_not_found"
                 raise FileNotFoundError
-            text = extract_text(resolved_path, max_chars=max_chars)
+            text = extract_catalog_source(
+                connection, row_data, resolved_path, actions=actions, max_chars=max_chars
+            )
         if not text.strip():
             raise RuntimeError("empty extracted text")
 
@@ -632,7 +633,7 @@ def _process_single_row(
                 require(
                     connection,
                     inputs,
-                    ["send_text", "create_summary"],
+                    ["send_text", "create_summary", "infer"],
                     target=provider_norm,
                     language=language,
                     base_url=catalog_base_url or "",
@@ -1003,6 +1004,7 @@ def run_incremental_catalog(
                         stats["errors"] += 1
                         if status == "error:rights_review":
                             record_failure("rights_review", str(r_data["url"]))
+                            stats["rights_pending"] = stats.get("rights_pending", 0) + 1
                             if len(stats["error_samples"]) < 20:
                                 stats["error_samples"].append("rights_review")
                             continue
