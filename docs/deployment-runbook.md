@@ -112,6 +112,44 @@ Use environment variables for deployment secrets and explicit platform overrides
 | `RUNTIME_CONFIG_DIR` | Directory mounted into the API container for atomic configuration writes | `/var/lib/aiinforsearch/config` |
 | `DATABASE_URL` | PostgreSQL connection URL for API, tasks, CLI and native backup tools | private secret value |
 
+### Private Hub rights checks
+
+For enrolled sources, keep the authority on the Hub machine. Each site needs
+its own private bridge. A site Unix socket cannot reach the Hub loopback
+listener without both forwarding steps.
+
+1. Run `python -m ai_actuarial.rights_authority` on the Hub machine with
+   `--hub-connection-file`, `--china-token-file` and `--overseas-token-file`
+   pointing to protected files. The default listener is `127.0.0.1:8791`.
+   Use distinct random site tokens. Keep the database connection and audit
+   writes on this machine. Never give a site the Hub credentials.
+2. From the Hub machine, maintain a dedicated SSH reverse forward per site
+   with `-N -o ExitOnForwardFailure=yes -R 127.0.0.1:<site-port>:127.0.0.1:8791`.
+   Pin the host key and restrict the forwarding account to its approved
+   loopback listener. Verify the site port listens only on loopback.
+3. On each site, use a systemd socket unit with
+   `ListenStream=/run/iaa607-authority/authority.sock` and a matching service
+   running `systemd-socket-proxyd 127.0.0.1:<site-port>`. Restrict the directory
+   to mode 0700 and the socket to 0600 with ownership allowing the API to connect.
+   Mount the directory and this site's protected token file separately, both
+   read-only, into the API. Set `IAA_RIGHTS_SITE` to `china` or `overseas`,
+   `IAA_RIGHTS_SOCKET` to the mounted socket path and `IAA_RIGHTS_TOKEN_FILE`
+   to the mounted file path. No token values belong in Compose or logs.
+
+Supervise all three components across restarts. Keep the same protected
+override for app-only Compose upgrades and rollbacks. Leave PostgreSQL,
+Caddy, shared networking and schedules unchanged. Expose no public route.
+
+Before enabling the site, exercise the released `rights_client` in a
+network-disabled container through these mounts against synthetic Hub data.
+Check `revision`, `has_entries` and an approved same-version `require` twice.
+Confirm a single audit entry for the repeated action. A wrong site, partial
+configuration or a stopped test proxy must raise `RightsPending`. Verify
+recovery and check that a withdrawal blocks the original input even with an
+old cursor. API health alone cannot prove the bridge works. Once controlled
+items exist, keep live checks on rollback and pause affected work if a
+verified protected release is unavailable.
+
 ### Provider Credentials
 
 Provider API keys should be created from Settings and stored as encrypted DB credentials. Do not put provider keys in `config/sites.yaml`. Environment provider keys are supported only as temporary bootstrap/fallback values.
