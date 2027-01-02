@@ -767,6 +767,7 @@ def _derivative_snapshot(storage, identity):
 
 
 def read_original_derivative(payload, *, storage_factory=None):
+    from ai_actuarial.rights_site import require
     from ai_actuarial.storage import Storage
 
     target = payload["target"]
@@ -775,6 +776,17 @@ def read_original_derivative(payload, *, storage_factory=None):
     with_storage = storage_factory or Storage.open_read_only
     storage = with_storage()
     try:
+        identity = payload["identity"]
+        for lang in ("zh", "en"):
+            require(
+                storage,
+                [(identity["url"], identity["raw_sha256"])],
+                ["send_text"],
+                target="local-editor",
+                language=lang,
+                expected_site=target,
+                expected_revision=payload.get("rights_revision"),
+            )
         return {"target": target, "snapshot": _derivative_snapshot(storage, payload["identity"])}
     finally:
         storage.close()
@@ -809,17 +821,29 @@ def _derivative_metadata(before, old_packages, item):
 def _apply_original_derivative(runtime, storage, knowledge_bases, target, item, proof):
     from ai_actuarial.capacity import ensure_capacity
     from ai_actuarial.report_material_site import _preserve_replaced_chunk_versions
+    from ai_actuarial.rights_site import require
 
     url = item["url"]
     before = proof["target_before"]
     if before["file"]["url"] != url or before["file"]["sha256"] != item["raw_sha256"]:
         raise ValueError("derivative preview does not name the selected target original")
-    metadata, summary = _derivative_metadata(before, proof["hub_bilingual_before"], item)
     root = Path(runtime.data_root)
     indexes = list(knowledge_bases)
     articles = {(url, item["raw_sha256"])}
     markdown_sha = item["markdown_sha256"]
     previous_pipeline = before["file"]["pipeline_version"]
+
+    def check_current():
+        require(
+            storage,
+            [(url, item["raw_sha256"])],
+            ["convert", "save"],
+            expected_site=target,
+            expected_revision=item.get("rights_revision"),
+        )
+
+    check_current()
+    metadata, summary = _derivative_metadata(before, proof["hub_bilingual_before"], item)
     with storage.transaction(immediate=True):
         if item.get("registry_version") is not None:
             storage._conn.execute(
@@ -866,6 +890,7 @@ def _apply_original_derivative(runtime, storage, knowledge_bases, target, item, 
             ):
                 raise ValueError("target Markdown, catalog, or KB binding changed after preview")
             ensure_capacity(path="/", operation="local_content_hub_original_derivative")
+            check_current()
             _preserve_replaced_chunk_versions(storage, url, item["raw_sha256"])
             ok, reason = storage.update_file_markdown(url, item["markdown"], _LIVE_MARKDOWN_SOURCE)
             if not ok:
@@ -896,6 +921,7 @@ def _apply_original_derivative(runtime, storage, knowledge_bases, target, item, 
                 else None
             )
             if not ready[kb_id]:
+                check_current()
                 _refresh_ready(
                     runtime,
                     storage,
@@ -911,6 +937,7 @@ def _apply_original_derivative(runtime, storage, knowledge_bases, target, item, 
     with storage.transaction(immediate=True):
         storage._lock_postgres_key("file", url)
         storage._lock_postgres_key("file-binding", url)
+        check_current()
         final = _derivative_snapshot(storage, item)
         if (
             final["markdown_sha256"] != markdown_sha
@@ -971,6 +998,61 @@ def _derivative_binding_matches(current, before, markdown_sha):
     )
 
 
+def _confirmed_source_projection(storage, item):
+    if item.get("registry_version") is None:
+        return None
+    _check_source_identity(storage, item)
+    from ai_actuarial.source_registry import resolve_source, source_override_key
+
+    existing_override = source_override_key(
+        storage._conn, url=item["url"], raw_sha256=item["raw_sha256"]
+    )
+    if existing_override != item["source_override_key"]:
+        raise ValueError("source projection conflict; use exact correction before replay")
+    if (
+        item["source_override_key"] is None
+        and resolve_source(
+            storage._conn,
+            url=item["url"],
+            raw_source=item.get("source_site"),
+            raw_sha256=item["raw_sha256"],
+        )
+        != item["source_key"]
+    ):
+        raise ValueError("automatic source key does not match current target aliases")
+    receipt_id = None
+    if existing_override is not None:
+        evidence = storage._conn.execute(
+            "SELECT p.correction_receipt_id,r.receipt_json FROM source_projection p "
+            "LEFT JOIN source_correction_receipts r ON r.receipt_id=p.correction_receipt_id "
+            "WHERE p.url=? AND p.raw_sha256=?",
+            (item["url"], item["raw_sha256"]),
+        ).fetchone()
+        receipt_id, receipt = evidence if evidence else (None, None)
+        if (
+            not receipt_id
+            or not receipt
+            or receipt.get("overlay_state_version") != 2
+            or receipt.get("receipt_id") != receipt_id
+            or receipt.get("hub") is not False
+            or receipt.get("apply") is not True
+            or not any(
+                row.get("url") == item["url"]
+                and row.get("raw_sha256") == item["raw_sha256"]
+                and row.get("status") == "applied"
+                and row.get("new_override")
+                == {
+                    "exists": True,
+                    "source_key": existing_override,
+                    "correction_receipt_id": receipt_id,
+                }
+                for row in receipt.get("records", [])
+            )
+        ):
+            raise ValueError("target exact source requires its confirmed correction receipt")
+    return receipt_id
+
+
 def _write_item(
     storage: Any, manager: Any, item: dict[str, Any], data_root: Path, kb_ids: list[str]
 ) -> tuple[dict[str, Any], bool]:
@@ -981,55 +1063,7 @@ def _write_item(
             "SELECT pg_advisory_xact_lock_shared(hashtextextended(current_schema() || ':source_registry', 0))"
         )
         storage._lock_postgres_key("file", item["url"])
-        _check_source_identity(storage, item)
-        from ai_actuarial.source_registry import resolve_source, source_override_key
-
-        existing_override = source_override_key(
-            storage._conn, url=item["url"], raw_sha256=item["raw_sha256"]
-        )
-        if existing_override != item["source_override_key"]:
-            raise ValueError("source projection conflict; use exact correction before replay")
-        if (
-            item["source_override_key"] is None
-            and resolve_source(
-                storage._conn,
-                url=item["url"],
-                raw_source=item.get("source_site"),
-                raw_sha256=item["raw_sha256"],
-            )
-            != item["source_key"]
-        ):
-            raise ValueError("automatic source key does not match current target aliases")
-        receipt_id = None
-        if existing_override is not None:
-            evidence = storage._conn.execute(
-                "SELECT p.correction_receipt_id,r.receipt_json FROM source_projection p "
-                "LEFT JOIN source_correction_receipts r ON r.receipt_id=p.correction_receipt_id "
-                "WHERE p.url=? AND p.raw_sha256=?",
-                (item["url"], item["raw_sha256"]),
-            ).fetchone()
-            receipt_id, receipt = evidence if evidence else (None, None)
-            if (
-                not receipt_id
-                or not receipt
-                or receipt.get("overlay_state_version") != 2
-                or receipt.get("receipt_id") != receipt_id
-                or receipt.get("hub") is not False
-                or receipt.get("apply") is not True
-                or not any(
-                    row.get("url") == item["url"]
-                    and row.get("raw_sha256") == item["raw_sha256"]
-                    and row.get("status") == "applied"
-                    and row.get("new_override")
-                    == {
-                        "exists": True,
-                        "source_key": existing_override,
-                        "correction_receipt_id": receipt_id,
-                    }
-                    for row in receipt.get("records", [])
-                )
-            ):
-                raise ValueError("target exact source requires its confirmed correction receipt")
+        receipt_id = _confirmed_source_projection(storage, item)
         acknowledgement, needs_chunks = _write_item_locked(
             storage, manager, item, data_root, kb_ids
         )
@@ -2992,6 +3026,18 @@ def export_weekly_publication(
             for row in cursor.fetchall()
         ]
         metadata = dict(snapshot.get("metadata") or {})
+        from ai_actuarial.rights_site import require, weekly_inputs
+
+        if inputs := weekly_inputs(storage, snapshot, members):
+            for lang in ("zh", "en"):
+                require(
+                    storage,
+                    inputs,
+                    ["send_text"],
+                    target="local-editor",
+                    language=lang,
+                    expected_site="china",
+                )
         guide_owner = {
             "snapshot_id": str(snapshot["id"]),
             "guide_generated_at": str(explanation_row["generated_at"]),
@@ -3264,6 +3310,18 @@ def apply_weekly_publication(
     explanation = bundle["explanation"]
     changed = False
     try:
+        from ai_actuarial.rights_site import require, weekly_inputs
+
+        if inputs := weekly_inputs(storage, snapshot, bundle["members"]):
+            for lang in ("zh", "en"):
+                require(
+                    storage,
+                    inputs,
+                    ["publish_analysis", "publish_summary"],
+                    language=lang,
+                    audience="public",
+                    expected_site=target,
+                )
         with storage.transaction(immediate=True):
             storage._conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
@@ -3741,6 +3799,8 @@ def apply_batch(
     db_path = runtime._resolve_db_path(config)
     storage = storage_factory(db_path, data_root=runtime.data_root)
     try:
+        from ai_actuarial.rights_site import require
+
         for item in items:
             _check_source_identity(storage, item)
         manager = manager_factory(storage)
@@ -3785,6 +3845,28 @@ def apply_batch(
         failures: list[dict[str, str]] = []
         metadata_ready_pending = False
         for item in items:
+            try:
+                for lang in ("zh", "en"):
+                    inputs = [(item["url"], item["raw_sha256"])]
+                    require(
+                        storage,
+                        inputs,
+                        ["save"],
+                        language=lang,
+                        expected_site=target,
+                        expected_revision=item.get("rights_revision"),
+                    )
+                    require(
+                        storage,
+                        inputs,
+                        ["title", "source_link", "publish_summary"],
+                        audience="public",
+                        language=lang,
+                        expected_site=target,
+                    )
+            except Exception as exc:
+                failures.append({"url": item["url"], "error": str(exc)})
+                continue
             if (item["url"], item["raw_sha256"]) in derivative_originals:
                 failures.append(
                     {
@@ -3855,6 +3937,8 @@ def apply_batch(
                 if not urls and not ready_pending and not metadata_ready_pending:
                     continue
                 try:
+                    for url in urls:
+                        require(storage, [(url, None)], ["embed"], expected_site=target)
                     ready[kb_id] = builder(runtime, storage, kb, urls)
                 except Exception as exc:
                     ready_errors[kb_id] = str(exc)
@@ -4091,6 +4175,61 @@ def _interpretation_reader_fields(draft: dict[str, Any], locale: str) -> dict[st
     return result
 
 
+def read_article_interpretation_target(payload, *, runtime_factory=None):
+    """Reconcile ambiguous delivery without relaying or updating the original draft."""
+    from ai_actuarial.postgres import PostgresConnection
+    from ai_actuarial.rights_site import require
+    from ai_actuarial.task_runtime import NativeTaskRuntime
+
+    identity = payload["source_identity"]
+    locale, target = payload["locale"], payload["target"]
+    if target not in {"china", "overseas"} or locale not in {"zh", "en"}:
+        raise _InterpretationTargetFailure("target_invalid")
+    runtime = (runtime_factory or NativeTaskRuntime)()
+    connection = PostgresConnection(_article_interpretation_database(runtime), read_only=True)
+    try:
+        require(
+            connection,
+            [(identity["file_url"], identity["raw_sha256"])],
+            ["publish_analysis" if locale == "zh" else "publish_translation"],
+            audience="public",
+            language=locale,
+            expected_site=target,
+        )
+        row = connection.execute(
+            "SELECT status,payload_json FROM article_interpretations WHERE interpretation_id=?",
+            (identity["interpretation_id"],),
+        ).fetchone()
+        result = {
+            "schema_version": 1,
+            "source_identity": identity,
+            "locale": locale,
+            "target": target,
+        }
+        if not row:
+            return {**result, "status": "missing"}
+        draft = dict(row[1])
+        if (
+            row[0] != "ready"
+            or _interpretation_source_identity(_interpretation_identity(draft), draft) != identity
+        ):
+            raise _InterpretationTargetFailure("interpretation_identity_conflict")
+        _interpretation_current_row(connection, identity, str(draft.get("source_key") or ""))
+        if locale == "en" and not draft.get("english_translation"):
+            return {**result, "status": "missing"}
+        return {
+            **result,
+            "status": "verified",
+            "locale_digest": _interpretation_locale_digest(draft, locale),
+            "reader_fields": _interpretation_reader_fields(draft, locale),
+            "draft_sha256": _interpretation_source_projection_digest(draft)
+            if locale == "zh"
+            else _interpretation_identity(draft)["draft_sha256"],
+        }
+    finally:
+        connection.close()
+
+
 def apply_article_interpretation(
     payload: dict[str, Any], *, runtime_factory: Callable[[], Any] | None = None
 ) -> dict:
@@ -4121,6 +4260,17 @@ def apply_article_interpretation(
         raise _InterpretationTargetFailure("target_capacity_blocked")
     connection = PostgresConnection(database, read_only=target == "china")
     try:
+        from ai_actuarial.rights_site import require
+
+        require(
+            connection,
+            [(identity["file_url"], identity["raw_sha256"])],
+            ["publish_analysis" if locale == "zh" else "publish_translation"],
+            language=locale,
+            expected_site=target,
+            audience="public",
+            expected_revision=payload.get("rights_revision"),
+        )
         stored_before = None
         zh_digest_before = None
         if target == "china":
@@ -4893,6 +5043,26 @@ def list_article_interpretation_sync_candidates(
                 if len(drafts) >= payload["limit"]:
                     more_pending = True
                     break
+                from ai_actuarial.rights_site import RightsPending, require
+
+                try:
+                    for lang in locales:
+                        require(
+                            connection,
+                            [(identity["file_url"], identity["raw_sha256"])],
+                            ["send_text"],
+                            target="local-editor",
+                            language=lang,
+                        )
+                except RightsPending:
+                    issues.append(
+                        {
+                            "interpretation_id": identity["interpretation_id"],
+                            "status": "failed",
+                            "error": "rights_review",
+                        }
+                    )
+                    continue
                 encoded_draft = _canonical_json(draft).encode("utf-8")
                 if len(encoded_draft) > MAX_INTERPRETATION_EVENT_BYTES // 2:
                     if len(issues) < 100:
@@ -5152,6 +5322,144 @@ def _run_article_interpretation_stream_operation(payload: dict[str, Any]) -> int
         return 2
 
 
+def _delivery_absent(storage, local, identity):
+    """Only a new URL or an intact older edition can prove a candidate never arrived."""
+    from ai_actuarial.report_material_site import _site_raw_available, chunk_source_version
+
+    url, sha, version = identity["url"], identity["raw_sha256"], identity["content_version_id"]
+    if type(version) is not int or version <= 0:
+        return False
+    older, old_sha = 0, None
+    if local:
+        enrichment = (local.get("bilingual_metadata") or {}).get("hub_enrichment")
+        if not isinstance(enrichment, dict) or local.get("catalog_status") != "ok":
+            return False
+        prior = chunk_source_version(storage, local, enrichment.get("markdown_sha256"))
+        if (
+            not prior
+            or prior["content_version_id"] >= version
+            or not _site_raw_available(storage, local)
+        ):
+            return False
+        older, old_sha = prior["content_version_id"], prior["raw_sha256"]
+    # A pending projection names the expected original. Only a bound one proves arrival.
+    return not storage._conn.execute(
+        """
+        WITH probe(url, sha, version, older, old_sha) AS (VALUES (?,?,?,?,?))
+        SELECT 1 FROM files f, probe p
+            WHERE f.url=p.url AND (p.older=0 OR f.deleted_at IS NOT NULL OR f.sha256 IS DISTINCT FROM p.old_sha)
+        UNION ALL SELECT 1 FROM report_material_versions v, probe p
+            WHERE v.version_id=p.version OR (v.url=p.url AND (v.version_id>p.older OR v.sha256=p.sha))
+        UNION ALL SELECT 1 FROM report_material_url_changes c, probe p
+            WHERE c.url=p.url AND (p.older=0 OR p.sha IN (c.previous_sha256,c.replacement_sha256))
+        UNION ALL SELECT 1 FROM report_material_binding_evidence b, probe p
+            WHERE (b.version_id=p.version AND (b.url,b.sha256)<>(p.url,p.sha))
+               OR (b.url=p.url AND (b.status='conflict' OR (b.status='bound' AND b.version_id>p.older)
+                   OR (b.sha256=p.sha AND b.version_id<>p.version)
+                   OR (b.sha256=p.old_sha AND b.version_id<>p.older)))
+        LIMIT 1
+        """,
+        (url, sha, version, older, old_sha),
+    ).fetchone()
+
+
+def read_article_delivery(payload, *, storage_factory=None):
+    """Resolve a lost write ACK without accepting or returning an article body."""
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from ai_actuarial.report_material_site import _site_raw_available, has_bound_hub_original
+    from ai_actuarial.rights_capture import digest
+    from ai_actuarial.storage import Storage
+
+    target = payload.get("target")
+    versions = payload.get("versions")
+    if (
+        payload.get("schema_version") != 1
+        or target not in {"china", "overseas"}
+        or not isinstance(versions, list)
+        or not 1 <= len(versions) <= MAX_BATCH_ITEMS
+    ):
+        raise ValueError("invalid article delivery readback")
+    result = {"schema_version": 1, "target": target, "acknowledgements": [], "absent": []}
+    with closing((storage_factory or Storage.open_read_only)()) as storage:
+        if not storage._conn.table_exists("rights_site_events"):
+            return result
+        kb_ids = ["ai", "all"] if target == "china" else ["ai"]
+        profiles = dict(
+            storage._conn.execute(
+                "SELECT kb_id,manifest_profile FROM rag_knowledge_bases WHERE kb_id=ANY(?)",
+                (kb_ids,),
+            ).fetchall()
+        )
+        if set(profiles) != set(kb_ids):
+            return result
+        for identity in versions:
+            url, sha = identity["url"], identity["raw_sha256"]
+            if not storage._conn.execute(
+                "SELECT 1 FROM rights_site_events WHERE url=? AND sha256=? AND target=?",
+                (digest(url), sha, target),
+            ).fetchone():
+                continue
+            local = storage.get_file_with_catalog(url)
+            if not local or local.get("sha256") != sha:
+                if _delivery_absent(storage, local, identity):
+                    result["absent"].append(identity)
+                continue
+            metadata = local.get("bilingual_metadata") or {}
+            enrichment = metadata.get("hub_enrichment") or {}
+            if (
+                enrichment.get("content_version_id") != identity["content_version_id"]
+                or enrichment.get("markdown_sha256") != identity["markdown_sha256"]
+                or not has_bound_hub_original(storage, url, sha, enrichment)
+                or not _site_raw_available(storage, local)
+            ):
+                continue
+            try:
+                # Rebuild the wire fingerprint from native fields, never from the expected digest.
+                categories = enrichment["ordered_categories"]
+                item = _normalize_item(
+                    {
+                        **identity,
+                        **enrichment,
+                        "source_site": local.get("source_site"),
+                        "markdown": local["markdown_content"],
+                        "categories": categories,
+                        "bilingual_metadata": {lang: metadata[lang] for lang in ("zh", "en")},
+                    },
+                    target,
+                    [row["key"] for row in categories],
+                    derivative=True,
+                )
+                if item["metadata_fingerprint"] != identity[
+                    "metadata_fingerprint"
+                ] or not _existing_is_current(storage, item, kb_ids):
+                    continue
+                receipt_id = _confirmed_source_projection(storage, item)
+                ready = all(
+                    _confirm_current_ready(
+                        storage,
+                        SimpleNamespace(kb_id=kb, manifest_profile=profiles[kb]),
+                        {(url, sha)},
+                        markdown_sha256=item["markdown_sha256"],
+                    )
+                    for kb in kb_ids
+                )
+            except (KeyError, TypeError, ValueError, OSError):
+                continue
+            result["acknowledgements"].append(
+                {
+                    **identity,
+                    **_source_ack(item, local),
+                    "source_correction_receipt_id": receipt_id,
+                    "status": "already_current",
+                    "first_seen": local.get("first_seen"),
+                    "ready_status": "succeeded" if ready else "unknown",
+                }
+            )
+    return result
+
+
 def read_catalog_material_receipts(payload, *, storage_factory=None):
     from contextlib import closing
 
@@ -5320,6 +5628,15 @@ def main() -> int:
             isinstance(payload, dict) and payload.get("operation") == "sync_article_interpretation"
         ):
             result = apply_article_interpretation(payload)
+        elif (
+            isinstance(payload, dict)
+            and payload.get("operation") == "read_article_interpretation_target"
+        ):
+            result = read_article_interpretation_target(payload)
+        elif isinstance(payload, dict) and payload.get("operation") == "sync_rights":
+            from ai_actuarial.rights_site import apply_projection
+
+            result = apply_projection(payload)
         elif isinstance(payload, dict) and payload.get("operation") == "sync_report_materials":
             from ai_actuarial.report_material_site import apply_material_projection
 
@@ -5328,6 +5645,8 @@ def main() -> int:
             from ai_actuarial.publication_date_site import apply_date_projection
 
             result = apply_date_projection(payload)
+        elif isinstance(payload, dict) and payload.get("operation") == "read_article_delivery":
+            result = read_article_delivery(payload)
         elif isinstance(payload, dict) and payload.get("operation") == "read_original_derivative":
             result = read_original_derivative(payload)
         elif (

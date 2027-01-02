@@ -6,6 +6,7 @@ from pathlib import Path
 
 from . import content_hub
 from .report_materials import read_report_artifact
+from .rights_hub import Hub, require_derivative
 
 
 def _digest(value):
@@ -48,6 +49,26 @@ def repair_original_derivative(
         raise ValueError(
             "apply requires a receipt destination separate from the preview and candidate inputs"
         )
+    ledger = Hub(database, schema)
+    with ledger.transaction() as cursor:
+        managed = require_derivative(cursor, schema, identity["content_version_id"], identity)
+    config = {**config, "_rights_hub": ledger}
+
+    def read_target(target):
+        payload = {"target": target, "operation": "read_original_derivative", "identity": identity}
+        if managed:
+            revision = ledger.revision()
+            for lang in ("zh", "en"):
+                ledger.require(
+                    [(identity["url"], identity["raw_sha256"])],
+                    ["send_text"],
+                    "local-editor",
+                    lang,
+                    anchor=revision,
+                )
+            payload["rights_revision"] = revision
+        return _invoke_target_worker(config, target, payload)["snapshot"]
+
     markdown = markdown_path.read_text(encoding="utf-8")
     markdown_sha = hashlib.sha256(markdown.encode("utf-8")).hexdigest()
     if markdown_sha != candidate["candidate_markdown_sha256"]:
@@ -133,16 +154,7 @@ def repair_original_derivative(
         result["hub_markdown_sha256_kind_before"] = original["hub_markdown_sha256_kind"]
         result["date_evidence_before"] = original.get("date_evidence")
         for target in targets:
-            reply = _invoke_target_worker(
-                config,
-                target,
-                {
-                    "target": target,
-                    "operation": "read_original_derivative",
-                    "identity": identity,
-                },
-            )
-            snapshot = reply["snapshot"]
+            snapshot = read_target(target)
             if snapshot["markdown_sha256"] != original["markdown_sha256"]:
                 raise ValueError(
                     f"{target} Markdown differs from the reviewed preceding Hub binding"
@@ -177,15 +189,7 @@ def repair_original_derivative(
     )
     for target in targets:
         _derivative_metadata(preview["targets"][target], before["bilingual_metadata"], proposal)
-        snapshot = _invoke_target_worker(
-            config,
-            target,
-            {
-                "target": target,
-                "operation": "read_original_derivative",
-                "identity": identity,
-            },
-        )["snapshot"]
+        snapshot = read_target(target)
         target_before = preview["targets"][target]
         old_file = target_before["file"]
         candidate_current = (

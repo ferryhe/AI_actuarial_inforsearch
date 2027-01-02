@@ -1,0 +1,48 @@
+{
+  "contract_version": "1.0.0",
+  "evidence": {
+    "source_id": "demo-42",
+    "observation_id": "obs-2",
+    "component": "article-page",
+    "source_language": "en",
+    "source_version": "edition-2",
+    "evidence_version": "ev-3",
+    "skill_version": "site-2",
+    "finding": "not_found",
+    "recorded_at": "2027-01-01T15:05:00Z",
+    "checked_at": "2027-01-01T15:00:00Z",
+    "scope_ref": "check-7"
+  },
+  "rights_review": [
+    {
+      "project": "demo",
+      "evidence_version": "ev-3",
+      "rule_version": "rights-policy/2",
+      "purpose": "metadata",
+      "action": "title",
+      "audience": "public",
+      "target": "site-a",
+      "language": "en",
+      "decision": "allow",
+      "reviewed_at": "2027-01-01T15:10:00Z",
+      "reviewer_ref": "project-policy-engine",
+      "basis_ref": "policy:direct-use-on-not-found@2",
+      "recheck_on": "change to source, terms, scope, policy or withdrawal status"
+    },
+    {
+      "project": "demo",
+      "evidence_version": "ev-3",
+      "rule_version": "rights-policy/2",
+      "purpose": "summary",
+      "action": "create_summary",
+      "audience": "internal",
+      "target": "local-editor",
+      "language": "zh",
+      "decision": "allow",
+      "reviewed_at": "2027-01-01T15:10:00Z",
+      "reviewer_ref": "project-policy-engine",
+      "basis_ref": "policy:direct-use-on-not-found@2",
+      "recheck_on": "change to source, terms, scope, policy or withdrawal status"
+    }
+  ]
+}

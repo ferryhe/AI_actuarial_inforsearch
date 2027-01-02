@@ -27,7 +27,7 @@ from tests.test_publication_dates import TITLE, _cover, _html, _write_original
 from tests.test_report_materials import _database, _schema
 
 
-@pytest.mark.parametrize("fail_after_binding", [False, True])
+@pytest.mark.parametrize("fail_after_binding", [False, True, "withdrawn"])
 def test_derivative_preview_apply_partial_ready_and_repeat(
     tmp_path, monkeypatch, fail_after_binding
 ):
@@ -266,6 +266,40 @@ def test_derivative_preview_apply_partial_ready_and_repeat(
 
     monkeypatch.setattr(runtime, "_invoke_target_worker", invoke)
     preview_path, receipt_path = tmp_path / "preview.json", tmp_path / "receipt.json"
+    if fail_after_binding == "withdrawn":
+        from ai_actuarial import original_derivative_repair, rights_hub, rights_site
+        from ai_actuarial.collection_site_skills import RIGHTS_CHECKLISTS
+        from tests.test_rights_hub import entry
+
+        ledger = rights_hub.Hub(hub_db, opts["schema"])
+        registration = entry(url, source_id="soa")
+        monkeypatch.setitem(
+            RIGHTS_CHECKLISTS,
+            ("soa", registration["skill_version"], "attachment"),
+            ("document", "page:1"),
+        )
+        registration["channels"].extend(
+            {
+                "target": "local-editor",
+                "actions": ["send_text"],
+                "language": language,
+                "audience": "internal",
+                "basis_ref": "synthetic preview",
+            }
+            for language in ("zh", "en")
+        )
+        ledger.register(registration)
+        ledger.inspect(url, raw)
+        monkeypatch.setattr(rights_site, "Hub", lambda: ledger)
+        for target, (db, root) in targets.items():
+            assert rights_site.apply_projection(
+                {
+                    "target": target,
+                    "schema_version": 1,
+                    "events": rights_hub.projection_page(0, target=target, **opts),
+                },
+                storage_factory=lambda db=db, root=root: Storage(db, data_root=root),
+            )["authority_current"]
     preview = repair_original_derivative(config, hub_db, candidate)
     preview_path.write_text(json.dumps(preview), encoding="utf-8")
     for path in (candidate, tmp_path / "new.md", preview_path):
@@ -292,6 +326,50 @@ def test_derivative_preview_apply_partial_ready_and_repeat(
             == old_text
         )
         storage.update_file_markdown(url, old_text, "local-live-capture-v1")
+    if fail_after_binding == "withdrawn":
+        ledger.stop(url, "withdrawal", "synthetic withdrawal after preview")
+        monkeypatch.setattr(
+            original_derivative_repair,
+            "read_report_artifact",
+            lambda *a, **kw: pytest.fail("withdrawn original read"),
+        )
+        monkeypatch.setattr(
+            runtime,
+            "_invoke_target_worker",
+            lambda *a, **kw: pytest.fail("withdrawn original transmitted"),
+        )
+        for options in ({}, {"preview_path": preview_path, "receipt_path": receipt_path}):
+            with pytest.raises(rights_hub.RightsPending):
+                repair_original_derivative(config, hub_db, candidate, **options)
+        with pytest.raises(rights_hub.RightsPending):
+            content_hub.stage_original_derivative(
+                url,
+                source["raw_sha256"],
+                version,
+                preview["hub_before"],
+                new_text,
+                "reviewed",
+                hub_db,
+                schema=opts["schema"],
+            )
+        with pytest.raises(rights_hub.RightsPending):
+            content_hub.save_live_enrichment(
+                **candidate_annotations,
+                primary_category="AI",
+                content_version_id=version,
+                markdown_text_variant_id=source["markdown_text_variant_id"],
+                markdown_sha256=source["markdown_sha256"],
+                recipe="reviewed",
+                run_id="repair",
+                _derivative_before=preview["hub_before"],
+                **opts,
+            )
+        assert not receipt_path.exists() and not attempted
+        assert (
+            content_hub.content_hub_read_version(url, source["raw_sha256"], **opts)["markdown"]
+            == old_text
+        )
+        return
     first = repair_original_derivative(
         config, hub_db, candidate, preview_path=preview_path, receipt_path=receipt_path
     )

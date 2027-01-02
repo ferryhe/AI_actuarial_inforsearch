@@ -2202,22 +2202,49 @@ class ArticleInterpretationService:
             if visible_only
             else ""
         )
+        sources = (
+            f" FROM files f {SOURCE_JOIN} "
+            f"JOIN canonical_sources s ON s.source_key={JOINED_SOURCE_KEY} AND s.status='active' "
+            "LEFT JOIN catalog_items c ON c.file_url=f.url "
+            f"WHERE s.source_key=ANY(?) {visible}"
+        )
         query = (
             "SELECT f.id, f.url, f.title, f.original_filename, f.sha256, f.local_path, "
             "f.deleted_at, f.published_time, c.markdown_content, c.status, c.error, "
             "c.file_sha256, c.sha256 AS catalog_sha256, c.title AS catalog_title, "
             "c.category, c.keywords, c.keywords_json, c.summary, "
-            f"{JOINED_SOURCE_KEY} AS source_key FROM files f {SOURCE_JOIN} "
-            f"JOIN canonical_sources s ON s.source_key={JOINED_SOURCE_KEY} AND s.status='active' "
-            "LEFT JOIN catalog_items c ON c.file_url=f.url "
-            f"WHERE s.source_key=ANY(?) {visible}"
+            f"{JOINED_SOURCE_KEY} AS source_key{sources}"
         )
         # Read only a small page of bodies at a time, keeping scores and identities.
         last_id = 0
+        from .rights_site import RightsPending, authority_configured, require_markdown
+
+        managed = self.connection.table_exists("rights_site_events") or authority_configured()
         while not self._selection_stopped():
-            batch = self.connection.execute(
-                query + " AND f.id>? ORDER BY f.id LIMIT 16", (list(keys), last_id)
-            ).fetchall()
+            page = " AND f.id>? ORDER BY f.id LIMIT 16"
+            if managed:
+                identities = self.connection.execute(
+                    "SELECT f.id, f.url, f.sha256" + sources + page, (list(keys), last_id)
+                ).fetchall()
+                if not identities:
+                    break
+                eligible_ids = []
+                for file_id, url, sha in identities:
+                    try:
+                        require_markdown(self.connection, url, sha, ["create_analysis"])
+                        eligible_ids.append(file_id)
+                    except RightsPending:
+                        audit.append(
+                            {"file_url": url, "selected": False, "reason": "rights_review"}
+                        )
+                last_id = identities[-1][0]
+                if not eligible_ids:
+                    continue
+                batch = self.connection.execute(
+                    query + " AND f.id=ANY(?) ORDER BY f.id", (list(keys), eligible_ids)
+                ).fetchall()
+            else:
+                batch = self.connection.execute(query + page, (list(keys), last_id)).fetchall()
             if not batch:
                 break
             for row in batch:
@@ -2242,7 +2269,8 @@ class ArticleInterpretationService:
                         score_components=value,
                     )
                     ranked.append(decision)
-            last_id = batch[-1]["id"]
+            if not managed:
+                last_id = batch[-1]["id"]
         audit.sort(key=lambda item: item["file_url"])
 
         def order(item):
@@ -2449,6 +2477,16 @@ class ArticleInterpretationService:
         return None, None
 
     def _prepare(self, row, key, reason):
+        from .rights_site import require_markdown
+
+        identity = _identity(row)
+        require_markdown(
+            self.connection,
+            row["url"],
+            row["sha256"],
+            ["create_analysis"],
+            markdown_sha256=identity["markdown_sha256"],
+        )
         source = _canonical_source(self.connection, key)
         if not source or source["status"] != "active":
             raise ValueError("canonical_source_unavailable")
@@ -2456,7 +2494,6 @@ class ArticleInterpretationService:
             **row,
             "canonical_source": {k: source[k] for k in ("source_key", "name_zh", "name_en")},
         }
-        identity = _identity(row)
         runtime = getattr(self.generator, "runtime", None)
         if self.generator is None:
             runtime = resolve_ai_function_runtime("chatbot", storage=self.storage)
@@ -2827,6 +2864,21 @@ class ArticleInterpretationService:
                 )
                 correction_feedback = correction_message(prior_failure) if prior_failure else ""
                 while self._content_budget(draft["content_key"])["calls"] < 2:
+                    from .rights_site import require_markdown
+
+                    require_markdown(
+                        self.connection,
+                        draft["file_url"],
+                        draft["raw_sha256"],
+                        ["create_analysis", "send_text"],
+                        markdown_sha256=draft["markdown_sha256"],
+                        target="codex-cli"
+                        if route.get("backend") == "codex-cli"
+                        else route["provider"],
+                        base_url=None
+                        if route.get("backend") == "codex-cli"
+                        else route.get("base_url") or "",
+                    )
                     if self.stop_check():
                         draft["status"] = "queued"
                         return draft
@@ -3031,6 +3083,9 @@ class ArticleInterpretationService:
         if not isinstance(file_url, str) or not file_url.strip() or len(file_url) > 2048:
             raise ValueError("manual_file_url_required")
         file_url = file_url.strip()
+        from .rights_site import require_markdown
+
+        require_markdown(self.connection, file_url, None, ["create_analysis"])
         row = _load_file(self.connection, file_url)
         if row:
             content_key = _hash(

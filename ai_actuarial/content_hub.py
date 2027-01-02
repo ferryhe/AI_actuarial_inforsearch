@@ -2060,6 +2060,7 @@ def ingest_live_article(
 ) -> dict[str, Any]:
     """Append one verified live capture with immutable source and version provenance."""
     from .publication_date_hub import capture_original_dates
+    from .rights_hub import capture
 
     schema = _validate_schema(schema)
     if not isinstance(canonical_url, str) or not canonical_url.strip():
@@ -2102,7 +2103,6 @@ def ingest_live_article(
     manifest_bytes = _json_text(capture_metadata).encode("utf-8")
     manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
     source_name = f"live_{source_site}_{manifest_sha256[:24]}"
-    cas_relpath = _persist_live_cas(Path(data_root).expanduser().resolve(), raw_sha256, raw_bytes)
     connection = _connect(database_url)
     try:
         with connection.cursor() as cursor:
@@ -2124,6 +2124,13 @@ def ingest_live_article(
                 }:
                     raise ContentHubError("Stored excluded URL identity conflicts with live source")
                 raise ContentHubError(f"Hub excludes this URL as {exclusion[1]}")
+            if refusal := capture(cursor, schema, canonical_url, source_site, raw_bytes, markdown):
+                # Only the non-content observation has been written at this point.
+                connection.commit()
+                raise refusal
+            cas_relpath = _persist_live_cas(
+                Path(data_root).expanduser().resolve(), raw_sha256, raw_bytes
+            )
             cursor.execute(
                 "SELECT source_snapshot_id, snapshot_sha256, snapshot_bytes, manifest_sha256, source_kind "
                 "FROM source_snapshots WHERE source_name = %s FOR UPDATE",
@@ -2843,6 +2850,10 @@ def save_live_enrichment(
     try:
         with connection.cursor() as cursor:
             _require_current_schema(cursor, schema)
+            if _derivative_before is not None:
+                from .rights_hub import require_derivative
+
+                require_derivative(cursor, schema, content_version_id)
             cursor.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                 (f"content_hub:live_enrichment:{schema}:{content_version_id}",),
@@ -4381,9 +4392,12 @@ def stage_original_derivative(
     url, raw_sha256, version_id, before, markdown, recipe, database_url, *, schema=HUB_SCHEMA
 ):
     """Stage Markdown against the preceding capture without writing a new original observation."""
+    from .rights_hub import require_derivative
+
     digest = hashlib.sha256(_json_text(markdown).encode("utf-8")).hexdigest()
     with closing(_connect(database_url)) as connection, connection.cursor() as cursor:
         _require_current_schema(cursor, _validate_schema(schema))
+        require_derivative(cursor, schema, version_id)
         cursor.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
             (f"content_hub:live_enrichment:{schema}:{version_id}",),

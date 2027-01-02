@@ -1,0 +1,291 @@
+{
+  "rule_version": "rights-policy/2",
+  "fixture": "rights_policy_v2.example.json",
+  "instructions": [
+    "Synthetic independent cases. Replace top-level defaults with each case's overrides. An operation identifies the requested purpose and action. Apply matching test audience, channel and target; do not inherit the example title's approval.",
+    "For first_request=true start with a fresh URL or attachment, no target-version evidence, no prior rights_review and no target finding. Use only the existing entry scope and known parent controls. No version-level decision is created before the response. For post-acquisition cases the example defines the record shape; existing decisions are not implied by the fixture unless the case says so.",
+    "Each input is a distinct source component. The web component uses the sample evidence. The optional pdf has independent evidence and defaults to not_found. actual_inputs defaults to inputs. An incomplete required check is at collection time, before any review.",
+    "review_override and evidence_override mutate the existing automatic review or its bound evidence without recomputing the other. current_finding denotes a new observation evaluated before any automatic review. The found cases use an attribution condition.",
+    "expected.result is a test outcome, not a new decision enum. site_scope_only creates no version-level allow. reject_record does not issue or use an automatic decision. unchecked is a collection finding. pending and deny prevent the operation. conditional requires the specified condition and all other checks.",
+    "For restrictions that remain active, no automatic allow may be added. A later receipt, retry or partial release cannot clear them. Explicit restoration here has documented authority and a new matching approval.",
+    "For external AI and original-file refusals assert zero transfers, not just hidden UI. For repeat_read expect one effective decision for the same approval period plus a fresh channel check for each request. Repeat expansion only covers post-acquisition reads."
+  ],
+  "defaults": {
+    "contract_version": "1.0.0",
+    "action_at": "2027-01-01T15:20:00Z",
+    "operation": "summary.create_summary",
+    "inputs": ["web"],
+    "entry_in_scope": true,
+    "first_request": false,
+    "channel_permitted": true,
+    "policy_loaded": true,
+    "version_current": true,
+    "required_check": "complete",
+    "current_finding": "not_found",
+    "active_restrictions": []
+  },
+  "cases": [
+    {
+      "id": "scan_unreadable",
+      "overrides": {"required_check":"scan_unreadable"},
+      "expected": {"result":"unchecked","execute":false}
+    },
+    {"id":"encrypted_pdf","overrides":{"required_check":"encrypted"},"expected":{"result":"unchecked","execute":false}},
+    {"id":"ocr_failed","overrides":{"required_check":"ocr_failed"},"expected":{"result":"unchecked","execute":false}},
+    {
+      "id": "truncated_body",
+      "overrides": {"required_check":"truncated"},
+      "expected": {"result":"unchecked","execute":false}
+    },
+    {
+      "id": "parent_terms_unavailable",
+      "overrides": {"required_check":"http_504"},
+      "expected": {"result":"unchecked","execute":false}
+    },
+    {
+      "id": "parent_affects_both",
+      "overrides": {"required_check":"http_504","inputs":["web","pdf"]},
+      "expected": {"result":"unchecked","execute":false}
+    },
+    {
+      "id": "omitted_location",
+      "overrides": {"required_check":"missing"},
+      "expected": {"result":"unchecked","execute":false}
+    },
+    {
+      "id": "blocked_response",
+      "overrides": {"required_check":"access_blocked"},
+      "expected": {"result":"unchecked","execute":false}
+    },
+    {
+      "id": "incomplete_but_known_ban",
+      "overrides": {"required_check":"truncated","active_restrictions":["explicit_deny"]},
+      "expected": {"result":"deny","execute":false}
+    },
+    {
+      "id": "v1_old_default_pending",
+      "overrides": {"historical_default":"pending"},
+      "expected": {"result":"allow","execute":true}
+    },
+    {"id":"recheck_22_pairs","overrides":{"expand":"all_22_action_pairs"},"expected":{"result":"allow","execute":true}},
+    {"id":"unknown_policy","overrides":{"policy_loaded":false},"expected":{"result":"pending","execute":false}},
+    {
+      "id": "manual_hold",
+      "overrides": {"active_restrictions":["manual_hold"]},
+      "expected": {"result":"pending","execute":false}
+    },
+    {
+      "id": "withdraw_then_retry",
+      "overrides": {"active_restrictions":["withdrawal"],"late_event":"automatic_allow"},
+      "expected": {"result":"deny","execute":false}
+    },
+    {
+      "id": "ancestor_withdrawal",
+      "overrides": {"active_restrictions":["parent_withdrawal"],"late_event":"english_readback"},
+      "expected": {"result":"deny","execute":false}
+    },
+    {
+      "id": "deny_after_rule_change",
+      "overrides": {"active_restrictions":["explicit_deny"],"late_event":"new_policy"},
+      "expected": {"result":"deny","execute":false}
+    },
+    {
+      "id": "unrelated_release",
+      "overrides": {"active_restrictions":["withdrawal"],"late_event":"release_other_scope"},
+      "expected": {"result":"deny","execute":false}
+    },
+    {
+      "id": "narrow_release_parent_still_active",
+      "overrides": {"active_restrictions":["parent_withdrawal"],"late_event":"child_release"},
+      "expected": {"result":"deny","execute":false}
+    },
+    {
+      "id": "explicit_restoration",
+      "overrides": {"prior_withdrawal":"released_with_new_basis","new_approval":true},
+      "expected": {"result":"allow","execute":true}
+    },
+    {
+      "id": "external_ai.send_file_refused",
+      "overrides": {"operation":"external_ai.send_file","channel_permitted":false},
+      "expected": {"result":"allow","execute":false}
+    },
+    {
+      "id": "external_ai.send_file_permitted",
+      "overrides": {"operation":"external_ai.send_file","channel_permitted":true},
+      "expected": {"result":"allow","execute":true}
+    },
+    {
+      "id": "original.download_refused",
+      "overrides": {"operation":"original.download","channel_permitted":false},
+      "expected": {"result":"allow","execute":false}
+    },
+    {
+      "id": "original.download_permitted",
+      "overrides": {"operation":"original.download","channel_permitted":true},
+      "expected": {"result":"allow","execute":true}
+    },
+    {
+      "id": "original.preview_refused",
+      "overrides": {"operation":"original.preview","channel_permitted":false},
+      "expected": {"result":"allow","execute":false}
+    },
+    {
+      "id": "original.preview_permitted",
+      "overrides": {"operation":"original.preview","channel_permitted":true},
+      "expected": {"result":"allow","execute":true}
+    },
+    {
+      "id": "external_ai.send_text_refused",
+      "overrides": {"operation":"external_ai.send_text","channel_permitted":false},
+      "expected": {"result":"allow","execute":false}
+    },
+    {
+      "id": "external_ai.send_text_permitted",
+      "overrides": {"operation":"external_ai.send_text","channel_permitted":true},
+      "expected": {"result":"allow","execute":true}
+    },
+    {
+      "id": "external_ai.send_vector_refused",
+      "overrides": {"operation":"external_ai.send_vector","channel_permitted":false},
+      "expected": {"result":"allow","execute":false}
+    },
+    {
+      "id": "external_ai.send_vector_permitted",
+      "overrides": {"operation":"external_ai.send_vector","channel_permitted":true},
+      "expected": {"result":"allow","execute":true}
+    },
+    {
+      "id": "missing_channel",
+      "overrides": {"operation":"external_ai.send_file","channel_permitted":null},
+      "expected": {"result":"allow","execute":false}
+    },
+    {
+      "id": "outside_first_access",
+      "overrides": {
+        "operation": "access.read_page",
+        "first_request": true,
+        "entry_in_scope": false,
+        "current_finding": null,
+        "required_check": null,
+        "inputs": [],
+        "target_evidence": null,
+        "prior_reviews": []
+      },
+      "expected": {"result":"site_scope_only","execute":false}
+    },
+    {
+      "id": "in_scope_first_access",
+      "overrides": {
+        "operation": "access.read_page",
+        "first_request": true,
+        "current_finding": null,
+        "required_check": null,
+        "inputs": [],
+        "target_evidence": null,
+        "prior_reviews": []
+      },
+      "expected": {"result":"site_scope_only","execute":true}
+    },
+    {
+      "id": "new_file_no_scope",
+      "overrides": {
+        "operation": "access.fetch_file",
+        "first_request": true,
+        "entry_in_scope": false,
+        "current_finding": null,
+        "required_check": null,
+        "inputs": [],
+        "target_evidence": null,
+        "prior_reviews": []
+      },
+      "expected": {"result":"site_scope_only","execute":false}
+    },
+    {
+      "id": "later_read_out_of_scope",
+      "overrides": {"operation":"access.read_page","entry_in_scope":false},
+      "expected": {"result":"allow","execute":false}
+    },
+    {
+      "id": "combined_unchecked",
+      "overrides": {"inputs":["web","pdf"],"pdf_finding":"unchecked"},
+      "expected": {"result":"pending","execute":false}
+    },
+    {
+      "id": "combined_withdrawn",
+      "overrides": {"inputs":["web","pdf"],"active_restrictions":["pdf_withdrawal"]},
+      "expected": {"result":"deny","execute":false}
+    },
+    {
+      "id": "unrelated_pdf",
+      "overrides": {"inputs":["web"],"pdf_finding":"unchecked"},
+      "expected": {"result":"allow","execute":true}
+    },
+    {
+      "id": "combined_ready",
+      "overrides": {"inputs":["web","pdf"],"pdf_finding":"not_found"},
+      "expected": {"result":"allow","execute":true}
+    },
+    {
+      "id": "omitted_input",
+      "overrides": {"inputs":["web"],"actual_inputs":["web","pdf"]},
+      "expected": {"result":"reject_record","execute":false}
+    },
+    {"id":"no_inputs","overrides":{"inputs":[]},"expected":{"result":"reject_record","execute":false}},
+    {
+      "id": "evidence_mismatch",
+      "overrides": {"review_override":{"evidence_version":"ev-4"}},
+      "expected": {"result":"reject_record","execute":false}
+    },
+    {
+      "id": "unchecked_with_direct_allow",
+      "overrides": {"evidence_override":{"finding":"unchecked"}},
+      "expected": {"result":"reject_record","execute":false}
+    },
+    {
+      "id": "checked_after_review",
+      "overrides": {"evidence_override":{"checked_at":"2027-01-01T15:15:00Z","recorded_at":"2027-01-01T15:16:00Z"}},
+      "expected": {"result":"reject_record","execute":false}
+    },
+    {
+      "id": "incompatible_active_reviews",
+      "overrides": {"active_restrictions":["conflicting_reviews"]},
+      "expected": {"result":"pending","execute":false}
+    },
+    {
+      "id": "deny_and_allow",
+      "overrides": {"active_restrictions":["explicit_deny"],"late_event":"newer_allow"},
+      "expected": {"result":"deny","execute":false}
+    },
+    {
+      "id": "found_term",
+      "overrides": {"current_finding":"found","condition_met":false},
+      "expected": {"result":"conditional","execute":false}
+    },
+    {
+      "id": "condition_fulfilled",
+      "overrides": {"current_finding":"found","condition_met":true},
+      "expected": {"result":"conditional","execute":true}
+    },
+    {
+      "id": "finding_conflict",
+      "overrides": {"current_finding":"conflict"},
+      "expected": {"result":"pending","execute":false}
+    },
+    {"id":"version_changed","overrides":{"version_current":false},"expected":{"result":"pending","execute":false}},
+    {
+      "id": "expired_at_execution",
+      "overrides": {"review_override":{"valid_until":"2027-01-01T15:20:00Z"}},
+      "expected": {"result":"pending","execute":false}
+    },
+    {
+      "id": "repeat_read",
+      "overrides": {"operation":"qa.retrieve","repetitions":1000},
+      "expected": {"result":"allow","execute":true}
+    },
+    {
+      "id": "withdraw_after_cache",
+      "overrides": {"operation":"qa.retrieve","active_restrictions":["withdrawal"],"late_event":"cache_hit"},
+      "expected": {"result":"deny","execute":false}
+    }
+  ]
+}

@@ -269,6 +269,9 @@ def resolve_embedding_selection(
             selected_rows.append(rows[0])
 
     resolved_ids = [str(row[0]) for row in selected_rows]
+    from .rights_site import embedding_inputs
+
+    embedding_inputs(storage, ((row[1], row[3]) for row in selected_rows))
     chunks = storage.list_chunks_for_embedding(resolved_ids)
     actual_counts: dict[str, int] = {}
     for chunk in chunks:
@@ -385,6 +388,11 @@ def ensure_chunk_embeddings(
 ) -> EnsureEmbeddingsResult:
     started_at = _now()
     chunk_rows = list(chunks)
+    from .rights_site import embedding_inputs, require
+
+    embedding_inputs(
+        storage, ((chunk.get("file_url"), chunk.get("markdown_hash")) for chunk in chunk_rows)
+    )
     chunk_ids = [str(chunk.get("chunk_id") or "") for chunk in chunk_rows]
     if len(chunk_ids) != len(set(chunk_ids)) or any(not chunk_id for chunk_id in chunk_ids):
         raise ValueError("chunks must have unique non-empty chunk_id values")
@@ -446,6 +454,21 @@ def ensure_chunk_embeddings(
         batch = pending[offset : offset + effective_batch_size]
         texts = [str(chunk["content"]) for chunk in batch]
         try:
+            inputs = embedding_inputs(
+                storage, ((chunk.get("file_url"), chunk.get("markdown_hash")) for chunk in batch)
+            )
+            provider = getattr(generator, "provider", identity.provider)
+            if provider != "local":
+                require(
+                    storage,
+                    inputs,
+                    ["send_text"],
+                    target=provider,
+                    base_url=getattr(
+                        getattr(generator, "config", identity.config), "api_base_url", None
+                    )
+                    or "",
+                )
             vectors = generator.generate_embeddings(texts) if generator is not None else []
         except Exception:  # provider exceptions must never enter task history or logs verbatim
             failed += len(batch)

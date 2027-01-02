@@ -304,6 +304,8 @@ def confirm_category_for_summary(
     candidate_category: str,
     category_terms: list[str],
     storage: Any | None = None,
+    file_url: str | None = None,
+    source_sha256: str | None = None,
 ) -> bool:
     """Ask the catalog LLM whether a document summary belongs to a candidate category.
 
@@ -312,6 +314,17 @@ def confirm_category_for_summary(
     summary/keywords. Returns True only when the model returns an explicit boolean.
     """
     runtime = resolve_ai_function_runtime("catalog", storage=storage)
+    if file_url:
+        from .rights_site import require
+
+        require(
+            storage,
+            [(file_url, source_sha256)],
+            ["send_text"],
+            catalog_summary=summary,
+            target=runtime.provider,
+            base_url=runtime.base_url or "",
+        )
     resolved_provider = runtime.provider
     resolved_model = runtime.model
     resolved_api_key = runtime.api_key

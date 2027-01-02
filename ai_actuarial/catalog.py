@@ -748,6 +748,13 @@ def build_catalog(
         if not path:
             continue
         try:
+            from .rights_site import require
+
+            require(
+                storage,
+                [(row["url"], row.get("sha256"))],
+                ["convert", "title", "infer", "create_summary"],
+            )
             text = extract_text(Path(path))
         except Exception:
             continue
@@ -826,6 +833,13 @@ def build_catalog_incremental(
                     skipped += 1
                     continue
                 try:
+                    from .rights_site import require
+
+                    require(
+                        storage,
+                        [(row["url"], row.get("sha256"))],
+                        ["convert", "title", "infer", "create_summary"],
+                    )
                     text = extract_text(Path(path))
                     if not text:
                         # Keep existing skip behavior for empty extraction results.

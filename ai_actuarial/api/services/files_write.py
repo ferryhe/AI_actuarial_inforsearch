@@ -440,6 +440,9 @@ def generate_file_chunk_sets(
 
     storage = Storage(db_path)
     try:
+        from ai_actuarial.rights_site import RightsPending, require_markdown
+
+        proof = require_markdown(storage, file_url, None, ["embed"])
         file_info = storage.get_file_by_url(file_url)
         if not file_info:
             raise FileWriteError("File not found", status_code=404)
@@ -448,6 +451,8 @@ def generate_file_chunk_sets(
         if not markdown_content.strip():
             raise FileWriteError("No markdown content available for this file")
         markdown_hash = hashlib.sha256(markdown_content.encode("utf-8")).hexdigest()
+        if proof and proof["markdown_sha256"] != markdown_hash:
+            raise RightsPending("embed", "local", "Markdown changed during chunk creation")
         expected_hash = str(expected_markdown_hash or "").strip()
         if expected_hash and markdown_hash != expected_hash:
             raise FileWriteError(f"Markdown changed for {file_url}; rerun Markdown conversion")

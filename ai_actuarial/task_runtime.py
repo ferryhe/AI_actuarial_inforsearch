@@ -1635,12 +1635,13 @@ class NativeTaskRuntime:
             sum(result.get("removed_counts", {}).values())
             + sum(result.get("added_counts", {}).values())
         )
+        pending = result.get("failed_items") or 0
         return CollectionResult(
-            success=True,
+            success=not pending,
             items_found=changed,
             items_downloaded=0,
-            items_skipped=0,
-            errors=[],
+            items_skipped=pending,
+            errors=["rights_review"] if pending else [],
             metadata=result,
         )
 
@@ -2400,6 +2401,24 @@ class NativeTaskRuntime:
 
         for index, row in enumerate(file_rows, start=1):
             file_url = str(row.get("url") or "").strip()
+            from .rights_site import RightsPending, require, require_markdown
+
+            try:
+                if skip_existing and str(row.get("markdown_content") or "").strip():
+                    require_markdown(
+                        storage,
+                        file_url,
+                        row.get("sha256"),
+                        ["convert"],
+                        markdown_sha256=hashlib.sha256(
+                            row["markdown_content"].encode()
+                        ).hexdigest(),
+                    )
+                else:
+                    require(storage, [(file_url, row.get("sha256"))], ["convert"])
+            except RightsPending:
+                record_failure("rights_review", file_url, "Conversion permissions need review.")
+                continue
             if self._stop_requested(task_id):
                 stopped = True
                 errors.append("Task stopped by user")
@@ -2456,6 +2475,8 @@ class NativeTaskRuntime:
             try:
                 output, provider = self._convert_markdown_candidate_chain(
                     local_path,
+                    file_url=file_url,
+                    source_sha256=row.get("sha256"),
                     explicit_runtime=explicit_runtime,
                     storage=storage,
                     config=config,
@@ -2533,8 +2554,31 @@ class NativeTaskRuntime:
         storage: Storage,
         config: dict[str, Any],
         md_config: dict[str, Any],
+        file_url: str | None = None,
+        source_sha256: str | None = None,
     ) -> Any:
+        from .rights_site import require
+
+        def check(candidate):
+            if file_url and candidate.provider != "local":
+                managed = require(
+                    storage,
+                    [(file_url, source_sha256)],
+                    ["ocr", "send_file"],
+                    target=candidate.provider,
+                    base_url=candidate.base_url or "",
+                )
+                if managed:
+                    from .rights_site import RightsPending
+
+                    with local_path.open("rb") as handle:
+                        if hashlib.file_digest(handle, "sha256").hexdigest() != source_sha256:
+                            raise RightsPending(
+                                "send_file", candidate.provider, "original changed before OCR"
+                            )
+
         if explicit_runtime is not None:
+            check(explicit_runtime)
             apply_ocr_runtime_environment(explicit_runtime)
             output = _convert_document_path(
                 local_path,
@@ -2566,6 +2610,7 @@ class NativeTaskRuntime:
             if runtime.provider != "local" and not runtime.api_key:
                 continue
             try:
+                check(runtime)
                 apply_ocr_runtime_environment(runtime)
                 output = _convert_document_path(
                     local_path,

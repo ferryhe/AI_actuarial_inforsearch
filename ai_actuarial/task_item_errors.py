@@ -9,6 +9,7 @@ ITEM_ERROR_LIMIT = 50
 _CODES = {
     "catalog": {
         "catalog_failed": "Catalog processing failed.",
+        "rights_review": "Catalog permissions need review.",
         "file_not_found": "The catalog source was not found.",
     },
     "embedding": {
@@ -17,6 +18,7 @@ _CODES = {
         "invalid_embedding_vector": "Embedding provider returned an invalid vector.",
     },
     "markdown": {
+        "rights_review": "Conversion permissions need review.",
         "conversion_failed": "Markdown conversion failed.",
         "markdown_update_failed": "Converted markdown could not be saved.",
     },

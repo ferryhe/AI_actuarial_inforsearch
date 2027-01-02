@@ -100,6 +100,8 @@ from ai_actuarial.report_materials import (
     report_link_base,
     report_primary_candidate,
 )
+from ai_actuarial.rights_hub import Hub as RightsHub
+from ai_actuarial.rights_hub import RightsPending, check_redirect
 from ai_actuarial.security import resolve_safe_http_url
 from ai_actuarial.source_portal_daily import (
     is_generic_material_label,
@@ -554,6 +556,7 @@ class _CaptureCheckpointFailed(RuntimeErrorSafe):
 
 class _TargetWorkerFailure(RuntimeErrorSafe):
     def __init__(self, target: str, reply: dict[str, Any], message: str) -> None:
+        self.ack_unknown = reply.get("target") != target
         diagnostic = {
             "configured_target": target,
             "worker_target": reply.get("target"),
@@ -585,6 +588,9 @@ class _ExternalReference(RuntimeErrorSafe):
 
 
 class _BudgetCrawler(Crawler):
+    rights_hub: RightsHub | None = None
+    rights_site: Site | None = None
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.site_attempts = 0
@@ -615,6 +621,16 @@ class _BudgetCrawler(Crawler):
 
     def _check_catalog_url(self, url: str, *, timeout: int, delay_seconds: float | None) -> None:
         site = self.catalog_site
+        if self.rights_hub and not self._reading_robots:
+            if not site and self.rights_site and not _allowed_host(url, self.rights_site):
+                raise RuntimeErrorSafe("HTTP destination is outside the approved site skill")
+            if (
+                self.catalog_request_kind == "attachment"
+                or Path(urlsplit(url).path).suffix.lower() in _FILE_SUFFIXES
+            ):
+                self.rights_hub.acquire(_canonical_url(url), "fetch_file", "save")
+            else:
+                self.rights_hub.acquire(_canonical_url(url), "save", discover=True)
         if site is None:
             return
         if not (
@@ -675,6 +691,11 @@ class _BudgetCrawler(Crawler):
 
     def _redirect_target(self, url: str, status: int, headers: dict[str, str]) -> str | None:
         target = super()._redirect_target(url, status, headers)
+        if target and self.rights_hub and not self._reading_robots:
+            origin = self.rights_hub.entry(_canonical_url(url))
+            if origin and _canonical_url(target) != _canonical_url(url):
+                destination = self.rights_hub.entry(_canonical_url(target))
+                check_redirect(origin, destination)
         # Identify external references before resolving even the first external host.
         if (
             target
@@ -2371,6 +2392,12 @@ def _local_cas_path(data_root: Path, digest: str) -> Path:
     return data_root / "cas" / "sha256" / digest[:2] / digest
 
 
+def _persist_capture(crawler, site_id, url, data_root, raw, digest):
+    if ledger := getattr(crawler, "rights_hub", None):
+        ledger.before_save(_canonical_url(url), raw, site_id)
+    return _persist_cas(data_root, raw, digest)
+
+
 def _persist_cas(data_root: Path, raw: bytes, digest: str) -> Path:
     if len(raw) > MAX_ARTICLE_BYTES or hashlib.sha256(raw).hexdigest() != digest:
         raise RuntimeErrorSafe("downloaded object failed the source digest or size check")
@@ -2437,6 +2464,17 @@ def _connection_url(path: Path) -> DatabaseConfig:
     if not isinstance(value, str) or not value.startswith(("postgresql://", "postgres://")):
         raise RuntimeErrorSafe("the private Hub connection file has no supported PostgreSQL URL")
     return DatabaseConfig(value)
+
+
+def _runtime_rights(config, hub=None):
+    if isinstance(config.get("_rights_hub"), RightsHub):
+        return config["_rights_hub"]
+    if hub is None and config.get("hub_connection_file"):
+        hub = _connection_url(Path(config["hub_connection_file"]).expanduser())
+    if isinstance(hub, DatabaseConfig):
+        config["_rights_hub"] = RightsHub(hub).start_run()
+        return config["_rights_hub"]
+    return None
 
 
 def _state_path(config: dict[str, Any]) -> Path:
@@ -2958,7 +2996,9 @@ def _capture(
         )
         site_state["visited"] = []
         site_state["cursor"] = 0
-        site_state["retry_queue"] = []
+        site_state["retry_queue"] = [
+            row for row in site_state.get("retry_queue", []) if row.get("rights_issue")
+        ]
         site_state.pop("material_round", None)
     if not site_state.get("queue"):
         site_state["queue"] = (
@@ -2966,7 +3006,7 @@ def _capture(
         )
         site_state["visited"] = []
         site_state["cursor"] = 0
-        site_state["retry_queue"] = []
+        site_state.setdefault("retry_queue", [])
     maximum = (
         MAX_SWISS_SITE_REQUESTS
         if site.site_id == "swiss-association-of-actuaries"
@@ -2993,6 +3033,19 @@ def _capture(
         crawler.begin_site(request_limit)
     downloads: list[dict[str, Any]] = []
     errors: list[str] = []
+    rights_reviews = []
+
+    def complete_access(item, sha):
+        issue = item.get("rights_issue")
+        if issue and issue["action"] == "save" and not _local_cas_path(data_root, sha).is_file():
+            return
+        if issue and (
+            issue["source_version"].startswith("request:") or issue["source_version"] == sha
+        ):
+            rights_reviews.append(
+                {**item.pop("rights_issue"), "status": "retested", "acquired_version": sha}
+            )
+
     successful_requests = 0
     pages_visited = 0
     links_discovered = 0
@@ -3053,6 +3106,7 @@ def _capture(
         *,
         is_article: bool = False,
         article_title: str | None = None,
+        artifact: Path | None = None,
     ) -> None:
         if not record_portals or not body:
             return
@@ -3070,7 +3124,9 @@ def _capture(
             "kind": kind,
             "title": title[:500],
             "source_page_url": str(item.get("referrer") or ""),
-            "artifact_path": str(_persist_cas(data_root, body, digest)),
+            "artifact_path": str(
+                artifact or _persist_capture(crawler, site.site_id, url, data_root, body, digest)
+            ),
         }
         if kind == "page":
             observation["request_scope"] = hashlib.sha256(
@@ -3168,7 +3224,15 @@ def _capture(
     queue = site_state["queue"]
     visited = set(site_state.get("visited") or [])
     cursor = int(site_state.get("cursor") or 0)
-    queue.extend(site_state.pop("retry_queue", []))
+    retries = site_state.pop("retry_queue", [])
+    frontier = {_queue_identity(row): row for row in queue[cursor:]} if retries else {}
+    for retry in retries:
+        match = frontier.get(_queue_identity(retry))
+        if retry.get("rights_issue") and match is not None:
+            # Rediscovery at the same URL cannot substitute a page read for a file retry.
+            match.update(kind=retry["kind"], rights_issue=retry["rights_issue"])
+        else:
+            queue.append(retry)
     if (
         site.site_id == "cia-ica"
         and initial_frontier is None
@@ -3390,6 +3454,13 @@ def _capture(
             # Publication links can return documents. Reuse the checked response and its budget.
             page_document = False
             page_format = None
+            rights_hub = getattr(crawler, "rights_hub", None)
+            if rights_hub:
+                action = "fetch_file" if item.get("kind") == "document" else "read_page"
+                registration = rights_hub.acquire(url, action, "save")
+                if registration and registration["source_id"] != site.site_id:
+                    raise RightsPending(action, "local", "entry site mismatch")
+                crawler.catalog_request_kind = "attachment" if action == "fetch_file" else "article"
             if item.get("kind") == "page":
                 if preserve_budget:
                     crawler.catalog_request_kind = "article"
@@ -3513,7 +3584,9 @@ def _capture(
                         if pdf_rejected
                         else "document link returned a non-document response"
                     )
-                artifact = _persist_cas(data_root, raw, digest)
+                artifact = _persist_capture(
+                    crawler, site.site_id, article_url, data_root, raw, digest
+                )
                 source_page = (
                     url if page_document and url != article_url else str(item.get("referrer") or "")
                 )
@@ -3588,12 +3661,13 @@ def _capture(
                     )
                 item["catalog_result"] = key
                 item.pop("budget_request_floor", None)
+                observe(article_url, raw, "file", item, artifact=artifact)
+                complete_access(item, digest)
                 visited.add(work_key)
                 finish_work(item, completed_lane)
                 cursor += 1
                 prioritize_documents(cursor)
                 successful_requests += 1
-                observe(article_url, raw, "file", item)
                 site_state["cursor"] = cursor
                 site_state["visited"] = sorted(visited)
                 save_checkpoint()
@@ -3781,7 +3855,14 @@ def _capture(
                         portal, _canonical_url(final_url), body, captured_at
                     )
                     observation["artifact_path"] = str(
-                        _persist_cas(data_root, body, observation["page_sha256"])
+                        _persist_capture(
+                            crawler,
+                            site.site_id,
+                            final_url,
+                            data_root,
+                            body,
+                            observation["page_sha256"],
+                        )
                     )
                     portal_captures.append(observation)
                     if record_portals:
@@ -4122,12 +4203,20 @@ def _capture(
                     kind = _detect_kind(body, content_type, final_url)
                     if kind == "html":
                         article_html = body.decode("utf-8", errors="replace")
-                        markdown = WebPageCollector(
-                            SimpleNamespace(data_root=data_root), str(data_root)
-                        )._extract_text(article_html, final_url)
-                        if markdown and len(markdown.strip()) >= 100:
+                        # For a managed page, preserve the raw bytes before any extraction.
+                        managed = rights_hub and rights_hub.entry(_canonical_url(final_url))
+                        markdown = (
+                            None
+                            if managed
+                            else WebPageCollector(
+                                SimpleNamespace(data_root=data_root), str(data_root)
+                            )._extract_text(article_html, final_url)
+                        )
+                        if managed or (markdown and len(markdown.strip()) >= 100):
                             is_article = True
                             article_title = usable_material_title(item.get("title"), final_url)
+                            if managed:
+                                article_title = article_title or site.site_id
                             if not article_title:
                                 headline = re.search(r"(?is)<h1\b[^>]*>(.*?)</h1>", article_html)
                                 headline_text = (
@@ -4147,7 +4236,9 @@ def _capture(
                                     heading.group(1) if heading else "", final_url
                                 )
                             raw_sha = hashlib.sha256(body).hexdigest()
-                            artifact = _persist_cas(data_root, body, raw_sha)
+                            artifact = _persist_capture(
+                                crawler, site.site_id, final_url, data_root, body, raw_sha
+                            )
                             record = {
                                 "site_id": site.site_id,
                                 "url": _canonical_url(final_url),
@@ -4231,7 +4322,10 @@ def _capture(
                 item,
                 is_article=is_article,
                 article_title=article_title,
+                artifact=artifact if is_article else None,
             )
+            if body and item.get("rights_issue"):
+                complete_access(item, hashlib.sha256(body).hexdigest())
             visited.add(work_key)
             if preserve_budget:
                 item["catalog_checked"] = True
@@ -4264,6 +4358,29 @@ def _capture(
             raise
         except Exception as exc:
             errors.append(f"{url}: {type(exc).__name__}: {exc}")
+            if isinstance(exc, RightsPending):
+                previous = item.get("rights_issue") or {}
+                if (
+                    exc.evidence
+                    and previous.get("action") in {"fetch_file", "read_page"}
+                    and exc.action == "save"
+                ):
+                    complete_access(item, exc.evidence["source_version"])
+                item["rights_issue"] = {
+                    "url": url,
+                    "source_version": "request:" + hashlib.sha256(work_key.encode()).hexdigest(),
+                    "component": item["kind"],
+                    **(previous if previous.get("action") == exc.action else {}),
+                    "action": exc.action,
+                    "target": exc.target,
+                    "reason": exc.reason,
+                    "status": "pending",
+                    "stage": "rights_review",
+                    "origin": previous.get("origin", daily_run["run_id"]),
+                    "recheck_on": "updated entry scope or effective restriction",
+                    **(exc.evidence or {}),
+                }
+                rights_reviews.append(item["rights_issue"])
             if material_round is not None and item.get("kind") == "document":
                 prior_fetch = material_round["fetches"].get(url, {})
                 if prior_fetch.get("capture_order") != capture_order:
@@ -4288,7 +4405,7 @@ def _capture(
                         "parent_url": item.get("referrer"),
                     }
                 )
-            if not intake_day and item.get("attempts", 0) >= 3:
+            if not item.get("rights_issue") and not intake_day and item.get("attempts", 0) >= 3:
                 visited.add(work_key)
             else:
                 retry = list(site_state.get("retry_queue") or [])
@@ -4328,7 +4445,9 @@ def _capture(
     )
     if daily_run["observations"]:
         save_checkpoint()
-    if cursor >= len(queue) and not site_state.get("retry_queue"):
+    if cursor >= len(queue) and all(
+        row.get("rights_issue") for row in site_state.get("retry_queue", [])
+    ):
         site_state["completed_frontier"] = True
         if material_round is not None:
             material_round["finished"] = True
@@ -4342,6 +4461,7 @@ def _capture(
         file_ids.add(_article_identity(article))
     return {
         "downloads": downloads,
+        "rights_review": rights_reviews,
         "portal_captures": portal_captures,
         "daily_run_id": daily_run["run_id"] if daily_run["observations"] else None,
         "errors": errors,
@@ -4453,7 +4573,43 @@ def _prepare_hub_article(
     on_hub_version: Callable[[bool, dict[str, Any]], None] | None = None,
     on_conversion: Callable[[bool], None] | None = None,
 ) -> tuple[dict[str, Any], bool, bool]:
+    ledger = _runtime_rights(config, hub)
+    with ledger.for_article(article["url"]) if ledger else contextlib.nullcontext() as session:
+        return _prepare_article_version(
+            article, state, config, hub, preview, session, on_hub_version, on_conversion
+        )
+
+
+def _prepare_article_version(
+    article, state, config, hub, preview, ledger, on_hub_version, on_conversion
+):
+    entry = ledger.entry(article["url"]) if ledger else None
+    inputs = [(article["url"], article["raw_sha256"])]
+
+    def check_use(actions, target, language):
+        ledger.require(inputs, actions, target, language)
+        prior = article.get("rights_issue")
+        if (
+            prior
+            and prior["source_version"] == article["raw_sha256"]
+            and prior["url"] == article["url"]
+            and prior["action"] in actions
+            and prior["target"] == target
+            and prior.get("language") == language
+        ):
+            article["rights_retested"] = {**article.pop("rights_issue"), "status": "retested"}
+
+    def require_catalog(*, send=False):
+        if entry:
+            actions = ["title", "create_summary"]
+            if send:
+                actions.append("send_text")
+            for lang in ("zh", "en"):
+                check_use(actions, "codex-cli", lang)
+
     def convert_article() -> str:
+        if entry:
+            check_use(["convert"], "local", entry["source_language"])
         try:
             markdown = _convert_article(article, Path(config["data_root"]).expanduser().resolve())
         except Exception:
@@ -4475,6 +4631,17 @@ def _prepare_hub_article(
     newly_enriched = False
     new_version = existing is None
     hub_version_reported = False
+    if entry:
+        if article["site_id"] != entry["source_id"]:
+            raise RightsPending("convert", "local", "source mismatch")
+        if preview:
+            raise RightsPending("convert", "local", "preview cannot issue a decision")
+        if existing and not ledger.existing(article["url"], raw_sha):
+            ledger.acquire(
+                article["url"],
+                "read_page" if entry["component"] == "article-page" else "fetch_file",
+            )
+            ledger.inspect(article["url"], _verified_article_raw_bytes(article))
     if preview:
         if (
             existing
@@ -4547,6 +4714,8 @@ def _prepare_hub_article(
             hub_version_reported = True
         try:
             markdown = convert_article()
+        except RightsPending:
+            raise
         except Exception as exc:
             detected_kind = str(article.get("detected_kind") or "unknown")
             raise RuntimeErrorSafe(
@@ -4557,6 +4726,8 @@ def _prepare_hub_article(
     else:
         try:
             markdown = convert_article()
+        except RightsPending:
+            raise
         except Exception as exc:
             detected_kind = str(article.get("detected_kind") or "unknown")
             raise RuntimeErrorSafe(
@@ -4620,6 +4791,7 @@ def _prepare_hub_article(
                 new_version,
                 False,
             )
+        require_catalog(send=True)
         evidence_spans = _build_evidence_span_catalog(markdown)
         raw_model_result = _run_model(
             markdown,
@@ -4649,6 +4821,7 @@ def _prepare_hub_article(
 
         model_result, invalid_evidence, category_error = resolve_model_result(raw_model_result)
         if invalid_evidence or category_error:
+            require_catalog(send=True)
             raw_model_result = _run_model(
                 markdown,
                 article.get("title") or article["url"],
@@ -4671,6 +4844,7 @@ def _prepare_hub_article(
                 )
         if model_result.get("primary_category") not in _load_category_keys():
             raise RuntimeErrorSafe("model returned a noncanonical primary category")
+        require_catalog()
         saved = save_live_enrichment(
             content_version_id=existing["content_version_id"],
             markdown_text_variant_id=existing["markdown_text_variant_id"],
@@ -4694,6 +4868,8 @@ def _prepare_hub_article(
         if not existing or not _valid_existing_enrichment(existing):
             raise RuntimeErrorSafe("Hub enrichment version/hash readback failed")
         newly_enriched = True
+    if not newly_enriched:
+        require_catalog()
     annotation = existing["annotation"]
     categories = annotation.get("categories") or []
     category_keys = [item.get("key") for item in categories if isinstance(item, dict)]
@@ -4759,11 +4935,106 @@ def _queue_catalog_ready_followup(state, item):
 
 def _target_needs_item(state: dict[str, Any], target: str, item: dict[str, Any]) -> bool:
     ack = state["target_acks"].get(_target_ack_key(target, item))
+    if ack and ack.get("ack_unknown"):
+        return False  # An unconfirmed delivery needs independent readback before any resend.
     return not (
         isinstance(ack, dict)
         and ack.get("status") == "acknowledged"
         and ack.get("metadata_fingerprint") == _target_metadata_fingerprint(item)
     )
+
+
+def _pending_target_attempt(state, target, item):
+    key = _target_ack_key(target, item)
+    prior = state["target_acks"].get(key) or {}
+    fingerprint = _target_metadata_fingerprint(item)
+    if prior.get("status") != "pending" or prior.get("metadata_fingerprint") != fingerprint:
+        state["target_acks"][key] = {
+            "status": "pending",
+            "metadata_fingerprint": fingerprint,
+            "ready_pending": True,
+            **{field: prior[field] for field in ("ack", "backlog_write") if field in prior},
+        }
+
+
+def _target_receipts(state, target, items, reply, reviews):
+    """Only an ACK of the actual authorized transfer can retest an earlier channel failure."""
+    by_version = {
+        (row.get("content_version_id"), row.get("raw_sha256")): row
+        for row in reply.get("acknowledgements") or []
+    }
+    submitted = set(reply.get("_rights_submitted") or [])
+    failures = [row for row in reply.get("failures") or [] if isinstance(row, dict)]
+    failed_urls = {row.get("url") for row in failures if not row.get("rights_issue")}
+    blocked = {
+        (issue["url"], issue["source_version"]): issue
+        for failure in failures
+        if (issue := failure.get("rights_issue"))
+    }
+    accepted = {}
+    for item in items:
+        key = _target_ack_key(target, item)
+        prior = state["target_acks"].get(key) or {}
+        issue = blocked.get((item["url"], item["raw_sha256"]))
+        if issue and issue["target"] == target:
+            pending = prior.setdefault("rights_issues", [])
+            if issue not in pending:
+                pending.append(issue)
+            reviews.append(issue)
+            continue
+        if prior.get("rights_issues") and key not in submitted:
+            continue
+        ack = by_version.get((item["content_version_id"], item["raw_sha256"]))
+        confirmed = (
+            ack
+            and ack.get("status") in {"written", "already_current"}
+            and ack.get("metadata_fingerprint") == _target_metadata_fingerprint(item)
+            and (
+                item.get("registry_version") is None
+                or (
+                    "source_override_key" in ack
+                    and (
+                        item.get("source_override_key") is None
+                        or bool(ack.get("source_correction_receipt_id"))
+                    )
+                    and all(
+                        ack.get(field) == item.get(field)
+                        for field in (
+                            "source_key",
+                            "source_override_key",
+                            "registry_version",
+                            "registry_sha256",
+                        )
+                    )
+                )
+            )
+        )
+        if key in submitted:
+            if item["url"] in failed_urls:
+                continue
+            if (
+                not confirmed
+                or ack.get("url") != item["url"]
+                or reply.get("target", target) != target
+                or reply.get("_transport") == "unknown"
+                or reply.get("error")
+            ):
+                prior.update(ack_unknown=True, ready_pending=False)
+                continue
+        if confirmed:
+            retested = [
+                {**issue, "status": "retested"}
+                for issue in prior.get("rights_issues", [])
+                if issue.get("url") == item["url"]
+                and issue.get("source_version") == item["raw_sha256"]
+                and issue.get("target") == target
+                and issue.get("language") in (*_TARGET_LANGUAGES, None)
+                and issue.get("action") in _TARGET_TRANSFER + _TARGET_PUBLIC
+                and prior.get("metadata_fingerprint") == ack["metadata_fingerprint"]
+            ]
+            reviews.extend(retested)
+            accepted[key] = (ack, retested)
+    return accepted
 
 
 def _pending_ready_articles(
@@ -4774,6 +5045,101 @@ def _pending_ready_articles(
         for item in items
         if state["target_acks"].get(_target_ack_key(target, item), {}).get("ready_pending")
     ]
+
+
+def _read_unknown_deliveries(config, state, target, items, reviews, *, backlog=False):
+    """Reconcile only uncertain deliveries. Missing responses are never proof of absence."""
+    pending = {}
+    for item in items:
+        key = _target_ack_key(target, item)
+        prior = state["target_acks"].get(key) or {}
+        if prior.get("ack_unknown") and prior.get(
+            "metadata_fingerprint"
+        ) == _target_metadata_fingerprint(item):
+            pending[key] = item
+    if not pending:
+        return
+    identities = {
+        key: {
+            **{
+                k: item[k]
+                for k in (
+                    "url",
+                    "content_version_id",
+                    "raw_sha256",
+                    "markdown_sha256",
+                    "source_key",
+                    "source_override_key",
+                    "registry_version",
+                    "registry_sha256",
+                    "legacy_hub_annotation",
+                )
+                if k in item
+            },
+            "metadata_fingerprint": state["target_acks"][key]["metadata_fingerprint"],
+        }
+        for key, item in pending.items()
+    }
+    try:
+        reply = _invoke_target_worker(
+            config,
+            target,
+            {
+                "schema_version": 1,
+                "operation": "read_article_delivery",
+                "target": target,
+                "versions": list(identities.values()),
+            },
+        )
+    except (RuntimeErrorSafe, OSError, subprocess.TimeoutExpired):
+        return
+    if (
+        not isinstance(reply, dict)
+        or reply.get("schema_version") != 1
+        or reply.get("target") != target
+        or reply.get("error")
+        or reply.get("_transport") == "unknown"
+    ):
+        return
+    responses = reply.get("acknowledgements") or []
+    for key, item in pending.items():
+        prior = state["target_acks"][key]
+        identity = identities[key]
+        matches = [
+            row
+            for row in responses
+            if isinstance(row, dict) and row.get("content_version_id") == item["content_version_id"]
+        ]
+        if identity in (reply.get("absent") or []):
+            if not matches:
+                prior.pop("ack_unknown")
+            continue
+        if (
+            len(matches) != 1
+            or matches[0].get("status") != "already_current"
+            or matches[0].get("markdown_sha256") != item["markdown_sha256"]
+        ):
+            continue
+        verified = _target_receipts(
+            state,
+            target,
+            [item],
+            {**reply, "_rights_submitted": [key], "acknowledgements": matches},
+            reviews,
+        )
+        if key not in verified:
+            continue
+        ack, retested = verified[key]
+        state["target_acks"][key] = {
+            "status": "acknowledged",
+            "metadata_fingerprint": ack["metadata_fingerprint"],
+            "ready_pending": ack.get("ready_status") != "succeeded",
+            "ack": ack,
+            "ack_received_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            **({"rights_retested": retested} if backlog and retested else {}),
+        }
+        _queue_catalog_ready_followup(state, item)
+    _atomic_json(_state_path_for_data(state), state)
 
 
 def _target_metadata_fingerprint(item: dict[str, Any]) -> str:
@@ -4824,6 +5190,18 @@ def _target_metadata_fingerprint(item: dict[str, Any]) -> str:
 def _invoke_target_worker(
     config: dict[str, Any], target: str, payload: dict[str, Any]
 ) -> dict[str, Any]:
+    if payload.get("operation") == "apply_weekly_publication":
+        ledger = _runtime_rights(config)
+        if ledger and (originals := ledger.weekly_inputs(payload["bundle"])):
+            for language in ("zh", "en"):
+                ledger.require(originals, ["send_text"], target, language)
+                ledger.require(
+                    originals,
+                    ["publish_analysis", "publish_summary"],
+                    target,
+                    language,
+                    audience="public",
+                )
     target_cfg = config["targets"].get(target)
     if not isinstance(target_cfg, dict) or not target_cfg.get("host"):
         raise RuntimeErrorSafe(f"target {target} has no configured SSH host")
@@ -4904,7 +5282,9 @@ def _invoke_target_worker(
         or not isinstance(reply, dict)
         or reply.get("target") != target
     ):
-        raise RuntimeErrorSafe(f"{target} target worker did not confirm its own target identity")
+        raise _TargetWorkerFailure(
+            target, {}, "target worker did not confirm its own target identity"
+        )
     return reply
 
 
@@ -5294,6 +5674,7 @@ def _sync_saved_remote_article_interpretations(
         _interpretation_locale_digest,
         _interpretation_reader_fields,
         _interpretation_source_identity,
+        _interpretation_source_projection_digest,
         _InterpretationTargetFailure,
     )
 
@@ -5423,17 +5804,78 @@ def _sync_saved_remote_article_interpretations(
                     }
                     continue
 
-                reply = invoke(
-                    config,
-                    target,
-                    {
-                        "schema_version": 1,
-                        "operation": "sync_article_interpretation",
-                        "target": target,
-                        "locale": locale,
-                        "draft": draft,
-                    },
+                ledger = _runtime_rights(config)
+                controlled = ledger and ledger.entry(identity["file_url"])
+                wire = draft
+                if controlled:
+                    try:
+                        inputs = [(identity["file_url"], identity["raw_sha256"])]
+                        ledger.require(inputs, ["send_text"], target, locale)
+                        control_readback = (
+                            _sync_rights(config, ledger, only_target=target).get(target) or {}
+                        )
+                        if not control_readback.get("authority_current") or control_readback.get(
+                            "pending"
+                        ):
+                            raise RightsPending("send_text", target, "site controls unavailable")
+                        revision = control_readback["rights_revision"]
+                        ledger.require(inputs, ["send_text"], target, locale, anchor=revision)
+                        ledger.require(
+                            inputs,
+                            ["publish_analysis" if locale == "zh" else "publish_translation"],
+                            target,
+                            locale,
+                            audience="public",
+                            anchor=revision,
+                        )
+                    except RightsPending:
+                        locale_results[locale] = {"status": "failed", "error": "rights_review"}
+                        continue
+                    if locale == "zh":
+                        wire = {k: v for k, v in draft.items() if k != "english_translation"}
+                reply = None
+                expected_sha = (
+                    _interpretation_source_projection_digest(draft)
+                    if locale == "zh"
+                    else identity["draft_sha256"]
                 )
+                if state.get("status") == "unknown":
+                    reply = invoke(
+                        config,
+                        target,
+                        {**ack_request, "operation": "read_article_interpretation_target"},
+                    )
+                    if (
+                        reply.get("status") == "missing"
+                        and reply.get("source_identity") == source_identity
+                        and reply.get("locale") == locale
+                        and reply.get("target") == target
+                        and not reply.get("error")
+                        and not reply.get("_transport")
+                    ):
+                        reply = None
+                reading_back = reply is not None
+                if reply is None:
+                    if controlled and locale == "en":
+                        # The current English wire includes the complete Chinese source draft.
+                        try:
+                            ledger.require(inputs, ["send_text"], target, "zh", anchor=revision)
+                        except RightsPending:
+                            locale_results[locale] = {"status": "failed", "error": "rights_review"}
+                            continue
+                    expected_sha = _interpretation_identity(wire)["draft_sha256"]
+                    reply = invoke(
+                        config,
+                        target,
+                        {
+                            "schema_version": 1,
+                            "operation": "sync_article_interpretation",
+                            "target": target,
+                            "locale": locale,
+                            "draft": wire,
+                            **({"rights_revision": revision} if controlled else {}),
+                        },
+                    )
                 result_state = "acknowledged"
                 result_error = ""
                 target_status = reply.get("status")
@@ -5447,10 +5889,13 @@ def _sync_saved_remote_article_interpretations(
                     or target_status not in {"verified", "inserted", "already_present", "updated"}
                     or reply.get("source_identity") != source_identity
                     or reply.get("locale_digest") != expected_digest
-                    or reply.get("draft_sha256") != identity["draft_sha256"]
+                    or reply.get("draft_sha256") != expected_sha
                     or reply.get("reader_fields") != expected_fields
                 ):
                     result_state, result_error = "failed", "target_ack_locale_identity_mismatch"
+                if reading_back and result_state != "acknowledged":
+                    # Retain the existing unknown reservation until readback proves presence or absence.
+                    result_state = "unknown"
                 saved = invoke(
                     config,
                     "china",
@@ -5791,8 +6236,24 @@ def _stream_target(
         for item in items
     ):
         raise RuntimeErrorSafe("fresh Hub source override state is required before dispatch")
+    ledger = _runtime_rights(config) if items else None
+    failures = []
+    managed = []
     payload_items = []
     for item in items:
+        if ledger and ledger.entry(item["url"]):
+            try:
+                _require_target(ledger, item, target, derivative=original_derivative is not None)
+            except RightsPending as exc:
+                failures.append(
+                    {
+                        "url": item["url"],
+                        "error": str(exc),
+                        "rights_issue": _rights_issue(item, exc),
+                    }
+                )
+                continue
+            managed.append(item)
         source_bytes = {}
         if original_derivative is None:
             raw = Path(item["artifact_path"]).read_bytes()
@@ -5849,19 +6310,116 @@ def _stream_target(
             )
             | source_bytes
         )
-    return _invoke_target_worker(
+    if managed:
+        result = _sync_rights(config, ledger, only_target=target).get(target) or {}
+        blocked = set()
+        for item in managed:
+            try:
+                if (
+                    not result.get("rights_revision")
+                    or not result.get("authority_current")
+                    or result.get("pending")
+                    or result.get("error")
+                ):
+                    raise RightsPending("send_file", target, "control readback unavailable")
+                _require_target(
+                    ledger,
+                    item,
+                    target,
+                    anchor=result["rights_revision"],
+                    derivative=original_derivative is not None,
+                )
+            except RightsPending as exc:
+                blocked.add((item["url"], item["raw_sha256"]))
+                failures.append(
+                    {
+                        "url": item["url"],
+                        "error": str(exc),
+                        "rights_issue": _rights_issue(item, exc),
+                    }
+                )
+        payload_items = [
+            item for item in payload_items if (item["url"], item["raw_sha256"]) not in blocked
+        ]
+        protected = {(item["url"], item["raw_sha256"]) for item in managed}
+        for outbound in payload_items:
+            if (outbound["url"], outbound["raw_sha256"]) in protected:
+                outbound["rights_revision"] = result["rights_revision"]
+    if items and not payload_items:
+        return {
+            "acknowledgements": [],
+            "failures": failures,
+            "ready_status": "unknown",
+            "ready_error": "rights_review pending before transfer",
+        }
+    payload = {
+        "schema_version": 1,
+        "target": target,
+        "items": payload_items,
+        "ready_pending": bool(ready_pending),
+        **({"ready_checks": ready_checks} if ready_checks else {}),
+        "preview_only": bool(preview),
+        "approved_categories": _load_category_keys(),
+        **({"original_derivative": original_derivative} if original_derivative else {}),
+    }
+    submitted = [
+        _target_ack_key(target, item)
+        for item in payload_items
+        if item.get("rights_revision") and not preview and original_derivative is None
+    ]
+    try:
+        reply = _invoke_target_worker(config, target, payload)
+    except (RuntimeErrorSafe, TimeoutError, subprocess.TimeoutExpired) as exc:
+        if not submitted or not (
+            getattr(exc, "ack_unknown", False)
+            or isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+            or isinstance(exc.__cause__, subprocess.TimeoutExpired)
+        ):
+            raise
+        reply = {"_transport": "unknown", "ready_status": "unknown", "ready_error": str(exc)}
+    if submitted:
+        reply["_rights_submitted"] = submitted
+    if failures:
+        reply.setdefault("failures", []).extend(failures)
+    return reply
+
+
+_TARGET_LANGUAGES = ("zh", "en")
+_TARGET_TRANSFER = ("send_file", "send_text", "save")
+_TARGET_PUBLIC = ("publish_summary", "title", "source_link")
+
+
+def _require_target(ledger, item, target, *, anchor=None, derivative=False):
+    inputs = [(item["url"], item["raw_sha256"])]
+    for lang in _TARGET_LANGUAGES:
+        ledger.require(
+            inputs,
+            ("convert", *_TARGET_TRANSFER[1:]) if derivative else _TARGET_TRANSFER,
+            target,
+            lang,
+            anchor=anchor,
+        )
+        ledger.require(
+            inputs,
+            _TARGET_PUBLIC,
+            target,
+            lang,
+            audience="public",
+            anchor=anchor,
+        )
+
+
+def _sync_rights(config, ledger, *, only_target=None):
+    from ai_actuarial.rights_hub import projection_page
+
+    return _sync_versioned_evidence(
         config,
-        target,
-        {
-            "schema_version": 1,
-            "target": target,
-            "items": payload_items,
-            "ready_pending": bool(ready_pending),
-            **({"ready_checks": ready_checks} if ready_checks else {}),
-            "preview_only": bool(preview),
-            "approved_categories": _load_category_keys(),
-            **({"original_derivative": original_derivative} if original_derivative else {}),
-        },
+        ledger.database_url,
+        partial(projection_page, schema=ledger.schema),
+        "sync_rights",
+        "rights_revision",
+        ("authority_current",),
+        targets=(only_target,) if only_target else ("china", "overseas"),
     )
 
 
@@ -6097,12 +6655,20 @@ def _persist_report_observations(state, config, hub, site_id):
 
 
 def _sync_versioned_evidence(
-    config, hub, read_page, operation, revision_key, diagnostics, *, worker_options=None
+    config,
+    hub,
+    read_page,
+    operation,
+    revision_key,
+    diagnostics,
+    *,
+    worker_options=None,
+    targets=("china", "overseas"),
 ):
     if not read_page(0, database_url=hub, limit=1):
         return {}
     results = {}
-    for target in ("china", "overseas"):
+    for target in targets:
         if not ((config.get("targets") or {}).get(target) or {}).get("host"):
             results[target] = {"error": "target is not configured"}
             continue
@@ -6116,17 +6682,20 @@ def _sync_versioned_evidence(
         quality_params = {"quality_versions": quality_versions} if quality_versions else {}
         quality_ids = {item["version_id"] for item in quality_versions or ()}
         revision = None
+        read_target = partial(read_page, target=target) if operation == "sync_rights" else read_page
         try:
             reply = _invoke_target_worker(
                 config, target, {**payload, **quality_params, "events": []}
             )
+            if operation == "sync_rights" and reply.get("target") != target:
+                raise RuntimeErrorSafe("control acknowledgement belongs to another target")
             quality_readback = reply.get("quality_readback")
             observed = reply[revision_key]
             if type(observed) is not int or observed < 0:
                 raise RuntimeErrorSafe(f"target returned an invalid {revision_key}")
             revision = observed
             for _ in range(10):
-                events = read_page(revision, database_url=hub)
+                events = read_target(revision, database_url=hub)
                 if not events:
                     break
                 changed_quality = quality_ids and any(
@@ -6143,6 +6712,8 @@ def _sync_versioned_evidence(
                 )
                 if changed_quality:
                     quality_readback = reply.get("quality_readback")
+                if operation == "sync_rights" and reply.get("target") != target:
+                    raise RuntimeErrorSafe("control acknowledgement belongs to another target")
                 if reply[revision_key] != events[-1]["revision"]:
                     raise RuntimeErrorSafe(f"target did not confirm all {operation} revisions")
                 revision = reply[revision_key]
@@ -6152,7 +6723,7 @@ def _sync_versioned_evidence(
                     results[target][key] = reply[key]
             if quality_readback is not None:
                 results[target]["quality_readback"] = quality_readback
-            if read_page(revision, database_url=hub, limit=1):
+            if read_target(revision, database_url=hub, limit=1):
                 results[target]["pending"] = True
         except Exception as exc:
             results[target] = {
@@ -7000,6 +7571,25 @@ def _include_waiting_articles(articles, limit, *waiting):
     return selected
 
 
+def _rights_issue(article, failure):
+    return {
+        "url": article["url"],
+        "source_version": article["raw_sha256"],
+        "component": article.get("detected_kind") or "original",
+        "action": failure.action,
+        "target": failure.target,
+        "reason": failure.reason,
+        "language": failure.language,
+        "status": "pending",
+        "stage": "rights_review",
+        "origin": (article.get("rights_issue") or {}).get("origin")
+        or (article.get("catalog_material_origin") or {}).get("run_id")
+        or _article_identity(article),
+        "recheck_on": "current evidence, controls and channel",
+        **(failure.evidence or {}),
+    }
+
+
 def _process_articles(
     site_id: str,
     state: dict[str, Any],
@@ -7165,6 +7755,7 @@ def _process_articles(
         },
         "ai_first_candidate_ids": [],
         "article_errors": [],
+        "rights_review": [],
         "target": {
             name: {
                 "acknowledged": 0,
@@ -7259,6 +7850,8 @@ def _process_articles(
                     field = "new_version_ids" if is_new else "duplicate_version_ids"
                     if version_id not in summary["database"][field]:
                         summary["database"][field].append(version_id)
+            if issue := article.pop("rights_retested", None):
+                summary["rights_review"].append(issue)
             summary["enriched"] += int(enriched)
             if enriched:
                 summary["enrichment"]["succeeded_count"] += 1
@@ -7327,6 +7920,12 @@ def _process_articles(
             article.pop("processing_due", None)
             _atomic_json(_state_path_for_data(state), state)
         except Exception as exc:
+            if repaired := article.pop("rights_retested", None):
+                summary["rights_review"].append(repaired)
+            if isinstance(exc, RightsPending):
+                issue = _rights_issue(article, exc)
+                article["rights_issue"] = issue
+                summary["rights_review"].append(issue)
             summary["article_errors"].append(f"{article.get('url')}: {type(exc).__name__}: {exc}")
             article["last_error"] = str(exc)[:500]
             article["stage"] = "pending_retry"
@@ -7335,6 +7934,13 @@ def _process_articles(
     if preview:
         return summary
     for target in ("china", "overseas"):
+        _read_unknown_deliveries(config, state, target, prepared, summary["rights_review"])
+        for item in prepared:
+            prior = state["target_acks"].get(_target_ack_key(target, item)) or {}
+            if prior.get("rights_retested") and prior.get(
+                "metadata_fingerprint"
+            ) == _target_metadata_fingerprint(item):
+                summary["rights_review"].extend(prior.pop("rights_retested"))
         needs = [item for item in prepared if _target_needs_item(state, target, item)]
         waiting_ready = {
             _target_ack_key(target, item)
@@ -7353,6 +7959,10 @@ def _process_articles(
             for item in prepared:
                 state_key = _target_ack_key(target, item)
                 ack = state["target_acks"].get(state_key) or {}
+                if ack.get("ack_unknown"):
+                    summary["target"][target]["pending"] += 1
+                    ready_confirmed = False
+                    continue
                 if ack.get("status") != "acknowledged" or ack.get(
                     "metadata_fingerprint"
                 ) != _target_metadata_fingerprint(item):
@@ -7368,12 +7978,7 @@ def _process_articles(
             )
             continue
         for item in needs:
-            state_key = _target_ack_key(target, item)
-            state["target_acks"][state_key] = {
-                "status": "pending",
-                "metadata_fingerprint": _target_metadata_fingerprint(item),
-                "ready_pending": True,
-            }
+            _pending_target_attempt(state, target, item)
         _atomic_json(_state_path_for_data(state), state)
         try:
             reply = _stream_target(
@@ -7387,38 +7992,12 @@ def _process_articles(
                     else None
                 ),
             )
-            ack_by_version = {
-                (row.get("content_version_id"), row.get("raw_sha256")): row
-                for row in reply.get("acknowledgements") or []
-            }
+            accepted = _target_receipts(state, target, prepared, reply, summary["rights_review"])
             ack_received_at = dt.datetime.now(dt.timezone.utc).isoformat()
             for item in prepared:
-                ack = ack_by_version.get((item["content_version_id"], item["raw_sha256"]))
                 state_key = _target_ack_key(target, item)
-                if (
-                    ack
-                    and ack.get("status") in {"written", "already_current"}
-                    and ack.get("metadata_fingerprint") == _target_metadata_fingerprint(item)
-                    and (
-                        item.get("registry_version") is None
-                        or (
-                            "source_override_key" in ack
-                            and (
-                                item.get("source_override_key") is None
-                                or bool(ack.get("source_correction_receipt_id"))
-                            )
-                            and all(
-                                ack.get(field) == item.get(field)
-                                for field in (
-                                    "source_key",
-                                    "source_override_key",
-                                    "registry_version",
-                                    "registry_sha256",
-                                )
-                            )
-                        )
-                    )
-                ):
+                if state_key in accepted:
+                    ack, _ = accepted[state_key]
                     state["target_acks"][state_key] = {
                         "status": "acknowledged",
                         "metadata_fingerprint": ack["metadata_fingerprint"],
@@ -7469,7 +8048,14 @@ def _process_articles(
                 and isinstance(failure.get("error"), str)
                 and failure["error"].strip()
             ]
-            summary["target"][target]["ready_status"] = reply.get("ready_status") or "unknown"
+            summary["target"][target]["ready_status"] = (
+                "unknown"
+                if any(
+                    state["target_acks"].get(_target_ack_key(target, item), {}).get("ack_unknown")
+                    for item in prepared
+                )
+                else reply.get("ready_status") or "unknown"
+            )
             summary["target"][target]["ready_error"] = _target_ready_error_text(
                 reply.get("ready_error")
             )
@@ -7801,6 +8387,10 @@ def _merge_attempt_telemetry(
             target[name] = sorted(set(old[name]) | set(new[name]))
 
     merge_sum(merged, previous, current, "elapsed_seconds")
+    if "rights_review" in previous or "rights_review" in current:
+        merged["rights_review"] = previous.get("rights_review", []) + current.get(
+            "rights_review", []
+        )
     old_source = previous.get("source") or {}
     new_source = current.get("source") or {}
     if isinstance(old_source, dict) and isinstance(new_source, dict):
@@ -8372,7 +8962,9 @@ def _observe_catalog_scopes(
                     if len(raw) > MAX_ARTICLE_BYTES:
                         raise RuntimeErrorSafe("catalog response exceeds the bounded original size")
                     digest = hashlib.sha256(raw).hexdigest()
-                    artifact = _persist_cas(data_root, raw, digest)
+                    artifact = _persist_capture(
+                        crawler, site.site_id, final, data_root, raw, digest
+                    )
                     observed = dt.datetime.now(dt.timezone.utc).isoformat()
                     final = _canonical_url(final)
                     page = {
@@ -9274,11 +9866,14 @@ def _catalog_frontier(inventory, capture_state, current_sources, date_text, *, r
                 item["budget_history_yielded"] = True
             if saved.get("last_error"):
                 item["last_error"] = saved["last_error"]
+            if saved.get("rights_issue"):
+                item.update(kind=saved["kind"], rights_issue=saved["rights_issue"])
         frontier.append(item)
     frontier.extend(
         row
         for row in pending.values()
-        if _catalog_priority_body(row)
+        if row.get("rights_issue")
+        or _catalog_priority_body(row)
         or (row.get("discovery_metadata") or {}).get("catalog_page_download")
         or not (row.get("discovery_metadata") or {}).get("catalog_revalidation_date")
     )
@@ -10135,6 +10730,9 @@ def _run_site(
     else:
         exact_site = site
     crawler = _new_crawler(data_root)
+    if ledger := _runtime_rights(config, hub):
+        crawler.rights_hub = ledger
+        crawler.rights_site = site
     if not exact_url and day >= flow.CATALOG_START:
         capture_state = site_state.setdefault("catalog_frontier", {})
         existing_inventory = site_state.setdefault("catalog", {})
@@ -10681,6 +11279,8 @@ def _run_site(
         telemetry["enrichment"] = processed["enrichment"]
     if "conversion" in processed:
         telemetry["conversion"] = processed["conversion"]
+    if reviews := captured.get("rights_review", []) + processed.get("rights_review", []):
+        telemetry["rights_review"] = reviews
     if "ai_first_candidate_ids" in processed:
         telemetry["ai_first_candidate_count"] = processed["ai_candidates"]
         telemetry["ai_first_candidate_ids"] = processed["ai_first_candidate_ids"]
@@ -10844,7 +11444,7 @@ def _suppress_non_primary_retry(state: dict[str, Any], item: dict[str, Any], rea
 
 
 def _recover_one_source(
-    state: dict[str, Any], data_root: Path, hub: DatabaseConfig
+    state: dict[str, Any], data_root: Path, hub: DatabaseConfig, *, ledger=None
 ) -> dict[str, Any] | None:
     pending = state.setdefault("pending_source_recovery", {})
     if not pending:
@@ -10861,12 +11461,23 @@ def _recover_one_source(
         version = refreshed
         url = str(version["url"])
         crawler = _new_crawler(data_root)
+        crawler.rights_hub = ledger or _runtime_rights({}, hub)
+        crawler.rights_site = SITES.get(version.get("source_site"))
+        entry = crawler.rights_hub.entry(url) if crawler.rights_hub else None
+        page = entry and entry["component"] == "article-page"
+        if crawler.rights_hub:
+            crawler.rights_hub.acquire(url, "read_page" if page else "fetch_file", "save")
+            crawler.catalog_request_kind = "article" if page else "attachment"
         crawler.begin_site(1)
-        staging, headers, final_url, digest, size = crawler._download_file(
-            url, data_root / "recovery-staging", delay_seconds=0.5
-        )
-        raw = staging.read_bytes()
-        staging.unlink(missing_ok=True)
+        if page:
+            raw, headers, final_url = crawler._request(url, timeout=40, delay_seconds=0.5)
+            digest, size = hashlib.sha256(raw).hexdigest(), len(raw)
+        else:
+            staging, headers, final_url, digest, size = crawler._download_file(
+                url, data_root / "recovery-staging", delay_seconds=0.5
+            )
+            raw = staging.read_bytes()
+            staging.unlink(missing_ok=True)
         if _canonical_url(final_url) != _canonical_url(url) and not _is_conac_pdf_redirect(
             version.get("source_site"),
             url,
@@ -10883,7 +11494,9 @@ def _recover_one_source(
             raise RuntimeErrorSafe(
                 "current source bytes do not match the missing historical Hub SHA; version remains pending"
             )
-        artifact = _persist_cas(data_root, raw, digest)
+        artifact = _persist_capture(
+            crawler, version.get("source_site"), url, data_root, raw, digest
+        )
         _restore_hub_blob({**version, "local_data_root": str(data_root)}, raw, hub)
         item = {
             **version,
@@ -10913,9 +11526,10 @@ def reconcile_backlog(
         "phase": "backlog" if daily_catalog_runs is None else "daily_backlog",
     }
     limit = min(MAX_RECONCILE_PAGE - 1, max(1, int(limit)))
+    ledger = _runtime_rights(config, hub)
     cursor = int(state.get("backlog_cursor") or 0)
     data_root = Path(config["data_root"]).resolve()
-    recovered = _recover_one_source(state, data_root, hub)
+    recovered = _recover_one_source(state, data_root, hub, ledger=ledger)
     pending_targets = state.setdefault("pending_target_reconciliation", {})
     # Reserve room for both a fresh Hub page and a source recovery. The remote
     # worker rejects batches above 100 and must never receive an overflow page.
@@ -10981,7 +11595,6 @@ def reconcile_backlog(
         row for row in candidate_versions if int(row["content_version_id"]) not in ambiguous_ids
     ]
 
-    pending_by_target: dict[str, list[dict[str, Any]]] = {"china": [], "overseas": []}
     keys_by_version: dict[int, dict[str, Any]] = {}
     newly_missing: list[dict[str, Any]] = []
     for version in eligible_versions:
@@ -11004,11 +11617,26 @@ def reconcile_backlog(
             state.setdefault("pending_source_recovery", {}).setdefault(recovery_key, version)
             newly_missing.append(version)
             continue
-        raw = artifact.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != version["raw_sha256"]:
-            raise RuntimeErrorSafe("AI backlog CAS object failed its exact SHA binding")
-        if version.get("blob_availability") != "present":
-            _restore_hub_blob({**version, "local_data_root": str(data_root)}, raw, hub)
+        entry = ledger.entry(version["url"]) if ledger else None
+        restore = version.get("blob_availability") != "present"
+        if entry and restore:
+            try:
+                ledger.acquire(
+                    version["url"],
+                    "read_page" if entry["component"] == "article-page" else "fetch_file",
+                    "save",
+                )
+            except RightsPending as exc:
+                pending_targets[str(version_id)] = {**version, "rights_issue": str(exc)}
+                continue
+        # For an already archived managed item _stream_target checks the actual
+        # transfer permissions before opening and verifying the CAS bytes.
+        if not entry or restore:
+            raw = artifact.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != version["raw_sha256"]:
+                raise RuntimeErrorSafe("AI backlog CAS object failed its exact SHA binding")
+            if restore:
+                _restore_hub_blob({**version, "local_data_root": str(data_root)}, raw, hub)
         item = {
             **version,
             "artifact_path": str(artifact),
@@ -11018,12 +11646,15 @@ def reconcile_backlog(
         }
         keys_by_version[version_id] = item
         state.setdefault("pending_target_reconciliation", {})[str(version_id)] = item
-        for target in pending_by_target:
-            if _target_needs_item(state, target, item):
-                pending_by_target[target].append(item)
-
     ready_errors = {}
-    for target, items in pending_by_target.items():
+    rights_reviews = []
+    for target in ("china", "overseas"):
+        _read_unknown_deliveries(
+            config, state, target, keys_by_version.values(), rights_reviews, backlog=True
+        )
+        items = [
+            item for item in keys_by_version.values() if _target_needs_item(state, target, item)
+        ]
         pending_ready = any(
             bool(state["target_acks"].get(_target_ack_key(target, item), {}).get("ready_pending"))
             for item in keys_by_version.values()
@@ -11031,15 +11662,7 @@ def reconcile_backlog(
         if not items and not pending_ready:
             continue
         for item in items:
-            key = _target_ack_key(target, item)
-            state["target_acks"].setdefault(
-                key,
-                {
-                    "status": "pending",
-                    "metadata_fingerprint": _target_metadata_fingerprint(item),
-                    "ready_pending": True,
-                },
-            )
+            _pending_target_attempt(state, target, item)
         _atomic_json(_state_path_for_data(state), state)
         try:
             reply = _stream_target(
@@ -11053,39 +11676,15 @@ def reconcile_backlog(
                     else None
                 ),
             )
-            by_version = {
-                (row.get("content_version_id"), row.get("raw_sha256")): row
-                for row in reply.get("acknowledgements") or []
-            }
+            accepted = _target_receipts(
+                state, target, keys_by_version.values(), reply, rights_reviews
+            )
             for item in keys_by_version.values():
-                ack = by_version.get((item["content_version_id"], item["raw_sha256"]))
                 key = _target_ack_key(target, item)
                 prior = state["target_acks"].get(key) or {}
                 prior_pending_ready = prior.get("ready_pending")
-                if (
-                    ack
-                    and ack.get("status") in {"written", "already_current"}
-                    and ack.get("metadata_fingerprint") == _target_metadata_fingerprint(item)
-                    and (
-                        item.get("registry_version") is None
-                        or (
-                            "source_override_key" in ack
-                            and (
-                                item.get("source_override_key") is None
-                                or bool(ack.get("source_correction_receipt_id"))
-                            )
-                            and all(
-                                ack.get(field) == item.get(field)
-                                for field in (
-                                    "source_key",
-                                    "source_override_key",
-                                    "registry_version",
-                                    "registry_sha256",
-                                )
-                            )
-                        )
-                    )
-                ):
+                if key in accepted:
+                    ack, retested = accepted[key]
                     ack_received_at = dt.datetime.now(dt.timezone.utc).isoformat()
                     first_seen = ack.get("first_seen")
                     prior_seen = (prior.get("ack") or {}).get("first_seen")
@@ -11121,6 +11720,7 @@ def reconcile_backlog(
                         "ack": ack,
                         "ack_received_at": ack_received_at,
                         **({"backlog_write": write} if write else {}),
+                        **({"rights_retested": retested} if retested else {}),
                     }
                 elif reply.get("ready_status") == "succeeded":
                     # A previous run may have committed the item's row but
@@ -11155,6 +11755,8 @@ def reconcile_backlog(
         ):
             state["pending_target_reconciliation"].pop(str(item["content_version_id"]), None)
     _publish_catalog_followups(state, config, hub)
+    if rights_reviews:
+        execution["rights_review"] = rights_reviews
     if ready_errors:
         _atomic_json(_state_path_for_data(state), state)
         return {
@@ -11490,6 +12092,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sync.add_argument("--config", type=Path, required=True)
     sync.add_argument("--json", action="store_true")
+    register = sub.add_parser(
+        "register-rights-entry", help="register one pre-approved local entry and its scope"
+    )
+    register.add_argument("--config", type=Path, required=True)
+    register.add_argument("--entry", type=Path, required=True)
+    register.add_argument("--json", action="store_true")
+    check = sub.add_parser(
+        "review-rights",
+        help="inspect one approved archived original without fetching or publishing",
+    )
+    check.add_argument("--config", type=Path, required=True)
+    check.add_argument("--url", required=True)
+    check.add_argument("--sha256", required=True)
+    check.add_argument("--recheck", action="store_true")
+    check.add_argument("--json", action="store_true")
+    sync_rights = sub.add_parser(
+        "sync-rights", help="read back private rights revision markers per target"
+    )
+    sync_rights.add_argument("--config", type=Path, required=True)
+    sync_rights.add_argument("--json", action="store_true")
     artifact = sub.add_parser(
         "read-material-original", help="verify and retrieve one exact archived original"
     )
@@ -11700,6 +12322,35 @@ def main(argv: list[str] | None = None) -> int:
             with _exclusive_lock(Path(config["state_root"]).resolve() / "runtime.lock"):
                 hub = _connection_url(Path(config["hub_connection_file"]).expanduser())
                 output = apply_content_hub_schema(hub)
+        elif args.command == "register-rights-entry":
+            config = _load_config(args.config.resolve())
+            # Membership is fixed only while this same lock protects a collection run.
+            # Restrictions and withdrawal readback never wait on the run lock.
+            with _exclusive_lock(Path(config["state_root"]).resolve() / "runtime.lock"):
+                ledger = _runtime_rights(config)
+                ledger.register(json.loads(args.entry.read_text(encoding="utf-8-sig")))
+                output = {"schema_version": 1, "registered": True}
+        elif args.command in {"review-rights", "sync-rights"}:
+            config = _load_config(args.config.resolve())
+            ledger = _runtime_rights(config)
+            if args.command == "sync-rights":
+                output = {"schema_version": 1, "targets": _sync_rights(config, ledger)}
+            else:
+                entry = ledger.entry(args.url)
+                if not entry or not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
+                    raise ValueError("an approved exact rights entry and SHA-256 are required")
+                ledger.acquire(
+                    args.url, "read_page" if entry["component"] == "article-page" else "fetch_file"
+                )
+                existing = content_hub_read_version(args.url, args.sha256, ledger.database_url)
+                if not existing or existing.get("raw_sha256") != args.sha256:
+                    raise ValueError("missing exact archived version")
+                path = _local_cas_path(Path(config["data_root"]), args.sha256)
+                raw = _verified_article_raw_bytes(
+                    {"artifact_path": path, "raw_sha256": args.sha256}
+                )
+                record = ledger.inspect(args.url, raw, recheck=args.recheck)
+                output = {key: record[key] for key in ("contract_version", "evidence")}
         elif args.command == "shadow-weekly-dates":
             from ai_actuarial.api.services.weekly_updates import shadow_weekly_dates
             from ai_actuarial.storage import Storage
@@ -11982,7 +12633,7 @@ def main(argv: list[str] | None = None) -> int:
             backlog = output.get("backlog") or {}
             failed = failed or bool(backlog.get("error") or backlog.get("ready_errors"))
             return 2 if failed else 0
-        if args.command in {"sync-dates", "sync-materials"}:
+        if args.command in {"sync-dates", "sync-materials", "sync-rights"}:
             if any(row.get("error") for row in output["targets"].values()):
                 return 2
             return (

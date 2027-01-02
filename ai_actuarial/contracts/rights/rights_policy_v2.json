@@ -1,0 +1,131 @@
+{
+  "rule_version": "rights-policy/2",
+  "contract_version": "1.0.0",
+  "basis_ref": "policy:direct-use-on-not-found@2",
+  "reviewer_ref": "project-policy-engine",
+  "schema_sha256": "bbdda43c258887e35e95cd729077659af9601260bed4fbfa1fd4199fa5b3cd32",
+  "ignore_schema_annotations": [
+    "x-not-found-without-basis"
+  ],
+  "first_access": "require_existing_site_and_entry_scope_before_request",
+  "not_found_requires": [
+    "readable_required_locations",
+    "complete_applicable_scope",
+    "successful_checks",
+    "matching_current_evidence",
+    "no_applicable_restriction"
+  ],
+  "finding_defaults": {
+    "unchecked": "pending",
+    "conflict": "pending",
+    "found": "evaluate_terms",
+    "not_found": "use_action_table"
+  },
+  "not_found_actions": [
+    {
+      "purpose": "access",
+      "actions": [
+        "read_page",
+        "fetch_file"
+      ],
+      "decision": "allow"
+    },
+    {
+      "purpose": "local_copy",
+      "actions": [
+        "save",
+        "convert",
+        "ocr"
+      ],
+      "decision": "allow"
+    },
+    {
+      "purpose": "local_ai",
+      "actions": [
+        "embed",
+        "infer"
+      ],
+      "decision": "allow"
+    },
+    {
+      "purpose": "external_ai",
+      "actions": [
+        "send_text",
+        "send_file",
+        "send_vector"
+      ],
+      "decision": "allow"
+    },
+    {
+      "purpose": "metadata",
+      "actions": [
+        "title",
+        "source_link"
+      ],
+      "decision": "allow"
+    },
+    {
+      "purpose": "summary",
+      "actions": [
+        "create_summary",
+        "publish_summary"
+      ],
+      "decision": "allow"
+    },
+    {
+      "purpose": "interpretation",
+      "actions": [
+        "create_analysis",
+        "translate",
+        "publish_analysis",
+        "publish_translation"
+      ],
+      "decision": "allow"
+    },
+    {
+      "purpose": "qa",
+      "actions": [
+        "retrieve",
+        "quote"
+      ],
+      "decision": "allow"
+    },
+    {
+      "purpose": "original",
+      "actions": [
+        "preview",
+        "download"
+      ],
+      "decision": "allow"
+    }
+  ],
+  "access_scope": "subsequent_reads_only_within_existing_access_scope",
+  "controls": {
+    "withdrawal_or_deny": "block_automatic_allow_until_explicit_scoped_release_with_new_basis",
+    "conflicting_active_records": "no_execution_until_resolved",
+    "inputs": "require_all_actual_components_and_dependencies",
+    "channel_policy": "require_independent_channel_and_role_check_before_execution",
+    "missing_or_unknown_policy": "no_automatic_allow"
+  },
+  "reuse_key": [
+    "project",
+    "source_id",
+    "component",
+    "source_language",
+    "source_version",
+    "evidence_version",
+    "rule_version",
+    "purpose",
+    "action",
+    "audience",
+    "target",
+    "language"
+  ],
+  "reuse_requires": [
+    "same_active_approval_period",
+    "no_intervening_withdrawal",
+    "current_evidence_and_scope",
+    "valid_decision",
+    "fresh_channel_check"
+  ]
+}
