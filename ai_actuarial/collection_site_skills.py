@@ -8,6 +8,23 @@ from ai_actuarial.collection_catalog import Scope
 from ai_actuarial.source_portals import SIA_FAC_URLS
 
 BODY = "//body"
+
+# Exact, separately enrolled components only. These do not change catalog Scope identity
+# or authorize visits. PDF checks always expand to every page of the observed edition.
+RIGHTS_CHECKLISTS = {
+    ("cambridge", "cambridge-core-article/1", "article-page"): (
+        "document",
+        "body",
+        "footer",
+        "fields",
+        "article",
+        "license-link",
+    ),
+    ("arxiv", "arxiv-manual/1", "article-page"): ("document", "body", "footer", "fields"),
+    ("arxiv", "arxiv-manual/1", "attachment"): ("document", "page:1"),
+    ("iaa", "synthetic-papers/1", "article-page"): ("document", "body", "footer"),
+    ("iaa", "synthetic-papers/1", "attachment"): ("document", "page:1"),
+}
 PDF = r"\.pdf$"
 # Older programmes are HTML. Do not treat ZIP/RAR code bundles as documents.
 SIA_FAC_ENTRIES = (

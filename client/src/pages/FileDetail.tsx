@@ -44,7 +44,7 @@ import {
   type ArticleInterpretation,
 } from "@/lib/article-interpretation-format";
 import { categoryDisplayName } from "@/lib/category-labels";
-import { formatPublicationDate } from "@/lib/date-format";
+import { formatPublicationDate, type PublicationReference } from "@/lib/date-format";
 import { hasCompleteLocalizedCatalogMetadata, localizedCatalogMetadata } from "@/lib/bilingual-metadata";
 
 interface FileData {
@@ -63,6 +63,7 @@ interface FileData {
   crawl_time?: string;
   last_seen?: string;
   publication_date?: string | null;
+  publication_reference?: PublicationReference | null;
   date_evidence?: Partial<Record<"cover" | "document_version" | "revision", {
     status: string;
     value?: string;
@@ -1130,6 +1131,23 @@ function FileDetailReader({ searchParams }: { searchParams: URLSearchParams }) {
                   ? <time dateTime={file.publication_date}>{formatPublicationDate(file.publication_date, lang)}</time>
                   : t("db.publication_date_unknown")}
               </MetaRow>
+              {file.publication_reference && (
+                <MetaRow label={t("db.publication_reference")} testId="text-publication-reference">
+                  <time dateTime={file.publication_reference.value}>{formatPublicationDate(file.publication_reference.value, lang)}</time>
+                  <span className="ml-2 rounded border px-1 text-xs">{t("db.publication_estimated")}</span>
+                  <div className="mt-1 text-xs text-muted-foreground">
+                    {t(`db.publication_reference_${file.publication_reference.kind}`)}
+                    {" · "}{t(`db.publication_reference_${file.publication_reference.scope}`)}
+                  </div>
+                  <a className="text-xs text-primary underline" href={file.publication_reference.source_url} target="_blank" rel="noopener noreferrer">
+                    {t("db.publication_reference_source")}
+                  </a>
+                  <div className="mt-1 break-all text-xs text-muted-foreground">
+                    {t("db.publication_reference_target_version", { version: file.publication_reference.version_id })}
+                    {" · "}{file.publication_reference.observed_version}
+                  </div>
+                </MetaRow>
+              )}
               {([
                 ["cover", "fv.cover_date"],
                 ["document_version", "fv.document_version_date"],

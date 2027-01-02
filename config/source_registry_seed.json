@@ -1,5 +1,5 @@
 {
-  "registry_version": 3,
+  "registry_version": 5,
   "sources": [
     {
       "source_key": "pending",
@@ -9,6 +9,16 @@
       "official_url": null,
       "evidence": [
         "No verified original publisher; raw provenance is retained."
+      ]
+    },
+    {
+      "source_key": "arxiv",
+      "name_zh": "arXiv 预印本",
+      "name_en": "arXiv Preprints",
+      "status": "active",
+      "official_url": "https://arxiv.org/",
+      "evidence": [
+        "https://info.arxiv.org/about/index.html"
       ]
     },
     {
@@ -296,6 +306,16 @@
     }
   ],
   "aliases": [
+    {
+      "alias_norm": "arxiv.org",
+      "alias_kind": "hostname",
+      "source_key": "arxiv",
+      "resolution_status": "verified",
+      "evidence": [
+        "https://arxiv.org/",
+        "https://info.arxiv.org/help/arxiv_identifier.html"
+      ]
+    },
     {
       "alias_norm": "cas",
       "alias_kind": "name",

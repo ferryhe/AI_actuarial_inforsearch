@@ -103,6 +103,32 @@ function makePortal(index: number) {
   };
 }
 
+it("shows manual intake on the daily timeline without a directory check", async () => {
+  const arxiv = {
+    ...portal,
+    portal_key: "arxiv",
+    title_en: "arXiv",
+    updates: [{
+      acquired_on: "2027-01-01",
+      description_zh: "按人工提供的链接收录了 1 篇论文。",
+      description_en: "Collected 1 paper from manually supplied links.",
+      manual_intake: true,
+    }],
+  };
+  state.apiGet.mockImplementation(async (path: string) => path === "/api/source-portals"
+    ? { portals: [arxiv] }
+    : { intake: { arxiv: [{
+      url: "https://arxiv.org/pdf/2612.34833v1",
+      title: "Manual paper",
+      timing: "new",
+      published_on: "2026-12-21",
+    }] } });
+  renderPortalApp("/source-portals?day=2027-01-01");
+  expect(await screen.findByText(arxiv.updates[0].description_en)).toBeInTheDocument();
+  expect(await screen.findByText("Manual paper")).toBeInTheDocument();
+  expect(screen.queryByText("source_portals.catalog_checked")).not.toBeInTheDocument();
+});
+
 beforeEach(() => {
   state.apiGet.mockReset();
   state.lang = "en";
@@ -156,6 +182,53 @@ it("collapses verified AI titles while keeping all original links available", as
   expect(disclosure).toHaveAttribute("open");
   expect(within(disclosure).getAllByRole("link")).toHaveLength(9);
   expect(within(disclosure).getByRole("link", { name: "Verified study 9" })).toHaveAttribute("href", materials[8].url);
+});
+
+it.each(["zh", "en"])("links collected daily discoveries to their local details in %s", async (language) => {
+  state.lang = language;
+  const directory = "https://www.institutdesactuaires.com/memoires";
+  const collected = `${directory}?id=1`;
+  const unavailable = `${directory}?id=2`;
+  const discoveryOnly = `${directory}?id=3`;
+  const materials = [
+    { url: collected, title: "ALBARIC L." },
+    { url: unavailable, title: "CHOUSSAT T." },
+    { url: discoveryOnly, title: "TIERNY B." },
+  ];
+  const entry = {
+    url: collected, title: "ALBARIC L.", title_zh: "寿险偿付能力预测", title_en: "Predicting life insurance solvency",
+    timing: "other", published_on: null, available: true,
+  };
+  state.apiGet.mockImplementation(async (path: string) => path === "/api/source-portals"
+    ? { portals: [{ ...portal, updates: [{ ...portal.updates[0], ai_discovery: { materials, partial: false } }] }] }
+    : { intake: { [portal.portal_key]: [entry, { ...entry, url: unavailable, available: false }] } });
+  renderPortalApp("/source-portals?day=2026-11-01");
+  await screen.findByTestId("source-daily-intake");
+  const disclosure = screen.getByTestId("source-portal-ai-details");
+  await userEvent.click(disclosure.querySelector("summary")!);
+
+  const link = within(disclosure).getByRole("link", { name: language === "zh" ? entry.title_zh : entry.title_en });
+  const detail = new URL(link.getAttribute("href")!, "http://localhost");
+  expect(detail.pathname).toBe("/file-detail");
+  expect(detail.searchParams.get("url")).toBe(collected);
+  expect(detail.searchParams.get("from")).toBe("/source-portals?day=2026-11-01");
+  expect(within(disclosure).getByRole("link", { name: "CHOUSSAT T." })).toHaveAttribute("href", unavailable);
+  expect(within(disclosure).getByRole("link", { name: "TIERNY B." })).toHaveAttribute("href", discoveryOnly);
+});
+
+it("waits for daily intake before presenting discovery links", async () => {
+  const materials = [{ url: "https://www.soa.org/report.pdf", title: "Discovered report" }];
+  const pendingIntake = new Promise<never>(() => {});
+  state.apiGet.mockImplementation((path: string) => path === "/api/source-portals"
+    ? Promise.resolve({ portals: [{
+      ...portal,
+      updates: [{ ...portal.updates[0], ai_discovery: { materials, partial: false } }],
+    }] })
+    : pendingIntake);
+  renderPortalApp("/source-portals?day=2026-11-01");
+
+  expect(await screen.findByText("source_portals.loading_intake")).toBeVisible();
+  expect(screen.queryByTestId("source-portal-ai-details")).not.toBeInTheDocument();
 });
 
 it.each(["legacy", "verified"])("keeps a long %s public summary short until expanded", async (kind) => {

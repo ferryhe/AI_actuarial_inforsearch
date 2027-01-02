@@ -23,6 +23,7 @@ from ai_actuarial.source_portals import (
     SOURCE_PORTALS,
     SOURCE_PORTALS_BY_KEY,
     SOURCE_PORTALS_BY_URL,
+    source_portal_for_observation,
 )
 from tests.postgres_helpers import uninitialized_postgres_url_for_path
 
@@ -40,11 +41,12 @@ def _database_schema(tmp_path: Path, name: str) -> tuple[str, str]:
 
 def test_catalog_urls_are_exact_runtime_site_seeds_and_aliases() -> None:
     assert SOURCE_PORTAL_URLS
-    assert len(SOURCE_PORTALS) == 30
+    monitored = [portal for portal in SOURCE_PORTALS if portal.site_ids]
+    assert len(monitored) == 30
     assert "istituto-historical-site" not in SOURCE_PORTALS_BY_KEY
     represented = {site_id for portal in SOURCE_PORTALS for site_id in portal.site_ids}
     assert set(runtime.SITES) - represented == set()
-    for portal in SOURCE_PORTALS:
+    for portal in monitored:
         assert set(portal.site_ids) <= set(runtime.SITES)
         assert portal.extraction_source_id in runtime.SITES
         site = runtime.SITES[portal.extraction_source_id]
@@ -67,6 +69,119 @@ def test_catalog_urls_are_exact_runtime_site_seeds_and_aliases() -> None:
         "soa-ai-topic-landing"
     )
     assert "https://www.actuaries.org.uk/insight/" in SOURCE_PORTAL_URLS
+
+
+@pytest.mark.parametrize(
+    ("raw_source", "source_key", "referrer"),
+    [
+        ("arxiv", "pending", "https://arxiv.org/abs/2612.34833v1"),
+        ("local_docling", "arxiv", "https://www.soa.org/research/papers/"),
+    ],
+)
+def test_arxiv_card_has_no_rotation_or_catalog_capture(raw_source, source_key, referrer) -> None:
+    from ai_actuarial.api.services.read import _source_intake_updates
+
+    portal = SOURCE_PORTALS_BY_KEY["arxiv"]
+    assert not portal.site_ids and not portal.capture_urls and portal.extraction_source_id is None
+    assert portal.url in SOURCE_PORTAL_URLS and portal.url not in SOURCE_PORTALS_BY_URL
+    assert "arxiv" not in runtime.SITES
+    assert "arxiv" not in runtime._load_flow_module().ACTIVE_SITES
+    assert source_portal_for_observation("arxiv", "") is None
+    assert source_portal_for_observation("arxiv", "http://arxiv.org/pdf/2612.34833v1") is None
+    assert source_portal_for_observation("arxiv", "https://mirror.example/pdf/2612.34833v1") is None
+    article = {
+        "url": "https://arxiv.org/pdf/2612.34833v1",
+        "source_site": raw_source,
+        "source_key": source_key,
+        "source_page_url": referrer,
+        "first_seen": "2027-01-01T15:22:23Z",
+    }
+    records = _source_intake_updates(None, {"arxiv"}, rows=iter([(article, "new", "2026-12-21")]))
+    assert records["arxiv"][0]["files"][0]["published_on"] == "2026-12-21"
+
+
+def test_arxiv_manual_intake_is_visible_on_its_eastern_day_and_in_the_week(tmp_path) -> None:
+    from ai_actuarial.api.services.read import list_source_portals, source_portal_daily_intake
+    from ai_actuarial.api.services.weekly_updates import (
+        generate_weekly_update_summary,
+        weekly_intake,
+    )
+    from ai_actuarial.source_registry import install_registry
+    from ai_actuarial.storage import Storage
+
+    db = uninitialized_postgres_url_for_path(tmp_path / "arxiv-intake.db")
+    paper = "https://arxiv.org/pdf/2612.34833v1"
+    mirror = "https://mirror.example/pdf/2612.34833v1"
+    calendar_day = dt.date(2027, 1, 1)
+    seed = Path(__file__).resolve().parents[1] / "config/source_registry_seed.json"
+    storage = Storage(db)
+    try:
+        with storage.transaction():
+            install_registry(
+                storage._conn, json.loads(seed.read_bytes()), target="test", apply=True
+            )
+        for url in (paper, mirror):
+            digest = hashlib.sha256(url.encode()).hexdigest()
+            storage.insert_file(
+                url,
+                digest,
+                "Paper title",
+                "arxiv",
+                None,
+                "paper.pdf",
+                "/tmp/paper.pdf",
+                20,
+                "application/pdf",
+                published_time="2026-12-21",
+            )
+            stamp = "2027-01-02T02:00:00+00:00"
+            storage._conn.execute(
+                "UPDATE files SET first_seen=?, last_seen=? WHERE url=?", (stamp, stamp, url)
+            )
+            if url == paper:
+                storage.upsert_catalog_item(
+                    {
+                        "url": url,
+                        "sha256": digest,
+                        "category": "AI",
+                        "summary": "Summary",
+                        "bilingual_metadata": {
+                            "hub_enrichment": {
+                                "date_facts": {
+                                    "publication_date": {
+                                        "value": "2026-12-21",
+                                        "semantic": "publication",
+                                        "precision": "day",
+                                        "evidence": "Submitted on 21 Dec 2026",
+                                    }
+                                }
+                            },
+                        },
+                    },
+                    pipeline_version="manual-intake",
+                )
+        storage._conn.commit()
+        cards = list_source_portals(db_path=db, include_collection_activity=False)["portals"]
+        [update] = next(card for card in cards if card["portal_key"] == "arxiv")["updates"]
+        assert update["acquired_on"] == calendar_day.isoformat()
+        assert update["manual_intake"] and "1 paper" in update["description_en"]
+        [entry] = source_portal_daily_intake(db_path=db, day=calendar_day)["intake"]["arxiv"]
+        assert (entry["url"], entry["published_on"]) == (paper, "2026-12-21")
+        assert source_portal_daily_intake(db_path=db, day=dt.date(2027, 1, 2)) == {"intake": {}}
+        generate_weekly_update_summary(
+            db_path=db,
+            storage=storage,
+            period_start="2026-12-28T00:00:00+00:00",
+            period_end="2027-01-04T00:00:00+00:00",
+            now=dt.datetime(2027, 1, 4, 1, tzinfo=dt.timezone.utc),
+        )
+        snapshot = storage.get_published_weekly_snapshot_for_period(
+            period_start="2026-12-28T00:00:00+00:00",
+            period_end="2027-01-04T00:00:00+00:00",
+        )
+        assert paper in {row["url"] for row, _, _ in weekly_intake(storage, snapshot)}
+    finally:
+        storage.close()
 
 
 def test_soa_ai_card_entries_and_fixed_collection_sources() -> None:
@@ -2136,6 +2251,8 @@ def test_source_portal_app_sync_and_database_role_filter(tmp_path: Path) -> None
     assert [row["url"] for row in exported] == ["https://www.soa.org/research/ai-pricing-study"]
 
     source_portals = list_source_portals(db_path=app_url)["portals"]
+    arxiv = next(item for item in source_portals if item["portal_key"] == "arxiv")
+    assert arxiv["url"] == "https://arxiv.org/" and arxiv["updates"] == []
     synced = next(item for item in source_portals if item["portal_key"] == portal.portal_key)
     assert [item["acquired_on"] for item in synced["updates"]] == ["2026-11-01", "2026-10-31"]
     assert "capture_id" not in synced["updates"][0]
@@ -2802,6 +2919,7 @@ def test_retired_cards_stay_hidden_with_persisted_rows_and_empty_fallback(
         [(old,)],
     ]
     monkeypatch.setattr(read, "Storage", lambda _: storage)
+    monkeypatch.setattr(read, "_arxiv_intake_days", lambda *_: [])
     public = read.list_source_portals(db_path="unused", include_collection_activity=False)
     keys = {card["portal_key"] for card in public["portals"]}
     assert keys == ({"custom"} if include_active else set(SOURCE_PORTALS_BY_KEY))

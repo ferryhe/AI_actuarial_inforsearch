@@ -29,6 +29,7 @@ from ai_actuarial.publication_date_hub import (
     backfill_original_dates,
     date_projection_page,
     register_operator_publication_date,
+    register_publication_references,
 )
 from ai_actuarial.publication_date_site import apply_date_projection, site_file_date_projection
 from ai_actuarial.publication_dates import (
@@ -2623,6 +2624,20 @@ def test_citation_meta_requires_own_bibliographic_subject(
     )
 
 
+def test_cambridge_online_byline_is_publication_evidence_for_its_article():
+    url = "https://www.cambridge.org/core/journals/annals/article/report/" + "A" * 32
+    byline = "Published online by Cambridge University Press: <strong>29 December 2026</strong>"
+    for page, body, expected in (
+        (url, f'<div class="row published-date"><p>{byline}</p></div>', "2026-12-29"),
+        (url, f'<div class="row published-date" hidden><p>{byline}</p></div>', None),
+        (url, f"<p>{byline}</p>", None),
+        (URL, f'<div class="row published-date"><p>{byline}</p></div>', None),
+    ):
+        result = extract_original_dates(_html(body, url=page), page, TITLE)
+        publication = date_decision(result["evidence"], result["reason"])["publication"]
+        assert publication.get("value") == expected
+
+
 def test_pending_dates_can_be_traversed_past_newer_successful_deliveries(site_with_dates):
     storage, _, capture, sync = site_with_dates
     first_missing = capture(URL + "first-missing/", "2026-11-08")[1]["content_version_id"]
@@ -3223,6 +3238,38 @@ def _cover(title, *lines, language="en"):
 
 
 @pytest.mark.parametrize(
+    ("url", "title", "expected"),
+    [
+        ("https://arxiv.org/pdf/2612.45556v1", TITLE, "2026-12-28"),
+        ("https://arxiv.org/pdf/2612.45556v1.pdf", TITLE, "2026-12-28"),
+        ("https://arxiv.org/pdf/2612.45556v2", TITLE, None),
+        ("https://arxiv.org/pdf/2612.45557v1", TITLE, None),
+        ("https://example.org/pdf/2612.45556v1", TITLE, None),
+        ("https://arxiv.org/pdf/2612.45556v1", "A different paper", None),
+    ],
+)
+def test_arxiv_first_page_stamp_requires_the_exact_first_version(url, title, expected):
+    original = _cover(TITLE, TITLE, "December 30, 2026", "arXiv:2612.45556v1  [cs.AI]  28 Dec 2026")
+    result = extract_original_dates(original, url, title)
+    publication = date_decision(result["evidence"], result["reason"])["publication"]
+    assert publication.get("value") == expected
+
+
+@pytest.mark.parametrize(
+    ("nearby", "status", "value"),
+    [
+        ("January 2027", "verified", "2026-12-28"),
+        ("Published: January 2, 2027", "pending", None),
+    ],
+)
+def test_arxiv_stamp_takes_precedence_only_over_inferred_dates(nearby, status, value):
+    raw = _cover(TITLE, TITLE, nearby, "arXiv:2612.45556v1 [cs.AI] 28 Dec 2026")
+    result = extract_original_dates(raw, "https://arxiv.org/pdf/2612.45556v1", TITLE)
+    publication = date_decision(result["evidence"], result["reason"])["publication"]
+    assert (publication["status"], publication.get("value")) == (status, value)
+
+
+@pytest.mark.parametrize(
     ("lines", "value", "reason"),
     [
         ((TITLE, "March 2022"), "2022-03", None),
@@ -3761,6 +3808,62 @@ def test_material_order_uses_verified_dates_across_pages(site_with_dates):
         )["files"][0]["url"]
         == URL + "old"
     )
+
+
+def test_reference_date_is_display_only_and_bound_to_snapshot_version(site_with_dates, tmp_path):
+    storage, db, capture, sync = site_with_dates
+    hub_db = _database(tmp_path, "dates-hub")
+    options = {"database_url": hub_db, "schema": _schema(hub_db)}
+    raw, receipt = capture(URL, "Unknown")
+    _write_original(storage, URL, raw, receipt, V1_SEEN)
+    before = sync()["date_revision"]
+    snapshot = generate_weekly_update_summary(db_path=db, storage=storage, **WEEK, now=WEEK_CLOSE)
+    identity = {
+        "url": URL,
+        "sha256": receipt["raw_sha256"],
+        "version_id": receipt["content_version_id"],
+    }
+    reference = {
+        "value": "2026-11-20",
+        "kind": "observed_public",
+        "scope": "exact_version",
+        "source_url": URL,
+        "observation": "archived public response",
+        "observed_version": receipt["raw_sha256"],
+    }
+    rows = [(identity, reference)]
+    assert register_publication_references(tmp_path / "hub", rows, **options) == [
+        identity["version_id"]
+    ]
+    assert register_publication_references(tmp_path / "hub", rows, **options) == []
+    backfill_original_dates(
+        tmp_path / "hub", version_ids=[identity["version_id"]], apply=True, **options
+    )
+    assert sync(after=before)["date_revision"] == before + 1
+
+    detail = get_file_detail(db_path=db, url=URL)
+    assert detail["publication_date"] is None
+    assert detail["publication_reference"] == {**reference, "version_id": identity["version_id"]}
+    direct, _ = storage.query_files_with_catalog(published_time_from="2026-11-01T00:00:00Z")
+    assert not direct
+    published = get_weekly_update_summary_files(
+        db_path=db, snapshot_id=snapshot["id"], published_only=True
+    )
+    assert [
+        (row["url"], row["published_time"], row["publication_reference"]["value"])
+        for row in published["files"]
+    ] == [(URL, None, reference["value"])]
+    frozen = storage.get_weekly_snapshot(snapshot_id=snapshot["id"])["metadata"][
+        "weekly_original_dates_v1"
+    ]
+    assert frozen[URL]["published_time"] is None
+
+    updated_raw, updated = capture(URL, "2026-11-26")
+    _write_original(storage, URL, updated_raw, updated, V2_SEEN)
+    sync(after=before + 1)
+    newer = get_file_detail(db_path=db, url=URL)
+    assert newer["publication_date"] == "2026-11-26"
+    assert newer["publication_reference"] is None
 
 
 def test_publication_order_uses_reviewed_catalog_dates_before_date_replay(

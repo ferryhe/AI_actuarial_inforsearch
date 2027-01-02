@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from .rights_site import RightsPending, require, require_original
 from .shared_runtime import get_categories_config_path
 from .storage import Storage
 from .utils import load_category_config
@@ -302,7 +303,9 @@ def _cache_dir() -> Path:
     return p
 
 
-def _cache_key(path: Path, max_chars: int, extractor_version: str) -> str:
+def _cache_key(path: Path, max_chars: int, extractor_version: str, sha=None) -> str:
+    if sha:
+        return hashlib.sha256(f"{sha}|{max_chars}|{extractor_version}".encode()).hexdigest()
     # Keyed by absolute path + size + mtime + max_chars + extractor version
     try:
         st = path.stat()
@@ -411,10 +414,10 @@ def _read_pdf_marker(path: Path, max_chars: int) -> str:
     return _trim_semantic(text, max_chars)
 
 
-def _read_pdf(path: Path, max_chars: int) -> str:
+def _read_pdf(path: Path, max_chars: int, sha=None, check_ocr=None) -> str:
     # Extraction version string: changes when you change logic
     extractor_version = "pdf_v2_fast_plus_marker_fallback"
-    key = _cache_key(path, max_chars, extractor_version)
+    key = _cache_key(path, max_chars, extractor_version, sha)
     cached = _read_cache(path, key)
     if cached is not None:
         return cached
@@ -423,6 +426,8 @@ def _read_pdf(path: Path, max_chars: int) -> str:
     text = _read_pdf_fast(path, max_chars, max_pages=max_pages)
 
     if _looks_bad(text) and os.getenv("PDF_USE_MARKER") == "1":
+        if check_ocr:
+            check_ocr()
         try:
             text = _read_pdf_marker(path, max_chars)
         except Exception:
@@ -433,11 +438,11 @@ def _read_pdf(path: Path, max_chars: int) -> str:
     return text
 
 
-def _read_docx(path: Path, max_chars: int) -> str:
+def _read_docx(path: Path, max_chars: int, sha=None) -> str:
     import docx
 
     extractor_version = "docx_v2_para_plus_tables"
-    key = _cache_key(path, max_chars, extractor_version)
+    key = _cache_key(path, max_chars, extractor_version, sha)
     cached = _read_cache(path, key)
     if cached is not None:
         return cached
@@ -464,11 +469,11 @@ def _read_docx(path: Path, max_chars: int) -> str:
     return text
 
 
-def _read_pptx(path: Path, max_chars: int) -> str:
+def _read_pptx(path: Path, max_chars: int, sha=None) -> str:
     from pptx import Presentation
 
     extractor_version = "pptx_v2_slide_boundaries"
-    key = _cache_key(path, max_chars, extractor_version)
+    key = _cache_key(path, max_chars, extractor_version, sha)
     cached = _read_cache(path, key)
     if cached is not None:
         return cached
@@ -499,7 +504,7 @@ def _read_pptx(path: Path, max_chars: int) -> str:
     return text
 
 
-def extract_text(path: Path, max_chars: int = 20000) -> str:
+def extract_text(path: Path, max_chars: int = 20000, *, sha=None, check_ocr=None) -> str:
     """Extract text for lightweight keyword/category + heuristic summary.
 
     Notes:
@@ -512,21 +517,25 @@ def extract_text(path: Path, max_chars: int = 20000) -> str:
     kind = detect_kind(path)
     if kind == "pdf":
         try:
-            return _read_pdf(path, max_chars)
+            return _read_pdf(path, max_chars, sha, check_ocr)
+        except RightsPending:
+            raise
         except Exception as e:
             raise ValueError(f"corrupt pdf ({kind}): {path} ({type(e).__name__}: {e})") from e
     if kind == "html":
         return _read_html(path, max_chars)
     if kind in {"jpeg", "png"}:
+        if check_ocr:
+            check_ocr()
         return _read_image_ocr(path, max_chars, kind)
     if kind == "txt":
         return _read_txt(path, max_chars)
 
     suffix = path.suffix.lower()
     if suffix == ".docx":
-        return _read_docx(path, max_chars)
+        return _read_docx(path, max_chars, sha)
     if suffix == ".pptx":
-        return _read_pptx(path, max_chars)
+        return _read_pptx(path, max_chars, sha)
     raise ValueError(f"unsupported file type ({kind}): {path}")
 
 
@@ -722,12 +731,35 @@ def categorize(title: str | None, text: str, keywords: list[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def extract_catalog_source(
+    storage, row, path, *, actions=("convert", "title", "infer", "create_summary"), max_chars=None
+):
+    url, sha = row["url"], row.get("sha256")
+    options = {} if max_chars is None else {"max_chars": max_chars}
+    if require_original(storage, url, sha, path, actions):
+        options.update(
+            sha=sha,
+            check_ocr=lambda: require(storage, [(url, sha)], ["ocr"]),
+        )
+    return extract_text(path, **options)
+
+
+def _report_pending(row, exc, pending):
+    from .task_item_errors import make_item_error
+
+    item = make_item_error("catalog", "rights_review", row["url"])
+    logger.warning("%s %s version=%s", exc, item["object_id"], row.get("sha256"))
+    if pending is not None:
+        pending.append(item)
+
+
 def build_catalog(
     storage: Storage,
     site_filter: str | None,
     limit: int,
     ai_only: bool = False,
     offset: int = 0,
+    rights_pending: list | None = None,
 ) -> list[CatalogItem]:
     rows = storage.iter_files(
         site_filter=site_filter,
@@ -748,7 +780,10 @@ def build_catalog(
         if not path:
             continue
         try:
-            text = extract_text(Path(path))
+            text = extract_catalog_source(storage, row, Path(path))
+        except RightsPending as exc:
+            _report_pending(row, exc, rights_pending)
+            continue
         except Exception:
             continue
         if not text:
@@ -792,6 +827,7 @@ def build_catalog_incremental(
     pipeline_version: str | None = None,
     retry_errors: bool = False,
     batch_size: int = 50,
+    rights_pending: list | None = None,
 ) -> list[dict]:
     effective_version = pipeline_version or CATALOG_VERSION
     rows = storage.iter_files(
@@ -826,7 +862,7 @@ def build_catalog_incremental(
                     skipped += 1
                     continue
                 try:
-                    text = extract_text(Path(path))
+                    text = extract_catalog_source(storage, row, Path(path))
                     if not text:
                         # Keep existing skip behavior for empty extraction results.
                         skipped += 1
@@ -859,6 +895,9 @@ def build_catalog_incremental(
                     )
                     results.append(item)
                     processed += 1
+                except RightsPending as exc:
+                    _report_pending(row, exc, rights_pending)
+                    errors += 1
                 except Exception as e:
                     ts = storage.now()
                     storage.upsert_catalog_item(

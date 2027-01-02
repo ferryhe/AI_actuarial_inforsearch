@@ -1,3 +1,12 @@
+export interface PublicationReference {
+  value: string;
+  kind: "observed_public" | "public_by";
+  scope: "exact_version" | "related_copy" | "prior_page";
+  source_url: string;
+  observed_version: string;
+  version_id: number;
+}
+
 function parseDateTime(value: string | null | undefined, assumeUtcForNaive = false): Date | null {
   if (!value) return null;
   const normalized = assumeUtcForNaive && !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? `${value}Z` : value;

@@ -58,7 +58,9 @@ export function WeeklyIntakeList({ snapshot, lang, t }: WeeklyIntakeListProps) {
     const receipt = receipts.get(key);
     const readable = members.filter((member) => member.file_available !== false);
     const file = readable.find((item) => item.url === receipt?.url) ?? readable[0] ?? members[0];
-    return { file, timing: receipt?.timing ?? file.intake_timing ?? "other", original: !materialByUrl.has(file.url) };
+    const timing = file.publication_reference && file.intake_timing === "new" && receipt?.timing === "other"
+      ? "new" : receipt?.timing ?? file.intake_timing ?? "other";
+    return { file, timing, original: !materialByUrl.has(file.url) };
   });
   const end = Date.parse(snapshot.period_end);
   const lastDay = Number.isFinite(end) ? new Date(end - 1) : null;
@@ -80,6 +82,10 @@ export function WeeklyIntakeList({ snapshot, lang, t }: WeeklyIntakeListProps) {
       )}
       {timings.map((timing) => {
         const items = entries.filter((entry) => entry.timing === timing);
+        if (timing === "new" && items.some(({ file }) => file.publication_reference)) {
+          const date = (file: WeeklySnapshotFile) => file.published_time || file.publication_reference?.value || "";
+          items.sort((a, b) => date(b.file).localeCompare(date(a.file)));
+        }
         if (!items.length) return null;
         return (
           <details key={timing} open={timing === "new"} className="min-w-0 rounded-xl border border-border bg-card">
@@ -98,7 +104,12 @@ export function WeeklyIntakeList({ snapshot, lang, t }: WeeklyIntakeListProps) {
                     {file.file_available === false ? title : (
                       <Link className="text-primary underline underline-offset-2" href={buildFileDetailPath(file.url, "/weekly")}>{title}</Link>
                     )}
-                    {file.published_time && <span className="ml-2 text-xs text-muted-foreground">{file.published_time}</span>}
+                    {(file.published_time || file.publication_reference) && (
+                      <span className="ml-2 text-xs text-muted-foreground">
+                        {file.published_time || file.publication_reference?.value}
+                        {!file.published_time && <> <span className="ml-1 rounded border px-1">{t("db.publication_estimated")}</span></>}
+                      </span>
+                    )}
                     {original && <span className="ml-2 text-xs text-muted-foreground">{t("weekly.reader_original")}</span>}
                   </li>
                 );

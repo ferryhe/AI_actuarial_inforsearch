@@ -36,6 +36,18 @@ AGENTIC_READY_PUBLICATION_PROFILES = frozenset({"general", "regulation", "formul
 MAX_EMBEDDING_VECTOR_JSON_BYTES = 2_000_000
 _VISIBLE_SOURCE_FILE = "f.local_path IS NOT NULL AND f.local_path != '' AND f.deleted_at IS NULL"
 
+# Preserve date-only imports. Interpret offset-free timestamps as UTC.
+EASTERN_FILE_INTAKE_DATE_SQL = """
+CASE WHEN f.first_seen ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}'
+          AND ai_julianday(f.first_seen) IS NOT NULL THEN
+    CASE WHEN length(f.first_seen) = 10 THEN f.first_seen::date
+         WHEN substring(f.first_seen from 11) ~* '(z|[+-][0-9]{2}(:?[0-9]{2})?)$'
+         THEN (f.first_seen::timestamptz AT TIME ZONE 'America/New_York')::date
+         ELSE (f.first_seen::timestamp AT TIME ZONE 'UTC' AT TIME ZONE 'America/New_York')::date
+    END
+END
+"""
+
 
 def agentic_ready_publication_matches_scope(
     publication: Any,
@@ -2941,13 +2953,13 @@ class Storage:
     def get_catalog_items_for_recategory(self) -> list[dict]:
         """Enumerate cataloged items for re-categorization.
 
-        Returns one dict per ``status='ok'`` item with ``file_url``, ``summary``,
+        Returns one dict per ``status='ok'`` item with ``file_url``, ``source_sha256``, ``summary``,
         ``keywords`` (parsed list), ``category`` (raw semicolon-separated string),
         and ``title`` (from ``files`` when present). Intended for the recategory
         task, which only touches category and never re-generates summary/keywords.
         """
         rows = self._conn.execute("""
-            SELECT c.file_url, c.summary, c.keywords, c.category, f.title
+            SELECT c.file_url, c.summary, c.keywords, c.category, f.title, c.sha256
             FROM catalog_items c
             LEFT JOIN files f ON f.url = c.file_url
             WHERE c.status = 'ok'
@@ -2969,6 +2981,7 @@ class Storage:
                     "keywords": keywords,
                     "category": row[3] or "",
                     "title": row[4] or "",
+                    "source_sha256": row[5],
                 }
             )
         return items
@@ -3205,6 +3218,7 @@ class Storage:
         published_time_before: str | None = None,
         snapshot_id: str = "",
         exclude_urls: Iterable[str] = (),
+        only_urls: list[str] | None = None,
         material_view: bool = False,
         allow_material_markdown: bool = True,
         include_publication_date: bool = False,
@@ -3229,6 +3243,7 @@ class Storage:
             published_time_from: Inclusive UTC-date boundary for verified day-precision publication
             published_time_before: Exclusive UTC-date boundary for verified day-precision publication
             snapshot_id: Restrict rows to immutable weekly snapshot membership
+            only_urls: Restrict rows to these exact URLs
             version_first_seen: Use the current exact version's intake timestamp for original rows
 
         Returns:
@@ -3279,6 +3294,9 @@ class Storage:
         if exclusion:
             filters.append(exclusion)
             params.extend(excluded)
+        if only_urls is not None:
+            filters.append(f"{snapshot_url} = ANY(?)")
+            params.append(only_urls)
 
         if not include_deleted:
             if snapshot_id:
@@ -3545,10 +3563,11 @@ class Storage:
             files.append(file_dict)
 
         if publication_query or material_view or include_publication_date:
-            from .publication_date_site import site_file_date_projection
+            from .publication_date_site import publication_references, site_file_date_projection
             from .publication_dates import reviewed_catalog_publication_date
 
             date_urls = set()
+            references = {}
             if files and not self._schema_only and self._conn.table_exists("original_date_events"):
                 date_urls = {
                     url
@@ -3557,6 +3576,8 @@ class Storage:
                         (list({row["url"] for row in files}),),
                     ).fetchall()
                 } | introduction_urls
+                if date_urls and not snapshot_id:
+                    references = publication_references(self, date_urls)
             for row in files:
                 dates = (
                     site_file_date_projection(self, row, material=material_view)
@@ -3578,6 +3599,10 @@ class Storage:
                     and not row["deleted_at"]
                 ):
                     row["publication_date"] = reviewed_catalog_publication_date(row)
+                if not row["publication_date"] and row["local_path"] and not row["deleted_at"]:
+                    reference = references.get((row["url"], row["sha256"]))
+                    if reference:
+                        row["publication_reference"] = reference
 
         if publication_window:
             start = self._parse_iso_to_utc(published_time_from)
@@ -3591,10 +3616,16 @@ class Storage:
                 and (end is None or value < end.date().isoformat())
             ]
         if publication_order:
-            dated = [row for row in files if row["publication_date"]]
+
+            def display_date(row):
+                return row["publication_date"] or row.get("publication_reference", {}).get(
+                    "value", ""
+                )
+
+            dated = [row for row in files if display_date(row)]
             # ISO year, year-month and day strings compare in calendar order without padding.
-            dated.sort(key=lambda row: row["publication_date"], reverse=direction == "DESC")
-            files = dated + [row for row in files if not row["publication_date"]]
+            dated.sort(key=display_date, reverse=direction == "DESC")
+            files = dated + [row for row in files if not display_date(row)]
         if publication_query:
             total = len(files)
             files = files[offset : offset + limit if limit is not None else None]

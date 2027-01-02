@@ -7,6 +7,7 @@ from contextlib import closing
 from psycopg2.extras import DictCursor, Json
 
 from . import content_hub as hub
+from .publication_date_site import validate_publication_reference
 from .publication_dates import (
     date_decision,
     normalize_date,
@@ -80,15 +81,21 @@ def _lock_date_events(cursor, schema):
     )
 
 
+def _keep_reviewed_dates(finding, prior):
+    return {
+        **{
+            key: prior[key]
+            for key in ("operator_publication_date", "publication_reference")
+            if prior and key in prior
+        },
+        **finding,
+    }
+
+
 def _append(cursor, finding):
     version_id = finding["source_version"]["version_id"]
     prior = _latest(cursor, version_id)
-    if (
-        prior
-        and "operator_publication_date" not in finding
-        and "operator_publication_date" in prior
-    ):
-        finding = {**finding, "operator_publication_date": prior["operator_publication_date"]}
+    finding = _keep_reviewed_dates(finding, prior)
     if prior == finding:
         return False
     cursor.execute(
@@ -108,6 +115,38 @@ def capture_original_dates(cursor, schema, version_id, url, sha256, raw):
 
 def original_date_record(cursor, version_id):
     return _latest(cursor, version_id)
+
+
+def register_publication_references(root, records, *, database_url=None, schema=hub.HUB_SCHEMA):
+    """Append reviewed references for a batch of exact originals in one transaction."""
+    changed = []
+    with (
+        closing(hub._connect(database_url)) as connection,
+        connection.cursor(cursor_factory=DictCursor) as cursor,
+    ):
+        hub._require_current_schema(cursor, hub._validate_schema(schema))
+        _lock_date_events(cursor, schema)
+        for identity, reference in records:
+            validate_publication_reference(reference)
+            version = _version(cursor, identity)
+            raw, status = _read_raw(root, version)
+            if (
+                not version
+                or version["version_id"] != identity["version_id"]
+                or status != "verified"
+            ):
+                raise ValueError(
+                    f"exact original could not be verified for {identity['version_id']}"
+                )
+            finding = _latest(cursor, version["version_id"]) or _plan(
+                cursor, version["version_id"], identity["url"], identity["sha256"], raw, status
+            )
+            if finding["source_version"] != identity:
+                raise ValueError("reference does not match the archived date event")
+            if _append(cursor, {**finding, "publication_reference": reference}):
+                changed.append(version["version_id"])
+        connection.commit()
+    return changed
 
 
 def register_operator_publication_date(
@@ -246,8 +285,7 @@ def backfill_original_dates(
             prior = _latest(cursor, version_id)
             if raw is None and prior and prior["extraction"]["kind"] in {"html", "pdf"}:
                 finding = prior
-            if prior and "operator_publication_date" in prior:
-                finding["operator_publication_date"] = prior["operator_publication_date"]
+            finding = _keep_reviewed_dates(finding, prior)
             before = _date_fingerprint(prior)
             candidate = _date_fingerprint(finding)
             disposition = "kept" if prior == finding else "changed"

@@ -78,6 +78,10 @@ class FileCollector(BaseCollector):
                     items_found += 1
 
                     # Calculate SHA256
+                    from ..rights_site import acquisition
+
+                    url = f"file://{source_path}"
+                    acquisition(self.storage, url, ["fetch_file", "save"])
                     sha256 = self._calculate_sha256(source_path)
 
                     # Check if hash already exists in DB
@@ -107,6 +111,7 @@ class FileCollector(BaseCollector):
 
                     # Handle filename conflicts
                     target_path = self._get_unique_path(target_dir, source_path.name)
+                    acquisition(self.storage, url, ["save"], raw=source_path)
                     shutil.copy2(source_path, target_path)
 
                     # Add to database
@@ -120,7 +125,7 @@ class FileCollector(BaseCollector):
                         rel_path = str(target_resolved)
 
                     self.storage.insert_file(
-                        url=f"file://{source_path}",
+                        url=url,
                         sha256=sha256,
                         title=source_path.stem,
                         source_site="Local Import",  # Standardized name

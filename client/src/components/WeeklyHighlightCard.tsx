@@ -44,7 +44,9 @@ function WeeklyArticleCard({ file, index, lang, t, onOpenFile }: WeeklyArticleCa
   const category = normalizePublicCategory(metadata.category);
   const keywords = metadata.keywords;
   const summary = normalizePublicMetadataText(metadata.summary);
-  const displayDate = file.published_time || file.first_seen;
+  const estimate = !file.published_time ? file.publication_reference : null;
+  const publicationDate = file.published_time || estimate?.value;
+  const displayDate = publicationDate || file.first_seen;
   const utcIso = formatUtcIso(displayDate);
 
   return (
@@ -60,10 +62,11 @@ function WeeklyArticleCard({ file, index, lang, t, onOpenFile }: WeeklyArticleCa
         </span>
         <time
           className="text-xs text-muted-foreground whitespace-nowrap"
-          dateTime={file.published_time || utcIso || undefined}
-          title={file.published_time || (utcIso ? `${utcIso} (UTC)` : undefined)}
+          dateTime={publicationDate || utcIso || undefined}
+          title={publicationDate || (utcIso ? `${utcIso} (UTC)` : undefined)}
         >
           {formatWeeklyShortDate(displayDate, lang)}
+          {estimate && <> <span className="ml-1 rounded border px-1">{t("db.publication_estimated")}</span></>}
         </time>
       </span>
       {category ? (
