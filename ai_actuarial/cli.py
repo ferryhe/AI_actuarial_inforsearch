@@ -371,6 +371,7 @@ def cmd_catalog(args: argparse.Namespace) -> int:
     finally:
         guard_storage.close()
 
+    rights_pending = []
     if args.legacy:
         # Legacy mode: full rewrite to JSON
         storage = Storage(db_path, data_root=resolve_data_root(cfg))
@@ -380,6 +381,7 @@ def cmd_catalog(args: argparse.Namespace) -> int:
             limit=args.limit,
             offset=args.offset,
             ai_only=args.ai_only,
+            rights_pending=rights_pending,
         )
         storage.close()
 
@@ -396,7 +398,7 @@ def cmd_catalog(args: argparse.Namespace) -> int:
             json.dump(existing, f, ensure_ascii=False, indent=2)
         write_catalog_md(out_md, items, append=args.append)
         logger.info(f"[legacy] Catalog items: {len(items)}")
-        return 0
+        return int(bool(rights_pending))
 
     if args.legacy_incremental:
         out_jsonl = resolve_data_path(args.output_jsonl, data_root=resolve_data_root(cfg))
@@ -419,6 +421,9 @@ def cmd_catalog(args: argparse.Namespace) -> int:
             f"written={stats['written']} skipped_ai={stats['skipped_ai']} "
             f"errors={stats['errors']} (missing_files={stats.get('missing_files', 0)})"
         )
+        if stats.get("rights_pending"):
+            logger.warning("Catalog rights_review pending: %d", stats["rights_pending"])
+            return 1
         return 0
 
     # Storage-backed incremental mode (default)
@@ -431,6 +436,7 @@ def cmd_catalog(args: argparse.Namespace) -> int:
         ai_only=args.ai_only,
         pipeline_version=args.version,
         retry_errors=args.retry_errors,
+        rights_pending=rights_pending,
     )
     storage.close()
 
@@ -452,7 +458,7 @@ def cmd_catalog(args: argparse.Namespace) -> int:
     ]
     write_catalog_md(out_md, md_items, append=True)
     logger.info(f"[incremental] Catalog items: {len(items)}")
-    return 0
+    return int(bool(rights_pending))
 
 
 def cmd_schema(args: argparse.Namespace) -> int:

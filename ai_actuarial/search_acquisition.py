@@ -34,6 +34,7 @@ _ALLOWED_SUBREASONS = {
     "redirect",
     "content_type",
     "network",
+    "rights_review",
     "storage",
     "stopped",
     "timeout",

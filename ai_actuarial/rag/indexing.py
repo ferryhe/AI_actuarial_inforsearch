@@ -312,6 +312,9 @@ class IndexingPipeline:
         """
         try:
             # Get markdown content
+            from ai_actuarial.rights_site import require
+
+            managed = require(self.storage, [(file_url, None)], ["embed"])
             markdown_data = self.storage.get_file_markdown(file_url)
             if not markdown_data or not markdown_data.get("markdown_content"):
                 return {"success": False, "error": "No markdown content found", "chunk_count": 0}
@@ -328,6 +331,12 @@ class IndexingPipeline:
                 self.storage.get_file_with_catalog(file_url),
                 hashlib.sha256(markdown_content.encode()).hexdigest(),
             )
+            if managed and not original:
+                return {
+                    "success": False,
+                    "error": "rights_review: unbound original",
+                    "chunk_count": 0,
+                }
             # Chunk the markdown
             metadata = {
                 "file_url": file_url,
@@ -343,6 +352,21 @@ class IndexingPipeline:
 
             # Generate embeddings
             chunk_texts = [chunk.content for chunk in chunks]
+            provider = getattr(self.embedding_generator, "provider", None)
+            if managed:
+                inputs = [(file_url, original["raw_sha256"])]
+                require(self.storage, inputs, ["embed"])
+                if provider != "local":
+                    require(
+                        self.storage,
+                        inputs,
+                        ["send_text"],
+                        target=provider or "unknown",
+                        base_url=getattr(
+                            getattr(self.embedding_generator, "config", None), "api_base_url", None
+                        )
+                        or "",
+                    )
             embeddings = self.embedding_generator.generate_embeddings(chunk_texts)
 
             if len(embeddings) != len(chunks):

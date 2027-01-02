@@ -226,11 +226,15 @@ def record_site_version(storage, local, version_id, *, first_seen):
 
 
 def _catalog_version(storage, url, sha):
-    row = storage._conn.execute(
-        "SELECT NULLIF(bilingual_metadata_json, '')::jsonb #> '{hub_enrichment,content_version_id}' "
-        "FROM catalog_items WHERE file_url = ? AND sha256 = ?",
-        (url, sha),
-    ).fetchone()
+    row = (
+        getattr(storage, "_conn", storage)
+        .execute(
+            "SELECT NULLIF(bilingual_metadata_json, '')::jsonb #> '{hub_enrichment,content_version_id}' "
+            "FROM catalog_items WHERE file_url = ? AND sha256 = ?",
+            (url, sha),
+        )
+        .fetchone()
+    )
     return row[0] if row else None
 
 
@@ -663,14 +667,18 @@ def has_bound_hub_original(storage, url, sha, enrichment):
         or _catalog_version(storage, url, sha) != version
     ):
         return False
-    saved = storage._conn.execute(
-        "SELECT 1 FROM report_material_versions local "
-        "WHERE local.url = ? AND local.sha256 = ? AND local.version_id = ? "
-        "AND NOT EXISTS (SELECT 1 FROM report_material_binding_evidence expected "
-        "WHERE expected.version_id = local.version_id "
-        "AND (expected.status = 'conflict' OR (expected.url, expected.sha256) <> (local.url, local.sha256)))",
-        (url, sha, version),
-    ).fetchone()
+    saved = (
+        getattr(storage, "_conn", storage)
+        .execute(
+            "SELECT 1 FROM report_material_versions local "
+            "WHERE local.url = ? AND local.sha256 = ? AND local.version_id = ? "
+            "AND NOT EXISTS (SELECT 1 FROM report_material_binding_evidence expected "
+            "WHERE expected.version_id = local.version_id "
+            "AND (expected.status = 'conflict' OR (expected.url, expected.sha256) <> (local.url, local.sha256)))",
+            (url, sha, version),
+        )
+        .fetchone()
+    )
     return bool(saved)
 
 

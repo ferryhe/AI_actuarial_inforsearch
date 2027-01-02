@@ -349,8 +349,12 @@ class WebPageCollector(BaseCollector):
             Dict with file metadata on success, or ``None`` if collection
             should be skipped.
         """
+        from ..rights_site import RightsPending, before_page_save, page_content_inputs
+
         try:
             raw_bytes, headers, final_url = self._fetch_html(url)
+        except RightsPending:
+            raise
         except Exception as exc:
             logger.warning("Failed to fetch %s: %s", url, exc)
             return None
@@ -361,6 +365,7 @@ class WebPageCollector(BaseCollector):
             logger.debug("Skipping non-HTML URL %s (content-type: %s)", url, content_type)
             return None
 
+        inputs = page_content_inputs(self.storage, url, final_url, raw_bytes)
         html = raw_bytes.decode("utf-8", errors="ignore")
         title, published_time = extract_metadata(html, final_url)
 
@@ -389,6 +394,7 @@ class WebPageCollector(BaseCollector):
             return None
 
         # Save to disk
+        before_page_save(self.storage, inputs)
         target_path = self._save_content(final_url, text_content, config.name)
         bytes_size = len(text_content.encode("utf-8"))
 

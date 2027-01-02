@@ -31,6 +31,7 @@ from typing import Any, Callable
 from ai_actuarial.catalog_llm import confirm_category_for_summary
 from ai_actuarial.shared_runtime import get_categories_config_path
 from ai_actuarial.storage import Storage, _split_visible_categories
+from ai_actuarial.task_item_errors import ITEM_ERROR_LIMIT, make_item_error
 from ai_actuarial.utils import load_category_config
 
 MAX_CATEGORIES_PER_ITEM = 3
@@ -173,6 +174,8 @@ def _add_category_to_items(
     terms: list[str],
     progress_callback: Callable[[int, int, str], None] | None = None,
     stop_check: Callable[[], bool] | None = None,
+    *,
+    pending_urls: set[str] | None = None,
 ) -> int:
     """Pre-filter by keywords, confirm via LLM from summary, then append."""
     items = storage.get_catalog_items_for_recategory()
@@ -197,12 +200,22 @@ def _add_category_to_items(
         non_other = [c for c in cats if c != _FALLBACK_CATEGORY]
         if len(non_other) >= MAX_CATEGORIES_PER_ITEM:
             continue  # full: skip (removal phase already freed slots where relevant)
-        if confirm_category_for_summary(
-            summary=item["summary"],
-            candidate_category=category,
-            category_terms=terms,
-            storage=storage,
-        ):
+        from .rights_site import RightsPending
+
+        try:
+            confirmed = confirm_category_for_summary(
+                summary=item["summary"],
+                candidate_category=category,
+                category_terms=terms,
+                storage=storage,
+                file_url=item["file_url"],
+                source_sha256=item.get("source_sha256"),
+            )
+        except RightsPending:
+            if pending_urls is not None:
+                pending_urls.add(item["file_url"])
+            continue
+        if confirmed:
             new_cats = non_other + [category]
             storage.update_catalog_item_category(
                 item["file_url"], "; ".join(new_cats[:MAX_CATEGORIES_PER_ITEM])
@@ -255,6 +268,7 @@ def apply_recategory(
             break
 
     added_counts: dict[str, int] = {}
+    pending_urls = set()
     if not stopped:
         for category in sorted(added):
             added_counts[category] = _add_category_to_items(
@@ -263,6 +277,7 @@ def apply_recategory(
                 configured.get(category, []),
                 progress_callback,
                 stop_check,
+                pending_urls=pending_urls,
             )
             if stop_check and stop_check():
                 stopped = True
@@ -287,10 +302,23 @@ def apply_recategory(
         )
 
     synced_kbs = _sync_affected_kbs(storage, removed | added)
-    storage.set_applied_taxonomy_hash(starting_hash, sorted(configured))
+    if not pending_urls:
+        storage.set_applied_taxonomy_hash(starting_hash, sorted(configured))
 
     return {
-        "success": True,
+        "success": not pending_urls,
+        **(
+            {
+                "failed_items": len(pending_urls),
+                "item_errors": [
+                    make_item_error("catalog", "rights_review", url)
+                    for url in sorted(pending_urls)[:ITEM_ERROR_LIMIT]
+                ],
+                "item_errors_truncated": len(pending_urls) > ITEM_ERROR_LIMIT,
+            }
+            if pending_urls
+            else {}
+        ),
         "removed_categories": sorted(removed),
         "added_categories": sorted(added),
         "removed_counts": removed_counts,
