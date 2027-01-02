@@ -4,6 +4,7 @@ import hashlib
 import os
 from contextlib import closing
 
+from . import rights_client
 from .postgres import DatabaseConfig, PostgresConnection
 from .rights_capture import digest
 from .rights_hub import Hub, RightsPending, check_redirect, frozen_inputs
@@ -17,7 +18,8 @@ def apply_projection(payload, *, storage_factory=None):
     target = payload["target"]
     if (
         payload.get("schema_version") != 1
-        or target not in {"china", "overseas"}
+        or target not in rights_client.SITES
+        or (rights_client.configured() and target != os.getenv("IAA_RIGHTS_SITE"))
         or not isinstance(events, list)
         or len(events) > 100
     ):
@@ -61,7 +63,11 @@ def apply_projection(payload, *, storage_factory=None):
                 )
                 current = revision
     try:
-        verified = current > 0 and Hub().revision() == current
+        verified = (
+            current > 0
+            and (rights_client.revision(target) if rights_client.configured() else Hub().revision())
+            == current
+        )
     except Exception:
         verified = False
     return {
@@ -73,7 +79,9 @@ def apply_projection(payload, *, storage_factory=None):
 
 
 def authority_configured():
-    return bool(Hub().database_url or os.getenv("CONTENT_HUB_DATABASE_URL", "").strip())
+    return rights_client.configured() or bool(
+        Hub().database_url or os.getenv("CONTENT_HUB_DATABASE_URL", "").strip()
+    )
 
 
 def _managed(connection, inputs):
@@ -91,7 +99,12 @@ def _managed(connection, inputs):
             return tuple(row)
     if authority_configured():
         try:
-            enrolled = Hub().has_entries([url for url, _ in inputs])
+            urls = [url for url, _ in inputs]
+            enrolled = (
+                rights_client.has_entries(urls)
+                if rights_client.configured()
+                else Hub().has_entries(urls)
+            )
         except Exception as exc:
             raise RightsPending("read_page", "local", "current enrollment unavailable") from exc
         if enrolled:
@@ -129,7 +142,13 @@ def require(
             )
     connection = getattr(storage, "_conn", storage)
     managed = _managed(connection, inputs)
-    if expected_revision is not None and (not managed or managed[1] != expected_revision):
+    private = rights_client.configured()
+    if expected_revision is not None and (
+        not managed
+        or type(expected_revision) is not int
+        or expected_revision > managed[1]
+        or (not private and expected_revision != managed[1])
+    ):
         raise RightsPending(actions[0], expected_site, "missing or stale site binding")
     if not managed:
         return []
@@ -157,14 +176,18 @@ def require(
             ).fetchone()
             sha = current[0] if current else None
         row = connection.execute(
-            "SELECT evidence_version FROM rights_site_events WHERE url=? AND sha256=? "
+            "SELECT evidence_version,revision FROM rights_site_events WHERE url=? AND sha256=? "
             "ORDER BY revision DESC LIMIT 1",
             (digest(url), sha),
         ).fetchone()
-        if not row or not row[0]:
+        if not row or not row[0] or (expected_revision is not None and row[1] > expected_revision):
             raise RightsPending(actions[0], site, "missing site evidence binding")
         bound.append((url, sha, row[0]))
     try:
+        if private:
+            return rights_client.require(
+                site, revision, bound, actions, target or site, language, audience, base_url
+            )
         return Hub().require(
             [(url, sha) for url, sha, _ in bound],
             actions,
@@ -233,6 +256,11 @@ def acquisition(storage, url, actions=(), *, raw=None, redirect_from=None):
     if not _managed(getattr(storage, "_conn", storage), [(url, None)]):
         check_redirect(redirect_from, None)
         return
+    if rights_client.configured():
+        # A private result lookup cannot inspect new source bytes or register evidence.
+        raise RightsPending(
+            actions[0] if actions else "read_page", "local", "use the local capture authority"
+        )
     ledger = Hub()
     entry = ledger.acquire(url, *actions, discover=not actions)
     check_redirect(redirect_from, entry)
@@ -267,6 +295,8 @@ def page_content_inputs(storage, requested, final, raw, *, collect=True):
 def before_page_save(storage, inputs):
     if not inputs:
         return
+    if rights_client.configured():
+        raise RightsPending("save", "local", "use the local capture authority")
     ledger = Hub()
     for url, sha in inputs:
         if not ledger.acquire(url, "save", sha=sha):
