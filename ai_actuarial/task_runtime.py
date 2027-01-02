@@ -1635,12 +1635,13 @@ class NativeTaskRuntime:
             sum(result.get("removed_counts", {}).values())
             + sum(result.get("added_counts", {}).values())
         )
+        pending = result.get("failed_items") or 0
         return CollectionResult(
-            success=True,
+            success=not pending,
             items_found=changed,
             items_downloaded=0,
-            items_skipped=0,
-            errors=[],
+            items_skipped=pending,
+            errors=["rights_review"] if pending else [],
             metadata=result,
         )
 
@@ -2400,6 +2401,24 @@ class NativeTaskRuntime:
 
         for index, row in enumerate(file_rows, start=1):
             file_url = str(row.get("url") or "").strip()
+            from .rights_site import RightsPending, require, require_markdown
+
+            try:
+                if skip_existing and str(row.get("markdown_content") or "").strip():
+                    require_markdown(
+                        storage,
+                        file_url,
+                        row.get("sha256"),
+                        ["convert"],
+                        markdown_sha256=hashlib.sha256(
+                            row["markdown_content"].encode()
+                        ).hexdigest(),
+                    )
+                else:
+                    require(storage, [(file_url, row.get("sha256"))], ["convert"])
+            except RightsPending:
+                record_failure("rights_review", file_url, "Conversion permissions need review.")
+                continue
             if self._stop_requested(task_id):
                 stopped = True
                 errors.append("Task stopped by user")
@@ -2456,6 +2475,8 @@ class NativeTaskRuntime:
             try:
                 output, provider = self._convert_markdown_candidate_chain(
                     local_path,
+                    file_url=file_url,
+                    source_sha256=row.get("sha256"),
                     explicit_runtime=explicit_runtime,
                     storage=storage,
                     config=config,
@@ -2489,6 +2510,8 @@ class NativeTaskRuntime:
                         file_url,
                         "Converted markdown could not be saved.",
                     )
+            except RightsPending:
+                record_failure("rights_review", file_url, "Conversion permissions need review.")
             except Exception:  # noqa: BLE001
                 record_failure(
                     "conversion_failed",
@@ -2533,8 +2556,37 @@ class NativeTaskRuntime:
         storage: Storage,
         config: dict[str, Any],
         md_config: dict[str, Any],
+        file_url: str | None = None,
+        source_sha256: str | None = None,
     ) -> Any:
+        from .rights_site import RightsPending, require_original
+
+        def check(candidate):
+            if not file_url:
+                return
+            if candidate.provider != "local":
+                require_original(
+                    storage,
+                    file_url,
+                    source_sha256,
+                    local_path,
+                    ["ocr", "send_file"],
+                    target=candidate.provider,
+                    base_url=candidate.base_url or "",
+                )
+                return
+            suffix = local_path.suffix.lower()
+            uses_ocr = candidate.engine == "marker" or suffix in {".png", ".jpg", ".jpeg"}
+            if candidate.engine == "docling" and suffix == ".pdf":
+                from doc_to_md.engines.docling import DoclingEngine
+
+                uses_ocr = DoclingEngine._full_pdf_pipeline_dependencies_available()
+            require_original(
+                storage, file_url, source_sha256, local_path, ["ocr" if uses_ocr else "convert"]
+            )
+
         if explicit_runtime is not None:
+            check(explicit_runtime)
             apply_ocr_runtime_environment(explicit_runtime)
             output = _convert_document_path(
                 local_path,
@@ -2550,6 +2602,7 @@ class NativeTaskRuntime:
             raise RuntimeError(f"No auto conversion candidates configured for {local_path.name}")
 
         last_exc: Exception | None = None
+        pending = None
         for candidate in candidates:
             tool_cfg = (md_config.get("tools") or {}).get(candidate) or {}
             candidate_model = tool_cfg.get("model") if isinstance(tool_cfg, dict) else None
@@ -2566,6 +2619,7 @@ class NativeTaskRuntime:
             if runtime.provider != "local" and not runtime.api_key:
                 continue
             try:
+                check(runtime)
                 apply_ocr_runtime_environment(runtime)
                 output = _convert_document_path(
                     local_path,
@@ -2575,10 +2629,14 @@ class NativeTaskRuntime:
                     base_url=runtime.base_url,
                 )
                 return output, runtime.provider
+            except RightsPending as exc:
+                pending = exc
             except Exception as exc:  # noqa: BLE001 - auto mode tries fallbacks
                 last_exc = exc
                 continue
 
+        if pending:
+            raise pending
         raise RuntimeError("Markdown conversion failed") from last_exc
 
     def _run_chunk_generation(

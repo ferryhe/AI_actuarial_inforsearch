@@ -1571,6 +1571,14 @@ class EnglishTranslationService:
         )
 
     def _translate(self, draft, receipt, slot, daily_started):
+        from .rights_site import RightsPending, require, require_markdown
+
+        inputs = [(draft["file_url"], draft["raw_sha256"])]
+        try:
+            require(self.connection, inputs, ["translate"], language="en")
+        except RightsPending:
+            slot.update(status="skipped", reason="rights_review")
+            return
         current = self._get(draft["interpretation_id"])
         if (
             not current
@@ -1719,6 +1727,24 @@ class EnglishTranslationService:
             state["attempts"].append(attempt)
 
         while self._content_totals(draft["content_key"])["calls"] < MAX_CALLS:
+            try:
+                require_markdown(
+                    self.connection,
+                    draft["file_url"],
+                    draft["raw_sha256"],
+                    ["translate", "send_text"],
+                    markdown_sha256=draft["markdown_sha256"],
+                    target="codex-cli"
+                    if route.get("backend") == "codex-cli"
+                    else route["provider"],
+                    base_url=None
+                    if route.get("backend") == "codex-cli"
+                    else route.get("base_url") or "",
+                    language="en",
+                )
+            except RightsPending:
+                slot.update(status="skipped", reason="rights_review")
+                return
             current = self._get(draft["interpretation_id"])
             if (
                 not current
@@ -1789,6 +1815,7 @@ class EnglishTranslationService:
                 if elapsed > timeout:
                     raise TimeoutError("english_provider_deadline")
                 translated = validate_english_output(raw, material)
+                require(self.connection, inputs, ["translate"], language="en")
                 body = render_english_body(translated["sections"], draft["claims"])
                 if not _current(self.connection, draft):
                     raise ValueError("source_version_no_longer_current")

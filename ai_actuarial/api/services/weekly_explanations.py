@@ -748,6 +748,12 @@ def generate_weekly_explanation(
         if snapshot is None:
             raise WeeklySnapshotNotFoundError(normalized_snapshot_id)
         source_rows, backfill_count = weekly_publications(storage, snapshot)
+        from ai_actuarial.rights_site import require, weekly_inputs
+
+        originals = dict(weekly_inputs(storage, snapshot, source_rows))
+        if originals:
+            for language in ("zh", "en"):
+                require(storage, list(originals.items()), ["create_analysis"], language=language)
         has_backfill = backfill_count > 0
         publication_signature = _publication_signature(source_rows, has_backfill)
         empty = not source_rows
@@ -891,6 +897,16 @@ def generate_weekly_explanation(
                     )
                     if timeout <= 0:
                         raise TimeoutError("Weekly generation deadline exhausted")
+                    inputs = [(item["url"], originals.get(item["url"])) for item in material]
+                    for language in ("zh", "en"):
+                        require(
+                            storage,
+                            inputs,
+                            ["create_analysis", "send_text"],
+                            target=runtime.provider,
+                            language=language,
+                            base_url=getattr(runtime, "base_url", None) or "",
+                        )
                     coverage["call_count"] += 1
                     call_audit = {
                         "call": call + 1,

@@ -6843,6 +6843,18 @@ def test_remote_article_sync_retries_only_the_unacknowledged_target():
                     else {}
                 ),
             }
+        if operation == "read_article_interpretation_target":
+            assert "draft" not in payload
+            assert target == "overseas" and payload["locale"] == "en"
+            assert payload["source_identity"] == source_identity
+            calls.append((target, "en-readback"))
+            if calls.count((target, "en-readback")) == 1:
+                return {"error": "readback_unavailable"}
+            return {
+                **payload,
+                "status": "verified",
+                "reader_fields": locales["en"]["reader_fields"],
+            }
         assert operation == "sync_article_interpretation"
         locale = payload["locale"]
         calls.append((target, locale))
@@ -6869,14 +6881,27 @@ def test_remote_article_sync_retries_only_the_unacknowledged_target():
     assert first["drafts"][0]["targets"]["overseas"]["locales"]["en"]["status"] == "unknown"
     assert calls == [("china", "en"), ("overseas", "en")]
 
+    unavailable = runtime._sync_saved_remote_article_interpretations({}, invoke=invoke)
+    assert unavailable["drafts"][0]["targets"]["overseas"]["locales"]["en"]["status"] == "unknown"
+    assert calls[-1] == ("overseas", "en-readback")
     second = runtime._sync_saved_remote_article_interpretations({}, invoke=invoke)
     assert second["status"] == "complete"
     assert second["all_targets_acknowledged"] is True
-    assert calls == [("china", "en"), ("overseas", "en"), ("overseas", "en")]
+    assert calls == [
+        ("china", "en"),
+        ("overseas", "en"),
+        ("overseas", "en-readback"),
+        ("overseas", "en-readback"),
+    ]
     third = runtime._sync_saved_remote_article_interpretations({}, invoke=invoke)
     assert third["status"] == "complete"
     assert third["all_targets_acknowledged"] is True
-    assert calls == [("china", "en"), ("overseas", "en"), ("overseas", "en")]
+    assert calls == [
+        ("china", "en"),
+        ("overseas", "en"),
+        ("overseas", "en-readback"),
+        ("overseas", "en-readback"),
+    ]
     cli_result = runtime.run_local_article_interpretations(
         {}, sync_only=True, sync_function=lambda *_args, **_kwargs: second
     )

@@ -2953,13 +2953,13 @@ class Storage:
     def get_catalog_items_for_recategory(self) -> list[dict]:
         """Enumerate cataloged items for re-categorization.
 
-        Returns one dict per ``status='ok'`` item with ``file_url``, ``summary``,
+        Returns one dict per ``status='ok'`` item with ``file_url``, ``source_sha256``, ``summary``,
         ``keywords`` (parsed list), ``category`` (raw semicolon-separated string),
         and ``title`` (from ``files`` when present). Intended for the recategory
         task, which only touches category and never re-generates summary/keywords.
         """
         rows = self._conn.execute("""
-            SELECT c.file_url, c.summary, c.keywords, c.category, f.title
+            SELECT c.file_url, c.summary, c.keywords, c.category, f.title, c.sha256
             FROM catalog_items c
             LEFT JOIN files f ON f.url = c.file_url
             WHERE c.status = 'ok'
@@ -2981,6 +2981,7 @@ class Storage:
                     "keywords": keywords,
                     "category": row[3] or "",
                     "title": row[4] or "",
+                    "source_sha256": row[5],
                 }
             )
         return items

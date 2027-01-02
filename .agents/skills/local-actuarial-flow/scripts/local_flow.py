@@ -115,12 +115,34 @@ def _normalize_telemetry(raw: Any, source: Path) -> dict[str, Any]:
         "conversion",
         "ai_first_candidate_count",
         "ai_first_candidate_ids",
+        "rights_review",
         "targets",
     }
     extra = set(raw) - allowed
     if extra:
         raise FlowError(f"{source}: unsupported telemetry fields: {sorted(extra)}")
     result: dict[str, Any] = {}
+    if "rights_review" in raw:
+        reviews = raw["rights_review"]
+        required = (
+            "url",
+            "source_version",
+            "component",
+            "action",
+            "target",
+            "reason",
+            "origin",
+            "recheck_on",
+        )
+        if not isinstance(reviews, list) or any(
+            not isinstance(item, dict)
+            or item.get("status") not in {"pending", "retested"}
+            or item.get("stage") != "rights_review"
+            or any(not isinstance(item.get(key), str) or not item[key] for key in required)
+            for item in reviews
+        ):
+            raise FlowError(f"{source}: invalid component rights review")
+        result["rights_review"] = reviews
     if "elapsed_seconds" in raw:
         elapsed = raw["elapsed_seconds"]
         if (
@@ -1103,6 +1125,23 @@ def _failure_fold(
                         },
                     )
                 )
+        for review in (receipt.get("telemetry") or {}).get("rights_review", []):
+            identity = [
+                review[key]
+                for key in ("url", "source_version", "component", "action", "target", "reason")
+            ]
+            if review.get("language"):
+                identity.append(review["language"])
+            stage = (
+                "rights_review:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:20]
+            )
+            events.append(
+                (
+                    stage,
+                    "succeeded" if review["status"] == "retested" else "failed",
+                    {"error": review["reason"], "evidence": [json.dumps(review, sort_keys=True)]},
+                )
+            )
         for stage, state, detail in events:
             key = (site, stage)
             if state == "succeeded":

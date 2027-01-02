@@ -1,2 +1,4 @@
 ai_actuarial/content_hub_migrations/*.sql text eol=lf
 ai_actuarial/source_stage_migrations/*.sql text eol=lf
+ai_actuarial/contracts/rights/*.json -text
+ai_actuarial/rights_migrations/*.sql text eol=lf

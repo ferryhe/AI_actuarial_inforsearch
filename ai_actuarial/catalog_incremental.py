@@ -9,6 +9,7 @@ This module provides incremental catalog generation that:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
@@ -22,8 +23,8 @@ from .bilingual_metadata import is_complete_bilingual_metadata, with_shared_cate
 from .catalog import (
     CatalogItem,
     categorize,
+    extract_catalog_source,
     extract_keywords,
-    extract_text,
     is_ai_related,
     summarize,
     write_catalog_md,
@@ -516,21 +517,27 @@ _thread_local = threading.local()
 def _thread_db_conn(db_path: str) -> PostgresConnection:
     """Thread-local PostgreSQL connection for lookups such as markdown_content."""
     conn = getattr(_thread_local, "conn", None)
-    if conn is None:
+    if conn is None or getattr(_thread_local, "db_path", None) != db_path:
+        if conn is not None:
+            conn.close()
         conn = PostgresConnection(db_path)
+        _thread_local.db_path = db_path
         _thread_local.conn = conn
     return conn
 
 
-def _load_markdown_text(db_path: str, file_url: str, max_chars: int) -> str:
+def _load_markdown_text(db_path: str, file_url: str, max_chars: int, *, proof=None) -> str:
     conn = _thread_db_conn(db_path)
     row = conn.execute(
         "SELECT markdown_content FROM catalog_items WHERE file_url = ?",
         (file_url,),
     ).fetchone()
-    text = ""
-    if row:
-        text = (row[0] or "").strip()
+    text = (row[0] or "") if row else ""
+    if proof and hashlib.sha256(text.encode()).hexdigest() != proof["markdown_sha256"]:
+        from .rights_site import RightsPending
+
+        raise RightsPending("create_summary", "local", "Markdown changed during processing")
+    text = text.strip()
     if not text:
         return ""
     if max_chars and max_chars > 0 and len(text) > max_chars:
@@ -564,6 +571,7 @@ def _process_single_row(
     suggested_title: str | None = None
     failure_code = "catalog_failed"
     bilingual_metadata: dict[str, Any] | None = None
+    from .rights_site import RightsPending, require, require_markdown
 
     try:
         provider_norm = (provider or "local").strip().lower()
@@ -576,9 +584,17 @@ def _process_single_row(
         if source_norm not in {"source", "markdown"}:
             raise RuntimeError(f"unsupported catalog input_source: {input_source}")
 
-        text = ""
+        inputs = [(file_url, row_data.get("sha256"))]
+        actions = ["title", "create_summary"]
+        if source_norm == "source":
+            actions.append("convert")
+        if provider_norm == "local":
+            actions.append("infer")
+        connection = _thread_db_conn(db_path)
+        proof = None
         if source_norm == "markdown":
-            text = _load_markdown_text(db_path, file_url, max_chars=max_chars)
+            proof = require_markdown(connection, file_url, row_data.get("sha256"), actions)
+            text = _load_markdown_text(db_path, file_url, max_chars=max_chars, proof=proof)
             if not text.strip():
                 raise RuntimeError("missing markdown content")
         else:
@@ -586,7 +602,9 @@ def _process_single_row(
             if not resolved_path.exists():
                 failure_code = "file_not_found"
                 raise FileNotFoundError
-            text = extract_text(resolved_path, max_chars=max_chars)
+            text = extract_catalog_source(
+                connection, row_data, resolved_path, actions=actions, max_chars=max_chars
+            )
         if not text.strip():
             raise RuntimeError("empty extracted text")
 
@@ -611,6 +629,15 @@ def _process_single_row(
         else:
             from .catalog_llm import catalog_with_openai
 
+            for language in ("zh", "en"):
+                require(
+                    connection,
+                    inputs,
+                    ["send_text", "create_summary", "infer"],
+                    target=provider_norm,
+                    language=language,
+                    base_url=catalog_base_url or "",
+                )
             llm = catalog_with_openai(
                 title=title,
                 content=text,
@@ -642,6 +669,8 @@ def _process_single_row(
             summary = llm.summary
             category = llm.category
             bilingual_metadata = llm.bilingual_metadata
+            if proof:
+                bilingual_metadata = {**bilingual_metadata, "hub_enrichment": proof}
 
         item = CatalogItem(
             source_site=source_site,
@@ -656,7 +685,9 @@ def _process_single_row(
         )
         return (row_data, item, "ok", suggested_title)
 
-    except Exception:
+    except Exception as exc:
+        if isinstance(exc, RightsPending):
+            failure_code = "rights_review"
         # Return error item
         item = CatalogItem(
             source_site=source_site,
@@ -971,6 +1002,12 @@ def run_incremental_catalog(
 
                     elif status.startswith("error:"):
                         stats["errors"] += 1
+                        if status == "error:rights_review":
+                            record_failure("rights_review", str(r_data["url"]))
+                            stats["rights_pending"] = stats.get("rights_pending", 0) + 1
+                            if len(stats["error_samples"]) < 20:
+                                stats["error_samples"].append("rights_review")
+                            continue
                         error_code = (
                             "file_not_found" if status[6:] == "file_not_found" else "catalog_failed"
                         )
@@ -1305,6 +1342,11 @@ def run_catalog_for_urls(
                     )
                 elif status.startswith("error:"):
                     stats["errors"] += 1
+                    if status == "error:rights_review":
+                        record_failure("rights_review", str(r_data["url"]))
+                        if len(stats["error_samples"]) < 20:
+                            stats["error_samples"].append("rights_review")
+                        continue
                     error_code = (
                         "file_not_found" if status[6:] == "file_not_found" else "catalog_failed"
                     )

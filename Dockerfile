@@ -60,6 +60,7 @@ RUN uv sync --locked --no-dev --no-install-project --no-python-downloads --no-ca
 
 # Copy application code
 COPY . .
+RUN /opt/venv/bin/python -m ai_actuarial.rights --verify
 # Keep the hermetic image acceptance probe available even when future build
 # context rules narrow the application copy.
 COPY ./tests /app/tests

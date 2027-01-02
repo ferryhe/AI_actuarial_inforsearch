@@ -211,9 +211,23 @@ class Crawler:
         *,
         timeout: int = 30,
         delay_seconds: float | None = None,
+        file_exts: set[str] | None = None,
     ) -> tuple[bytes, dict[str, str], str]:
+        from .rights_site import acquisition
+
         current_url = url
+        attachment = False
+        entry = None
         for _hop in range(_MAX_REDIRECT_HOPS):
+            # A document probe reads the body too. Do not wait for the staging download.
+            attachment = attachment or self._is_file_url(
+                current_url, file_exts or DEFAULT_FILE_EXTS
+            )
+            entry = acquisition(
+                self.storage, current_url, ["fetch_file"] if attachment else [], redirect_from=entry
+            )
+            if entry and entry["component"] != "article-page":
+                attachment = True
             resolution = resolve_safe_http_url(current_url)
             with self._open_pinned_http(
                 current_url,
@@ -241,6 +255,8 @@ class Crawler:
         *,
         delay_seconds: float | None = None,
     ) -> tuple[Path, dict[str, str], str, str, int]:
+        from .rights_site import acquisition
+
         if self.stop_check and self.stop_check():
             raise _AcquisitionStopped("task stopped by user")
         try:
@@ -255,7 +271,11 @@ class Crawler:
         success = False
         try:
             current_url = url
+            entry = None
             for _hop in range(_MAX_REDIRECT_HOPS):
+                entry = acquisition(
+                    self.storage, current_url, ["fetch_file", "save"], redirect_from=entry
+                )
                 resolution = resolve_safe_http_url(current_url)
                 with self._open_pinned_http(
                     current_url,
@@ -306,6 +326,7 @@ class Crawler:
                         except OSError:
                             pass
                         raise _StagingIOError(str(exc)) from exc
+                acquisition(self.storage, final_url, ["save"], raw=tmp_path)
                 success = True
                 logger.debug("Downloaded %s (%d bytes)", safe_outcome_url(current_url), size)
                 return tmp_path, headers, final_url, hasher.hexdigest(), size
@@ -322,6 +343,25 @@ class Crawler:
     def _is_file_url(self, url: str, exts: set[str]) -> bool:
         path = urlparse(url).path.lower()
         return any(path.endswith(ext) for ext in exts)
+
+    def _site_request(self, url, cfg, exts):
+        options = {"file_exts": exts | DEFAULT_FILE_EXTS} if exts - DEFAULT_FILE_EXTS else {}
+        return self._request(url, delay_seconds=cfg.delay_seconds, **options)
+
+    def _page_fields(self, requested, final, raw, cfg):
+        from .rights_site import RightsPending, page_content_inputs
+
+        html = raw.decode("utf-8", errors="ignore")
+        title = published = inputs = pending = None
+        try:
+            inputs = page_content_inputs(
+                self.storage, requested, final, raw, collect=cfg.collect_page_content
+            )
+            if inputs is not None:
+                title, published = extract_metadata(html, final)
+        except RightsPending as exc:
+            pending = exc
+        return html, title, published, inputs, pending
 
     @staticmethod
     def _origin_key(url: str) -> str:
@@ -610,6 +650,8 @@ class Crawler:
         return urls
 
     def crawl_site(self, cfg: SiteConfig, progress_callback=None) -> list[dict]:
+        from .rights_site import RightsPending
+
         request_errors: list[str] = []
         self.last_crawl_diagnostic = {}
         request_attempts_before = self._request_attempts
@@ -709,7 +751,7 @@ class Crawler:
                 progress_callback(pages_attempted, cfg.max_pages, f"Crawling: {url}")
 
             try:
-                data, headers, final_url = self._request(url, delay_seconds=cfg.delay_seconds)
+                data, headers, final_url = self._site_request(url, cfg, exts)
             except Exception as exc:
                 request_errors.append(f"{url}: {exc}")
                 continue
@@ -731,11 +773,15 @@ class Crawler:
                 domain = parsed.netloc.replace(":", "_")
                 target_dir = Path(self.download_dir) / domain
                 file_download_attempts += 1
-                tmp_path, fheaders, ffinal, sha256, bytes_size = self._download_file(
-                    final_url,
-                    target_dir,
-                    delay_seconds=cfg.delay_seconds,
-                )
+                try:
+                    tmp_path, fheaders, ffinal, sha256, bytes_size = self._download_file(
+                        final_url,
+                        target_dir,
+                        delay_seconds=cfg.delay_seconds,
+                    )
+                except RightsPending as exc:
+                    request_errors.append(f"{final_url}: {exc}")
+                    continue
                 if self._should_exclude_url(ffinal, exclude, exclude_prefixes):
                     if tmp_path.exists():
                         tmp_path.unlink()
@@ -753,23 +799,28 @@ class Crawler:
                     new_items.append(item)
                 continue
 
-            try:
-                html = data.decode("utf-8", errors="ignore")
-            except Exception:
-                html = ""
-
-            page_title, published_time = extract_metadata(html, final_url)
-
-            page_text = html_to_text(html).lower()
+            html, page_title, published_time, inputs, pending = self._page_fields(
+                url, final_url, data, cfg
+            )
+            page_text = (
+                html_to_text(html).lower()
+                if not pending and (inputs is not None or keywords)
+                else ""
+            )
             is_relevant = any(k in page_text for k in keywords) if keywords else True
 
             # Optionally save the HTML page content itself as Markdown
-            if cfg.collect_page_content and is_relevant:
-                page_item = self._handle_page_content(
-                    final_url, html, page_title, published_time, cfg
-                )
-                if page_item:
-                    new_items.append(page_item)
+            if pending:
+                request_errors.append(f"{final_url}: {pending}")
+            elif cfg.collect_page_content and is_relevant:
+                try:
+                    page_item = self._handle_page_content(
+                        final_url, html, page_title, published_time, cfg, page_inputs=inputs
+                    )
+                    if page_item:
+                        new_items.append(page_item)
+                except RightsPending as exc:
+                    request_errors.append(f"{final_url}: {exc}")
 
             links = self._extract_links(final_url, html, content_selector=cfg.content_selector)
             for link, link_text in links:
@@ -910,6 +961,7 @@ class Crawler:
         cfg: SiteConfig,
         *,
         duplicate_counts: Counter[str] | None = None,
+        page_inputs=None,
     ) -> dict | None:
         """Extract and store text content from an HTML page as a Markdown file.
 
@@ -954,6 +1006,9 @@ class Crawler:
             )
             return None
 
+        from .rights_site import before_page_save
+
+        before_page_save(self.storage, page_inputs)
         # Persist as a Markdown file under <domain>/_web_pages/
         parsed = urlparse(url)
         domain = parsed.netloc.replace(":", "_") or "unknown_domain"
@@ -1235,6 +1290,17 @@ class Crawler:
         final_url: str | None = None,
         phase: str = "download",
     ) -> dict[str, object]:
+        from .rights_site import RightsPending
+
+        if isinstance(exc, RightsPending):
+            return make_acquisition_outcome(
+                "access_blocked",
+                url=url,
+                final_url=final_url,
+                subreason="rights_review",
+                reason=str(exc),
+                failed=1,
+            )
         status = self._http_status_from_exception(exc)
         text = str(exc).lower()
         if isinstance(exc, _AcquisitionStopped):
@@ -1457,6 +1523,8 @@ class Crawler:
         *,
         legacy_exceptions: bool = False,
     ) -> SearchAcquisitionReport:
+        from .rights_site import RightsPending
+
         if progress_callback:
             progress_callback(None, None, f"Scanning: {safe_outcome_url(url)}")
         if self.stop_check and self.stop_check():
@@ -1499,8 +1567,10 @@ class Crawler:
                 ),
             )
         try:
-            data, headers, final_url = self._request(url, delay_seconds=cfg.delay_seconds)
+            data, headers, final_url = self._site_request(url, cfg, exts)
         except Exception as exc:  # noqa: BLE001
+            if legacy_exceptions and isinstance(exc, RightsPending):
+                raise
             return SearchAcquisitionReport(items=[], outcome=self._failure_outcome(url, exc))
 
         if self.stop_check and self.stop_check():
@@ -1809,9 +1879,12 @@ class Crawler:
                 ),
             )
 
-        html = data.decode("utf-8", errors="ignore")
-        page_title, published_time = extract_metadata(html, final_url)
-        page_text = html_to_text(html).lower()
+        html, page_title, published_time, inputs, pending = self._page_fields(
+            url, final_url, data, cfg
+        )
+        page_text = (
+            html_to_text(html).lower() if not pending and (inputs is not None or keywords) else ""
+        )
         if self.stop_check and self.stop_check():
             return SearchAcquisitionReport(
                 items=[],
@@ -1842,7 +1915,9 @@ class Crawler:
         duplicates: Counter[str] = Counter()
         filters: Counter[str] = Counter()
         failures: list[dict[str, object]] = []
-        if cfg.collect_page_content:
+        if pending:
+            failures.append(self._failure_outcome(url, pending, final_url=final_url))
+        elif cfg.collect_page_content:
             if not page_relevant:
                 filters["keyword"] += 1
             else:
@@ -1866,9 +1941,10 @@ class Crawler:
                         published_time,
                         cfg,
                         duplicate_counts=duplicates,
+                        page_inputs=inputs,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    if legacy_exceptions:
+                    if legacy_exceptions and not isinstance(exc, RightsPending):
                         raise
                     failures.append(
                         self._failure_outcome(url, exc, final_url=final_url, phase="storage")
